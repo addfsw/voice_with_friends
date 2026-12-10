@@ -1,0 +1,701 @@
+/* Стили приватных каналов, простого режима, QR и входящих звонков.
+ * Используются только CSS-переменные из style.css — работает во всех темах. */
+
+.home-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.home-tabs button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-2);
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.home-tabs button.active {
+  background: var(--accent);
+  color: #fff;
+}
+
+.home-tabs .unread {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.home-tabs button.active .unread {
+  background: rgba(255, 255, 255, 0.24);
+  color: #fff;
+}
+
+.chats-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.chats-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.presence-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.presence-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--speaking);
+  flex: none;
+}
+
+.presence-pill.off .presence-dot {
+  background: var(--text-3);
+}
+
+.chats-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btn-sm {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 7px 11px;
+  font-size: 12px;
+  font-weight: 600;
+  border-radius: 10px;
+}
+
+.channel-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.channel-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  transition: border-color 140ms;
+}
+
+.channel-card.has-call {
+  border-color: var(--speaking);
+}
+
+.channel-card-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  cursor: pointer;
+}
+
+.channel-avatar {
+  position: relative;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: 17px;
+  color: #fff;
+  flex: none;
+}
+
+.channel-avatar::after {
+  content: "";
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--speaking);
+  border: 2px solid var(--surface);
+}
+
+.channel-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.channel-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.channel-name {
+  font-weight: 600;
+  font-size: 15px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.channel-time {
+  font-size: 11px;
+  color: var(--text-3);
+  flex: none;
+}
+
+.channel-bottom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.channel-preview {
+  font-size: 13px;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.channel-unread {
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.channel-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.channel-e2ee {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.channel-e2ee .icon {
+  width: 13px;
+  height: 13px;
+}
+
+.channel-quick-calls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.channel-call-join {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--speaking);
+  color: #08120c;
+  font-weight: 700;
+  font-size: 13px;
+}
+
+.channel-simple-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.channel-simple-actions button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 11px 10px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.device-sync-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px dashed var(--border);
+  background: var(--surface);
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.device-sync-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.device-sync-info > span:first-child {
+  flex: none;
+  display: flex;
+}
+
+.device-sync-info span:last-child {
+  line-height: 1.35;
+}
+
+#open-device-sync-link {
+  flex: none;
+  white-space: nowrap;
+}
+
+.chats-empty {
+  padding: 24px 16px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.chats-empty p {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+/* Простой режим («Только чаты») */
+
+html.simple-mode #home-tabs,
+html.simple-mode #rooms-panel,
+html.simple-mode .mic-test,
+html.simple-mode #mic-test-hint,
+html.simple-mode #help-btn,
+html.simple-mode #device-sync-banner,
+html.simple-mode .connect-form .footnote {
+  display: none !important;
+}
+
+html.simple-mode .channel-card {
+  padding: 16px;
+}
+
+html.simple-mode .channel-avatar {
+  width: 50px;
+  height: 50px;
+  font-size: 19px;
+}
+
+html.simple-mode .channel-name {
+  font-size: 17px;
+}
+
+/* Экран чата канала */
+
+.channel-view {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 10px 14px 12px;
+  gap: 10px;
+}
+
+.channel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.channel-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.channel-head-titles {
+  min-width: 0;
+}
+
+.channel-head-title {
+  font-weight: 700;
+  font-size: 15px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.channel-head-sub {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.channel-head-sub .icon {
+  width: 12px;
+  height: 12px;
+}
+
+.channel-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.channel-active-call {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--speaking) 14%, var(--surface));
+  border: 1px solid var(--speaking);
+  font-size: 13px;
+}
+
+.channel-messages {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 6px 2px;
+}
+
+.ch-msg-row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.ch-msg-row.mine {
+  align-items: flex-end;
+}
+
+.ch-msg-author {
+  font-size: 11px;
+  color: var(--text-2);
+  padding: 0 6px;
+}
+
+.ch-msg-bubble {
+  max-width: 82%;
+  padding: 9px 12px;
+  border-radius: 16px 16px 16px 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 14px;
+  line-height: 1.4;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+.ch-msg-row.mine .ch-msg-bubble {
+  background: var(--accent);
+  color: #fff;
+  border-color: transparent;
+  border-radius: 16px 16px 4px 16px;
+}
+
+.ch-msg-meta {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  margin-top: 3px;
+  font-size: 11px;
+  opacity: 0.78;
+}
+
+.ch-msg-meta .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.channel-composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 8px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.channel-composer textarea {
+  flex: 1;
+  min-height: 22px;
+  max-height: 120px;
+  resize: none;
+  border: none;
+  background: transparent;
+  padding: 6px 8px;
+  color: var(--text);
+  font: inherit;
+}
+
+.channel-composer textarea:focus {
+  outline: none;
+  box-shadow: none;
+}
+
+/* Входящий звонок поверх интерфейса и баннер в комнате */
+
+.incoming-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: 36px 24px 32px;
+  text-align: center;
+}
+
+.incoming-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 13px;
+  color: var(--text-2);
+}
+
+.incoming-center {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+}
+
+.incoming-ring-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.incoming-ring {
+  position: absolute;
+  width: 132px;
+  height: 132px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--speaking) 30%, transparent);
+  animation: chPulse 1.8s ease-out infinite;
+}
+
+@keyframes chPulse {
+  0% { transform: scale(0.9); opacity: 0.75; }
+  80% { transform: scale(1.28); opacity: 0; }
+  100% { transform: scale(1.28); opacity: 0; }
+}
+
+.incoming-avatar {
+  position: relative;
+  width: 96px;
+  height: 96px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 36px;
+  font-weight: 700;
+  color: #fff;
+  background: var(--accent);
+}
+
+.incoming-name {
+  font-size: 26px;
+  font-weight: 700;
+}
+
+.incoming-actions {
+  width: 100%;
+  max-width: 360px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+}
+
+.incoming-actions button {
+  padding: 16px 12px;
+  border-radius: 16px;
+  font-size: 15px;
+  font-weight: 700;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.incoming-answer {
+  background: var(--speaking);
+  color: #08120c;
+}
+
+.gaming-call-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--speaking) 16%, var(--surface));
+  border: 1px solid var(--speaking);
+  margin-bottom: 6px;
+}
+
+.gaming-call-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+/* QR и Мастер разрешений */
+
+.qr-box {
+  width: 210px;
+  height: 210px;
+  margin: 4px auto;
+  padding: 10px;
+  border-radius: 14px;
+  background: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: var(--shadow);
+}
+
+.qr-box svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.qr-actions-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.wizard-step {
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wizard-step.done {
+  border-color: var(--speaking);
+}
+
+.wizard-step-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 14px;
+}
+
+.wizard-done-badge {
+  font-size: 12px;
+  color: var(--speaking);
+  font-weight: 700;
+}
+
+.channel-danger-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}

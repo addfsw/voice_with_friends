@@ -107,6 +107,22 @@ const ICON_PATHS = {
   window: "M19 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2Zm0 14H5V8h14v10Z",
   help:
     "M11 18h2v-2h-2v2Zm1-16a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm0 18a8 8 0 1 1 0-16 8 8 0 0 1 0 16Zm0-14a4 4 0 0 0-4 4h2a2 2 0 1 1 4 0c0 2-3 1.75-3 5h2c0-2.25 3-2.5 3-5a4 4 0 0 0-4-4Z",
+  phone:
+    "M6.62 10.79a15.05 15.05 0 0 0 6.59 6.59l2.2-2.2a1 1 0 0 1 1.01-.24c1.12.37 2.33.57 3.58.57a1 1 0 0 1 1 1V20a1 1 0 0 1-1 1A17 17 0 0 1 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.46.57 3.58a1 1 0 0 1-.25 1.01l-2.2 2.2Z",
+  qr:
+    "M3 11h8V3H3v8Zm2-6h4v4H5V5ZM3 21h8v-8H3v8Zm2-6h4v4H5v-4Zm8-12v8h8V3h-8Zm6 6h-4V5h4v4Zm-6 4h2v2h-2v-2Zm2 2h2v2h-2v-2Zm-2 2h2v2h-2v-2Zm4 0h2v4h-4v-2h2v-2Zm2-2h2v2h-2v-2Zm-2-2h4v2h-4v-2Z",
+  chat:
+    "M20 2H4a2 2 0 0 0-2 2v18l4-4h14a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2Z",
+  checks:
+    "M18 7l-1.41-1.41-6.34 6.34 1.41 1.41L18 7Zm4.24-1.41L11.66 16.17 7.48 12l-1.41 1.41L11.66 19l12-12-1.42-1.41ZM.41 13.41 6 19l1.41-1.41L1.83 12 .41 13.41Z",
+  shield:
+    "M12 2 4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3Zm-1 14-3.5-3.5 1.41-1.41L11 13.17l4.59-4.58L17 10l-6 6Z",
+  hangup:
+    "M12 9c-1.6 0-3.15.25-4.6.72v3.1c0 .39-.23.74-.56.9-.98.49-1.87 1.12-2.66 1.85-.18.18-.43.28-.7.28-.28 0-.53-.11-.71-.29L.29 13.08a.956.956 0 0 1-.29-.7c0-.28.11-.53.29-.71C3.34 8.78 7.46 7 12 7s8.66 1.78 11.71 4.67c.18.18.29.43.29.71 0 .28-.11.53-.29.71l-2.48 2.48c-.18.18-.43.29-.71.29-.27 0-.52-.11-.7-.28a11.27 11.27 0 0 0-2.67-1.85.996.996 0 0 1-.56-.9v-3.1C15.15 9.25 13.6 9 12 9Z",
+  laptop:
+    "M20 18c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2H4c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2H0v2h24v-2h-4ZM4 6h16v10H4V6Z",
+  trash:
+    "M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12ZM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4Z",
 };
 
 // Иконка; `crossed` — перечёркнутая (выключено).
@@ -136,6 +152,12 @@ for (const el of document.querySelectorAll("[data-icon]")) el.prepend(icon(el.da
 // ---------------------------------------------------------------------------
 
 let toastTimer = null;
+function hideToast() {
+  clearTimeout(toastTimer);
+  toastTimer = null;
+  $("toast").hidden = true;
+}
+
 function toast(text) {
   const el = $("toast");
   el.textContent = text;
@@ -144,9 +166,13 @@ function toast(text) {
   toastTimer = setTimeout(() => (el.hidden = true), 5000);
 }
 
+$("toast").addEventListener("click", hideToast);
+
 function showView(name) {
   $("connect-view").hidden = name !== "connect";
   $("room-view").hidden = name !== "room";
+  const chView = $("channel-view");
+  if (chView) chView.hidden = name !== "channel";
 }
 
 // Стабильный цвет аватара по имени.
@@ -876,7 +902,10 @@ function renderWho() {
   paintAvatar($("who-avatar"), $("name").value.trim() || "?", myAvatar);
 }
 
-$("name").addEventListener("input", renderWho);
+$("name").addEventListener("input", () => {
+  renderWho();
+  window.onProfileNameChanged?.($("name").value);
+});
 
 // ---------------------------------------------------------------------------
 // Свои комнаты: сервер запускается прямо в программе
@@ -1260,6 +1289,7 @@ function leaveRoom(reason) {
   }
   startLanSearch();
   loadRooms(); // в комнате могли включить интернет или скрыть её из сети
+  window.onChannelCallEnded?.(reason);
   if (reason) toast(reason);
 }
 
@@ -2394,7 +2424,7 @@ window.addEventListener("resize", () => sv.view && applyZoom());
 
 // «Назад» на телефоне (MainActivity.kt): закрывает просмотр экрана; если
 // закрывать нечего — программа сворачивается.
-window.onAndroidBack = () => closeScreenView();
+window.onAndroidBack = () => Boolean(window.onChannelsBack?.()) || closeScreenView();
 
 // Android: кнопка микрофона в уведомлении звонка.
 window.onAndroidToggleMic = () => {
@@ -3068,7 +3098,12 @@ $("invite-share").addEventListener("click", () => androidBridge?.share(inviteMes
 // Приглашение пришло извне (Android: ссылка или «Поделиться» из
 // мессенджера): находим в тексте код и пароль и входим.
 function joinFromInvite(text) {
-  const code = text?.match(/poi-[A-Za-z0-9_-]+/)?.[0];
+  if (!text) return;
+  if (/poi(ch|dev)-[A-Za-z0-9_-]+/.test(text)) {
+    window.handleChannelInviteCode?.(text);
+    return;
+  }
+  const code = text.match(/poi-[A-Za-z0-9_-]+/)?.[0];
   if (!code) return;
   if (call.me) {
     toast("Чтобы войти по приглашению, сначала выйдите из этой комнаты");
@@ -3139,6 +3174,7 @@ function setUpdateButton(text, busy = false) {
 }
 
 function resetUpdateButton() {
+  $("update-btn").classList.toggle("has-update", Boolean(availableUpdate));
   setUpdateButton(availableUpdate ? `Обновить до ${availableUpdate.version}` : "Проверить обновления");
 }
 
@@ -3379,6 +3415,7 @@ $("open-appearance").addEventListener("click", () => showSettingsPage(true));
 $("settings-back").addEventListener("click", () => showSettingsPage(false));
 
 function openSettings() {
+  hideToast();
   closeMenus();
   renderProfile();
   showSettingsPage(false);

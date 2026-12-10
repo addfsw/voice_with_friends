@@ -7,6 +7,7 @@
     <!-- Тему применяем до первой отрисовки, чтобы окно не мигало светлым. -->
     <script src="theme.js"></script>
     <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="channels.css" />
   </head>
   <body>
     <!-- Экран подключения -->
@@ -44,6 +45,48 @@
         </div>
         <p id="mic-test-hint" class="hint mic-test-hint" hidden></p>
 
+        <div id="home-tabs" class="home-tabs" role="tablist">
+          <button type="button" data-home-tab="chats" class="active">
+            <span>Чаты</span>
+            <span id="chats-unread" class="unread" hidden></span>
+          </button>
+          <button type="button" data-home-tab="rooms">
+            <span>Комнаты</span>
+          </button>
+        </div>
+
+        <section id="chats-panel" class="chats-panel">
+          <div class="chats-toolbar">
+            <span id="presence-pill" class="presence-pill">
+              <span class="presence-dot"></span>
+              <span id="presence-text">На связи</span>
+            </span>
+            <div class="chats-actions">
+              <button type="button" id="ch-scan-btn" class="btn-sm android-only" data-icon="qr">Сканировать</button>
+              <button type="button" id="ch-new-btn" class="btn-sm primary" data-icon="plus">Новый чат</button>
+            </div>
+          </div>
+
+          <ul id="channel-list" class="channel-list"></ul>
+
+          <div id="chats-empty" class="chats-empty" hidden>
+            <p>Здесь будут личные и семейные чаты — без отдельных серверов, IP и паролей.</p>
+            <div class="qr-actions-row" style="width:100%">
+              <button type="button" id="ch-empty-new" class="primary">Создать чат</button>
+              <button type="button" id="ch-empty-join">Ввести код / QR</button>
+            </div>
+          </div>
+
+          <div id="device-sync-banner" class="device-sync-banner">
+            <div class="device-sync-info">
+              <span data-icon="laptop"></span>
+              <span>Эти же чаты на втором устройстве?</span>
+            </div>
+            <button type="button" id="open-device-sync-link" class="link">Подключить</button>
+          </div>
+        </section>
+
+        <div id="rooms-panel" hidden>
         <section class="lan">
           <div class="section-head">
             <span>Войти в комнату</span>
@@ -107,7 +150,42 @@
           Своя комната запускается прямо в программе. У каждой комнаты свой код
           приглашения — друзья из разных компаний не попадут друг к другу.
         </p>
+        </div>
       </div>
+    </main>
+
+    <!-- Приватный канал (чат + быстрый старт аудио/видеозвонка) -->
+    <main id="channel-view" class="view channel-view" hidden>
+      <header class="channel-header">
+        <div class="channel-head-left">
+          <button type="button" id="ch-back-btn" class="icon-btn ghost" data-icon="chevron-left" aria-label="Назад"></button>
+          <div id="ch-head-avatar" class="avatar"></div>
+          <div class="channel-head-titles">
+            <div id="ch-head-title" class="channel-head-title">Чат</div>
+            <div class="channel-head-sub">
+              <span data-icon="lock"></span>
+              <span id="ch-head-sub">Шифрование E2EE</span>
+            </div>
+          </div>
+        </div>
+        <div class="channel-head-actions">
+          <button type="button" id="ch-audio-btn" class="btn-sm" data-icon="phone" title="Позвонить (только голос)">Позвонить</button>
+          <button type="button" id="ch-video-btn" class="btn-sm primary" data-icon="camera" title="Видеозвонок">Видео</button>
+          <button type="button" id="ch-qr-btn" class="icon-btn ghost" data-icon="qr" aria-label="Пригласить по QR" title="Пригласить или удалить чат"></button>
+        </div>
+      </header>
+
+      <div id="ch-active-call" class="channel-active-call" hidden>
+        <span>В канале идёт звонок</span>
+        <button type="button" id="ch-join-call-btn" class="btn-sm primary">Присоединиться</button>
+      </div>
+
+      <div id="ch-messages" class="channel-messages" aria-live="polite"></div>
+
+      <form id="ch-form" class="channel-composer" autocomplete="off">
+        <textarea id="ch-input" rows="1" maxlength="1000" placeholder="Напишите сообщение…"></textarea>
+        <button type="submit" id="ch-send" class="icon-btn send" data-icon="send" aria-label="Отправить"></button>
+      </form>
     </main>
 
     <!-- Комната -->
@@ -126,6 +204,17 @@
         <button type="button" id="invite-btn" class="head-btn invite-btn" data-icon="person-add" data-tip="Пригласить друзей" hidden>Пригласить</button>
         <button type="button" class="icon-btn head-btn open-settings tip-right" data-icon="gear" aria-label="Настройки" data-tip="Настройки"></button>
       </header>
+
+      <div id="gaming-call-banner" class="gaming-call-banner" hidden>
+        <div style="min-width:0">
+          <div id="gaming-call-title" style="font-weight:700;font-size:13px">Входящий звонок</div>
+          <div id="gaming-call-sub" class="hint" style="margin:0">Ответить и выйти из игровой комнаты?</div>
+        </div>
+        <div class="gaming-call-actions">
+          <button type="button" id="gaming-call-decline" class="btn-sm">Позже</button>
+          <button type="button" id="gaming-call-answer" class="btn-sm primary">Ответить</button>
+        </div>
+      </div>
 
       <div id="reconnect-banner" class="banner" hidden>
         <span class="spinner" aria-hidden="true"></span>
@@ -303,6 +392,30 @@
               <span class="nav-row-text">
                 <span>Оформление</span>
                 <span id="appearance-summary" class="hint"></span>
+              </span>
+              <span class="nav-row-chevron" data-icon="chevron-right"></span>
+            </button>
+            <label class="switch-row" title="Скрывает игровые комнаты и технические детали — оставляет только крупные карточки чатов и звонки">
+              <span>Только чаты (простой режим)</span>
+              <input type="checkbox" id="simple-mode-toggle" class="switch" />
+            </label>
+            <label class="switch-row" title="Позволяет получать сообщения и звонки, когда приложение свёрнуто">
+              <span>Всегда на связи в фоне</span>
+              <input type="checkbox" id="bg-presence-toggle" class="switch" />
+            </label>
+            <button type="button" id="open-device-sync-btn" class="nav-row">
+              <span class="nav-row-icon" data-icon="laptop"></span>
+              <span class="nav-row-text">
+                <span>Подключить второе устройство</span>
+                <span class="hint">Общий профиль для ПК и телефона</span>
+              </span>
+              <span class="nav-row-chevron" data-icon="chevron-right"></span>
+            </button>
+            <button type="button" id="open-wizard-btn" class="nav-row android-only">
+              <span class="nav-row-icon" data-icon="shield"></span>
+              <span class="nav-row-text">
+                <span>Проверка разрешений Android</span>
+                <span class="hint">Уведомления, камера и работа в фоне</span>
               </span>
               <span class="nav-row-chevron" data-icon="chevron-right"></span>
             </button>
@@ -633,9 +746,145 @@
       </section>
     </div>
 
+    <!-- Входящий звонок из канала -->
+    <div id="incoming-call-overlay" class="incoming-overlay" hidden>
+      <div class="incoming-badge">
+        <span data-icon="camera"></span>
+        <span id="inc-kind">Входящий видеозвонок</span>
+      </div>
+      <div class="incoming-center">
+        <div class="incoming-ring-wrap">
+          <div class="incoming-ring"></div>
+          <div id="inc-avatar" class="incoming-avatar">М</div>
+        </div>
+        <div>
+          <div id="inc-name" class="incoming-name">Мама</div>
+          <div id="inc-sub" class="hint" style="margin-top:6px">При ответе сразу включатся камера и микрофон</div>
+        </div>
+      </div>
+      <div class="incoming-actions">
+        <button type="button" id="inc-decline" class="danger" data-icon="hangup">Отклонить</button>
+        <button type="button" id="inc-answer" class="incoming-answer" data-icon="phone">Ответить</button>
+      </div>
+    </div>
+
+    <!-- QR-подключение, создание канала и перенос устройства -->
+    <div id="qr-sheet" class="sheet-backdrop pop" hidden>
+      <section class="sheet" role="dialog" aria-modal="true" aria-labelledby="qr-title">
+        <header class="sheet-head">
+          <h2 id="qr-title">Новый чат и QR</h2>
+          <button type="button" id="qr-close" class="icon-btn ghost" data-icon="close" aria-label="Закрыть"></button>
+        </header>
+
+        <div id="qr-mode-tabs" class="segmented" role="tablist">
+          <button type="button" data-qr-tab="create" class="active">Создать чат</button>
+          <button type="button" data-qr-tab="join">Войти по коду</button>
+          <button type="button" data-qr-tab="device">Моё устройство</button>
+        </div>
+
+        <!-- Вкладка 1: Создать новый чат или показать QR текущего -->
+        <div id="qr-pane-create" class="stack">
+          <form id="qr-create-form" class="stack" autocomplete="off">
+            <label class="field">
+              <span>Название (например, «Мама» или «Семья»)</span>
+              <input id="qr-ch-name" maxlength="40" required placeholder="Мама" />
+            </label>
+            <label class="switch-row">
+              <span>Семейная группа (несколько человек)</span>
+              <input type="checkbox" id="qr-ch-group" class="switch" />
+            </label>
+            <label class="switch-row" title="После сканирования на телефоне сразу скроются игровые комнаты и откроется настройка разрешений">
+              <span>Сразу включить «Простой режим»</span>
+              <input type="checkbox" id="qr-ch-simple" class="switch" checked />
+            </label>
+            <button type="submit" class="primary">Создать и показать QR</button>
+          </form>
+
+          <div id="qr-result" class="stack" hidden>
+            <div id="qr-svg-box" class="qr-box"></div>
+            <label id="qr-existing-simple-row" class="switch-row" hidden>
+              <span>Простой режим при подключении</span>
+              <input type="checkbox" id="qr-existing-simple" class="switch" />
+            </label>
+            <p id="qr-hint" class="hint center">Покажите этот QR-код на экране или отправьте ссылку.</p>
+            <div class="qr-actions-row">
+              <button type="button" id="qr-copy-link">Скопировать ссылку</button>
+              <button type="button" id="qr-share-link" class="primary">Поделиться</button>
+            </div>
+            <div id="qr-delete-row" class="channel-danger-row" hidden>
+              <span class="hint">Удалить чат с этого устройства</span>
+              <button type="button" id="qr-delete-channel" class="danger btn-sm">Удалить</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Вкладка 2: Войти по коду/ссылке или сканировать QR -->
+        <div id="qr-pane-join" class="stack" hidden>
+          <button type="button" id="qr-scan-camera" class="primary android-only" data-icon="qr">Сканировать QR камерой</button>
+          <form id="qr-join-form" class="stack" autocomplete="off">
+            <label class="field">
+              <span>Код или ссылка (`poich-…` или `poidev-…`)</span>
+              <input id="qr-join-input" placeholder="Вставьте код или ссылку…" spellcheck="false" />
+            </label>
+            <button type="submit" class="primary">Подключить</button>
+          </form>
+        </div>
+
+        <!-- Вкладка 3: Перенос профиля на второе своё устройство -->
+        <div id="qr-pane-device" class="stack" hidden>
+          <p class="hint">Отсканируйте этот код своим вторым устройством — перенесутся ваш профиль и все чаты. Ваши сообщения с ПК и телефона будут синхронизироваться как свои.</p>
+          <div id="qr-device-box" class="qr-box"></div>
+          <button type="button" id="qr-device-copy">Скопировать код переноса</button>
+        </div>
+      </section>
+    </div>
+
+    <!-- Пошаговый мастер разрешений Android для телефона мамы -->
+    <div id="wizard-sheet" class="sheet-backdrop pop" hidden>
+      <section class="sheet" role="dialog" aria-modal="true" aria-labelledby="wiz-title">
+        <header class="sheet-head">
+          <h2 id="wiz-title">Настройка телефона</h2>
+          <button type="button" id="wiz-close" class="icon-btn ghost" data-icon="close" aria-label="Закрыть"></button>
+        </header>
+        <p class="hint">Разрешите 3 пункта по очереди, чтобы телефон всегда принимал сообщения и видеозвонки:</p>
+
+        <div class="stack">
+          <div id="wiz-step-notif" class="wizard-step">
+            <div class="wizard-step-head">
+              <span>1. Уведомления и звонки</span>
+              <span id="wiz-badge-notif" class="wizard-done-badge" hidden>Готово</span>
+            </div>
+            <p class="hint" style="margin:0">Чтобы телефон звенел и открывал экран ответа, даже когда заблокирован.</p>
+            <button type="button" id="wiz-btn-notif" class="primary">Разрешить</button>
+          </div>
+
+          <div id="wiz-step-media" class="wizard-step">
+            <div class="wizard-step-head">
+              <span>2. Микрофон и камера</span>
+              <span id="wiz-badge-media" class="wizard-done-badge" hidden>Готово</span>
+            </div>
+            <p class="hint" style="margin:0">Чтобы вас было сразу слышно и видно при ответе на видеозвонок.</p>
+            <button type="button" id="wiz-btn-media" class="primary">Разрешить</button>
+          </div>
+
+          <div id="wiz-step-battery" class="wizard-step">
+            <div class="wizard-step-head">
+              <span>3. Работа без экономии батареи</span>
+              <span id="wiz-badge-battery" class="wizard-done-badge" hidden>Готово</span>
+            </div>
+            <p class="hint" style="margin:0">Чтобы Android не закрывал связь в фоне при выключенном экране.</p>
+            <button type="button" id="wiz-btn-battery" class="primary">Отключить экономию</button>
+          </div>
+        </div>
+
+        <button type="button" id="wiz-done-btn" class="primary" hidden>Всё готово! Начать общение</button>
+      </section>
+    </div>
+
     <div id="toast" class="toast" hidden></div>
 
     <script src="screen-view.js"></script>
     <script src="app.js"></script>
+    <script src="channels.js"></script>
   </body>
 </html>

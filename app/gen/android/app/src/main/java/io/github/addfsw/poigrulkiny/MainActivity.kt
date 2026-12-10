@@ -1,6 +1,7 @@
 package io.github.addfsw.poigrulkiny
 
 import android.Manifest
+import android.app.NotificationManager
 import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
@@ -14,10 +15,12 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -26,6 +29,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.HttpsURLConnection
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -41,8 +45,14 @@ class MainActivity : TauriActivity() {
     const val EXTRA_OPEN_CHAT = "open_chat"
     /// Нажали «Выйти» в уведомлении звонка.
     const val EXTRA_LEAVE = "leave"
+    /// Действие с приватным каналом (открыть чат, ответить или отклонить звонок).
+    const val EXTRA_CHANNEL_ACTION = "channel_action"
+    /// Активно ли сейчас окно программы (чтобы фон не слал лишние уведомления).
+    @Volatile var isForeground = false
     /// Номер запроса разрешения на камеру (см. onRequestPermissionsResult).
     private const val CAMERA_REQUEST = 2
+    private const val WIZARD_NOTIF_REQUEST = 4
+    private const val WIZARD_MEDIA_REQUEST = 5
     private const val MAX_APK_BYTES = 128L * 1024 * 1024
     // Путь APK общий даже при пересоздании Activity.
     private val updating = AtomicBoolean(false)
@@ -63,6 +73,17 @@ class MainActivity : TauriActivity() {
   /// Приглашение, с которым программу открыли (ссылка или «Поделиться»),
   /// пока интерфейс его не забрал (takeInvite).
   @Volatile private var pendingInvite: String? = null
+  @Volatile private var pendingChannelAction: String? = null
+
+  private val qrLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+    val code = result.data?.getStringExtra(QrScannerActivity.EXTRA_QR_TEXT)
+    if (result.resultCode == RESULT_OK && !code.isNullOrBlank()) {
+      webView?.evaluateJavascript(
+        "window.onAndroidQrResult && window.onAndroidQrResult(${JSONObject.quote(code)})",
+        null
+      )
+    }
+  }
 
   /// Кнопка микрофона в уведомлении звонка (CallService). Интерфейс
   /// переключает микрофон и сам сообщает новое состояние через setMuted.
@@ -114,6 +135,7 @@ class MainActivity : TauriActivity() {
       ContextCompat.RECEIVER_NOT_EXPORTED
     )
     pendingInvite = inviteText(intent)
+    pendingChannelAction = intent?.getStringExtra(EXTRA_CHANNEL_ACTION)
     requestPermissions()
   }
 
@@ -126,7 +148,7 @@ class MainActivity : TauriActivity() {
       Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
       else -> null
     }
-    return text?.takeIf { it.contains("poi-") }
+    return text?.takeIf { it.contains("poi-") || it.contains("poich-") || it.contains("poidev-") }
   }
 
   override fun onWebViewCreate(webView: WebView) {
@@ -150,7 +172,15 @@ class MainActivity : TauriActivity() {
   /// Программа на экране — сообщения чата видны в ней самой.
   override fun onResume() {
     super.onResume()
+    isForeground = true
+    PresenceService.cancelRingNotification(this)
     chatNotifier.clear()
+    webView?.evaluateJavascript("window.onAndroidPermissionsChanged && window.onAndroidPermissionsChanged()", null)
+  }
+
+  override fun onPause() {
+    isForeground = false
+    super.onPause()
   }
 
   /// Нажатие на уведомление, когда программа уже запущена.
@@ -161,6 +191,14 @@ class MainActivity : TauriActivity() {
       webView?.evaluateJavascript("window.onAndroidInvite && window.onAndroidInvite()", null)
       return
     }
+    intent.getStringExtra(EXTRA_CHANNEL_ACTION)?.let { action ->
+      pendingChannelAction = null
+      webView?.evaluateJavascript(
+        "window.onAndroidChannelAction && window.onAndroidChannelAction(${JSONObject.quote(action)})",
+        null
+      )
+      return
+    }
     val script = when {
       intent.getBooleanExtra(EXTRA_LEAVE, false) -> "window.onAndroidLeave && window.onAndroidLeave()"
       intent.getBooleanExtra(EXTRA_OPEN_CHAT, false) -> "window.onAndroidOpenChat && window.onAndroidOpenChat()"
@@ -169,7 +207,7 @@ class MainActivity : TauriActivity() {
     webView?.evaluateJavascript(script, null)
   }
 
-  /// Ответ на вопрос о камере (requestCameraPermission) — в интерфейс.
+  /// Ответ на вопрос о камере (requestCameraPermission) и мастере разрешений — в интерфейс.
   @Deprecated("Ответ на ActivityCompat.requestPermissions")
   override fun onRequestPermissionsResult(
     requestCode: Int,
@@ -180,6 +218,8 @@ class MainActivity : TauriActivity() {
     if (requestCode == CAMERA_REQUEST) {
       val granted = grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
       webView?.evaluateJavascript("window.onAndroidCamera && window.onAndroidCamera($granted)", null)
+    } else if (requestCode == WIZARD_NOTIF_REQUEST || requestCode == WIZARD_MEDIA_REQUEST) {
+      webView?.evaluateJavascript("window.onAndroidPermissionsChanged && window.onAndroidPermissionsChanged()", null)
     }
   }
 
@@ -531,6 +571,117 @@ class MainActivity : TauriActivity() {
         null
       }
       runOnUiThread { if (color != null) setDarkTheme(dark, color) else setDarkTheme(dark) }
+    }
+
+    /// Синхронизирует список каналов для фонового сервиса «На связи».
+    @JavascriptInterface
+    fun syncPresence(configJson: String, enabled: Boolean) {
+      runOnUiThread {
+        PresenceService.saveConfig(this@MainActivity, configJson, enabled)
+        val serviceIntent = Intent(this@MainActivity, PresenceService::class.java)
+        if (enabled && PresenceService.hasChannels(configJson)) {
+          try {
+            ContextCompat.startForegroundService(this@MainActivity, serviceIntent)
+          } catch (e: Exception) {
+            Log.w("PresenceService", "Не удалось запустить фоновый сервис каналов", e)
+          }
+        } else {
+          stopService(serviceIntent)
+        }
+      }
+    }
+
+    /// Открывает офлайн-сканер QR-кодов.
+    @JavascriptInterface
+    fun scanQr() {
+      runOnUiThread {
+        if (alive) qrLauncher.launch(Intent(this@MainActivity, QrScannerActivity::class.java))
+      }
+    }
+
+    /// Забирает отложенное действие канала из уведомления или экрана звонка.
+    @JavascriptInterface
+    fun takeChannelAction(): String? {
+      val action = pendingChannelAction
+      pendingChannelAction = null
+      return action
+    }
+
+    /// Закрывает уведомление и экран входящего звонка, если они активны.
+    @JavascriptInterface
+    fun dismissIncomingCall() {
+      runOnUiThread {
+        PresenceService.cancelRingNotification(this@MainActivity)
+        sendBroadcast(
+          Intent(PresenceService.ACTION_CANCEL_INCOMING_CALL).setPackage(packageName)
+        )
+      }
+    }
+
+    /// Текущее состояние разрешений для мастера настройки телефона мамы.
+    @JavascriptInterface
+    fun getWizardPermissions(): String {
+      val nm = getSystemService(NotificationManager::class.java)
+      val notifPerm = Build.VERSION.SDK_INT < 33 ||
+        ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS) ==
+          PackageManager.PERMISSION_GRANTED
+      val notif = notifPerm && nm.areNotificationsEnabled()
+      val mic = ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) ==
+        PackageManager.PERMISSION_GRANTED
+      val cam = ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) ==
+        PackageManager.PERMISSION_GRANTED
+      val pm = getSystemService(PowerManager::class.java)
+      val battery = pm.isIgnoringBatteryOptimizations(packageName)
+      return JSONObject()
+        .put("notifications", notif)
+        .put("mic", mic)
+        .put("camera", cam)
+        .put("battery", battery)
+        .toString()
+    }
+
+    /// Запрашивает шаг мастера разрешений: "notif", "media" или "battery".
+    @JavascriptInterface
+    fun requestWizardStep(step: String) {
+      runOnUiThread {
+        if (!alive) return@runOnUiThread
+        when (step) {
+          "notif" -> {
+            if (Build.VERSION.SDK_INT >= 33 &&
+              ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+              ActivityCompat.requestPermissions(
+                this@MainActivity,
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                WIZARD_NOTIF_REQUEST
+              )
+            } else {
+              val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+              startActivity(intent)
+            }
+          }
+          "media" -> {
+            ActivityCompat.requestPermissions(
+              this@MainActivity,
+              arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA),
+              WIZARD_MEDIA_REQUEST
+            )
+          }
+          "battery" -> {
+            try {
+              val intent = Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:$packageName")
+              )
+              startActivity(intent)
+            } catch (_: Exception) {
+              startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            }
+          }
+        }
+      }
     }
   }
 }

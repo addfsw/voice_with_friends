@@ -3486,10 +3486,21 @@ button.key.listening {
 
 /* --- Уведомление --- */
 
+@keyframes toast-drop {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -8px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
 .toast {
   position: fixed;
   left: 50%;
-  bottom: 18px;
+  top: 14px;
   z-index: 30;
   transform: translateX(-50%);
   width: max-content;
@@ -3500,8 +3511,14 @@ button.key.listening {
   color: var(--bg);
   font-size: 13px;
   box-shadow: var(--shadow-pop);
-  animation: rise 180ms ease-out;
+  animation: toast-drop 180ms ease-out;
   overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+#update-btn.has-update {
+  color: var(--speaking);
+  font-weight: 700;
 }
 
 @media (prefers-reduced-motion: reduce) {

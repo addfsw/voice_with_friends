@@ -11,7 +11,10 @@
 #[cfg(target_os = "android")]
 mod android;
 mod camera;
+mod channels;
 mod host;
+mod profile;
+mod qr;
 mod rooms;
 mod screen;
 #[cfg(windows)]
@@ -42,16 +45,16 @@ use vwf_proto::{PeerId, PeerInfo};
 
 use crate::host::{HostInfo, HostedServer, InternetStatus};
 
-struct AppState {
+pub(crate) struct AppState {
     /// Настройки передачи и индикаторы микрофона. Живут всё время работы
     /// программы, поэтому mute, режим и порог не сбрасываются между звонками.
-    tx: Arc<TxState>,
-    call: tokio::sync::Mutex<Option<Call>>,
-    deafened: AtomicBool,
+    pub(crate) tx: Arc<TxState>,
+    pub(crate) call: tokio::sync::Mutex<Option<Call>>,
+    pub(crate) deafened: AtomicBool,
     /// Клавиша рации в формате `Ctrl+Alt+KeyV`, `F8` и т.п.
     ptt_key: Mutex<Option<String>>,
     /// Открытая на этом компьютере комната (свой сервер).
-    host: tokio::sync::Mutex<Option<HostedServer>>,
+    pub(crate) host: tokio::sync::Mutex<Option<HostedServer>>,
     /// Свои комнаты (загружаются при запуске).
     rooms: Mutex<Option<rooms::Rooms>>,
     /// Своя аватарка (JPEG от окна, пустая — нет) и файл, где она хранится.
@@ -61,11 +64,11 @@ struct AppState {
     known: Mutex<KnownServers>,
     /// Номер текущего звонка. Растёт при каждом подключении и отключении;
     /// по нему отбрасываются события и переподключения старых звонков.
-    generation: AtomicU64,
+    pub(crate) generation: AtomicU64,
     /// Активировать доставку событий может только интерфейс именно этого подключения.
-    event_token: AtomicU64,
+    pub(crate) event_token: AtomicU64,
     /// Параметры текущего звонка — для переподключения.
-    params: Mutex<Option<CallParams>>,
+    pub(crate) params: Mutex<Option<CallParams>>,
     /// Звуки событий.
     cues: AtomicBool,
     /// Крестик окна сворачивает программу в трей (если значок в трее есть).
@@ -73,7 +76,7 @@ struct AppState {
     #[cfg_attr(mobile, allow(dead_code))]
     tray_ready: AtomicBool,
     /// Проверка микрофона до входа в комнату.
-    mic_test: Mutex<Option<MicTest>>,
+    pub(crate) mic_test: Mutex<Option<MicTest>>,
 }
 
 /// Ошибки отдаём в интерфейс строкой — он покажет её пользователю.
@@ -231,7 +234,7 @@ impl From<PeerInfo> for Peer {
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
-struct Joined {
+pub(crate) struct Joined {
     event_token: u64,
     me: Peer,
     peers: Vec<Peer>,
@@ -311,7 +314,7 @@ struct ShareStopped {
 /// с выбором «отмена / доверять новому».
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
-enum ConnectError {
+pub(crate) enum ConnectError {
     #[serde(rename_all = "camelCase")]
     Message { message: String },
     #[serde(rename_all = "camelCase")]
@@ -340,12 +343,12 @@ impl From<anyhow::Error> for ConnectError {
 
 /// С какими параметрами подключались: нужны, чтобы переподключиться.
 #[derive(Clone)]
-struct CallParams {
-    server: String,
-    name: String,
-    input: Option<String>,
-    output: Option<String>,
-    password: Option<String>,
+pub(crate) struct CallParams {
+    pub(crate) server: String,
+    pub(crate) name: String,
+    pub(crate) input: Option<String>,
+    pub(crate) output: Option<String>,
+    pub(crate) password: Option<String>,
 }
 
 #[tauri::command]
@@ -379,7 +382,7 @@ async fn connect(
 /// Пока идёт подключение (до 5 с, если сервер не отвечает; по коду приглашения
 /// дольше), `state.call` не заблокирован: иначе кнопки «Выйти», микрофона и
 /// т.п. ждали бы его.
-async fn start_call(
+pub(crate) async fn start_call(
     app: &AppHandle,
     state: &AppState,
     params: &CallParams,
@@ -813,7 +816,7 @@ fn local_status_changed(app: &AppHandle) {
 }
 
 /// Кладёт трубку и останавливает свою комнату — перед выходом из программы.
-async fn shutdown(app: &AppHandle) {
+pub(crate) async fn shutdown(app: &AppHandle) {
     let state = app.state::<AppState>();
     state.generation.fetch_add(1, Ordering::SeqCst);
     *state.params.lock().unwrap() = None;
@@ -1256,6 +1259,22 @@ pub fn run() {
                 .filter(|data| vwf_client::call::image_type(data).is_some())
                 .unwrap_or_default();
             *state.avatar_file.lock().unwrap() = Some(avatar_file);
+            let mailbox = vwf_nat::mailbox::Mailbox::from_env()
+                .unwrap_or_else(|_| vwf_nat::mailbox::Mailbox::memory());
+            let channel_mgr = Arc::new(channels::ChannelManager::new(data_dir.clone(), mailbox));
+            let emit_app = app.handle().clone();
+            channel_mgr.set_event_sink(move |event, payload| {
+                let _ = emit_app.emit(event, payload);
+            });
+            #[cfg(desktop)]
+            {
+                let show_app = app.handle().clone();
+                channel_mgr.set_on_incoming_call(move || {
+                    tray::show_window(&show_app);
+                });
+            }
+            channel_mgr.start_all();
+            app.manage(channel_mgr);
             // В Linux без библиотеки appindicator создание значка не ошибка,
             // а паника внутри tauri — ловим и её.
             #[cfg(desktop)]
@@ -1329,6 +1348,24 @@ pub fn run() {
             set_server_mute,
             kick,
             status,
+            channels::get_profile,
+            channels::update_profile,
+            channels::list_channels,
+            channels::get_channel_messages,
+            channels::mark_channel_read,
+            channels::create_channel,
+            channels::channel_invite,
+            channels::device_sync_invite,
+            channels::join_channel_invite,
+            channels::apply_device_sync,
+            channels::delete_channel,
+            channels::send_channel_message,
+            channels::start_channel_call,
+            channels::answer_channel_call,
+            channels::switch_channel_call_host,
+            channels::decline_channel_call,
+            channels::end_channel_call,
+            channels::channels_presence_config,
         ])
         .register_uri_scheme_protocol("screen", |ctx, request| {
             screen::protocol(ctx.app_handle(), request)
@@ -1378,6 +1415,9 @@ fn on_desktop_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
     }
     // Иначе аккуратно кладём трубку и останавливаем свой сервер, чтобы
     // остальные сразу увидели, что мы ушли, а не ждали таймаута.
+    if let Some(mgr) = app.try_state::<Arc<channels::ChannelManager>>() {
+        mgr.stop_all();
+    }
     tauri::async_runtime::block_on(shutdown(app));
     app.exit(0);
 }

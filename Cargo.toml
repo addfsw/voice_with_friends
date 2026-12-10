@@ -26,8 +26,10 @@ nnnoiseless = { version = "0.5", default-features = false }
 nnoiseless = { version = "0.5", default-features = false }
 opus = "0.4"
 postcard = { version = "1", features = ["alloc"] }
+qrcode = { version = "0.14", default-features = false }
 # Почтовый ящик для обмена адресами (ntfy). TLS — тот же ring, что у quinn.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+ring = "0.17"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = "0.14"
 ringbuf = "0.5"

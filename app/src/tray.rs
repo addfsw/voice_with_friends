@@ -65,6 +65,11 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
             "quit" => {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
+                    if let Some(mgr) =
+                        app.try_state::<std::sync::Arc<crate::channels::ChannelManager>>()
+                    {
+                        mgr.stop_all();
+                    }
                     crate::shutdown(&app).await;
                     app.exit(0);
                 });

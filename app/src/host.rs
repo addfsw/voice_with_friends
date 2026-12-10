@@ -146,29 +146,85 @@ impl HostedServer {
         room_file: PathBuf,
         data_dir: PathBuf,
     ) -> anyhow::Result<Self> {
-        let name = room.name.clone();
+        let room_bytes = load_or_create_room(&room_file)?;
+        Self::start_inner(
+            room.id.clone(),
+            room.name.clone(),
+            room.lan,
+            &room.password,
+            room.max_peers,
+            room_bytes,
+            Some(SocketAddr::from(([0, 0, 0, 0], DISCOVERY_PORT))),
+            false,
+            data_dir,
+        )
+        .await
+    }
+
+    /// Открывает временную комнату для звонка из приватного канала.
+    /// Если основной порт занят, автоматически выбирает свободный эфемерный порт
+    /// и сразу включает доступ через интернет, возвращая `poi-` приглашение.
+    pub async fn start_ephemeral(
+        name: String,
+        data_dir: PathBuf,
+    ) -> anyhow::Result<(Self, String)> {
+        let server = Self::start_inner(
+            "channel-call".into(),
+            name,
+            false,
+            "",
+            8,
+            vwf_nat::new_room_id(),
+            None,
+            true,
+            data_dir,
+        )
+        .await?;
+        server
+            .set_internet(true)?
+            .await
+            .map_err(|_| anyhow::anyhow!("не удалось открыть звонок"))?;
+        let invite = server.invite_code();
+        Ok((server, invite))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_inner(
+        room_id: String,
+        name: String,
+        lan_visible: bool,
+        password: &str,
+        max_peers: u32,
+        room_bytes: [u8; 16],
+        discovery: Option<SocketAddr>,
+        fallback_ephemeral_port: bool,
+        data_dir: PathBuf,
+    ) -> anyhow::Result<Self> {
         let admin_token = random_token();
-        let config = || vwf_server::Config {
-            bind: SocketAddr::from(([0, 0, 0, 0], DEFAULT_PORT)),
-            echo: false,
-            data_dir: Some(data_dir.clone()),
-            name: name.clone(),
-            discovery: Some(SocketAddr::from(([0, 0, 0, 0], DISCOVERY_PORT))),
-            admin_token: Some(admin_token.clone()),
+        let bind_on = |port: u16| {
+            let config = vwf_server::Config {
+                bind: SocketAddr::from(([0, 0, 0, 0], port)),
+                echo: false,
+                data_dir: Some(data_dir.clone()),
+                name: name.clone(),
+                discovery,
+                admin_token: Some(admin_token.clone()),
+            };
+            let socket = NatSocket::bind(SocketAddr::from(([0, 0, 0, 0], port)))?;
+            let server = vwf_server::Server::bind_with_socket(config, Some(socket.clone() as _))?;
+            anyhow::Ok((server, socket))
         };
 
         // Если комнату только что закрыли, порт освобождается не мгновенно
         // (десятки миллисекунд), поэтому немного подождём.
         let started = Instant::now();
-        let bind = || {
-            let socket = NatSocket::bind(SocketAddr::from(([0, 0, 0, 0], DEFAULT_PORT)))?;
-            let server = vwf_server::Server::bind_with_socket(config(), Some(socket.clone() as _))?;
-            anyhow::Ok((server, socket))
-        };
         let (server, socket) = loop {
-            match bind() {
+            match bind_on(DEFAULT_PORT) {
                 Ok(bound) => break bound,
                 Err(e) if is_addr_in_use(&e) => {
+                    if fallback_ephemeral_port {
+                        break bind_on(0)?;
+                    }
                     if started.elapsed() > Duration::from_secs(1) {
                         bail!(
                             "порт {DEFAULT_PORT} занят: похоже, на этом компьютере уже запущен \
@@ -183,15 +239,15 @@ impl HostedServer {
 
         let port = server.local_addr()?.port();
         let fingerprint = server.fingerprint().to_string();
-        let invite = Invite::new(load_or_create_room(&room_file)?, &fingerprint);
+        let invite = Invite::new(room_bytes, &fingerprint);
         let code = vwf_proto::short_fingerprint(&fingerprint);
         let endpoint = server.endpoint().clone();
         let locked = server.lock_switch();
         let lan = server.discovery_switch();
-        lan.store(room.lan, Ordering::Relaxed);
+        lan.store(lan_visible, Ordering::Relaxed);
         let access = server.access();
-        access.set_password(&room.password);
-        access.set_max_peers(room.max_peers);
+        access.set_password(password);
+        access.set_max_peers(max_peers);
         let task = tauri::async_runtime::spawn(server.run());
         let addresses = vwf_server::reachable_addresses(port)
             .into_iter()
@@ -213,7 +269,7 @@ impl HostedServer {
             locked,
             lan,
             access,
-            info: HostInfo { room_id: room.id.clone(), name, port, addresses, code },
+            info: HostInfo { room_id, name, port, addresses, code },
         })
     }
 
@@ -232,6 +288,10 @@ impl HostedServer {
 
     pub fn internet_status(&self) -> InternetStatus {
         InternetAccess::status(&self.internet.invite, &self.internet.active)
+    }
+
+    pub fn invite_code(&self) -> String {
+        self.internet.invite.encode()
     }
 
     /// «Никого больше не пускать»: новые участники получают отказ.

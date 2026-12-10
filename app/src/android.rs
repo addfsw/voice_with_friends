@@ -157,3 +157,135 @@ pub extern "system" fn Java_io_github_addfsw_poigrulkiny_CameraCapture_nativeCam
         vwf_client::camera::android::push_frame(frame);
     }));
 }
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PresenceConfigInput {
+    user_id: String,
+    channels: Vec<PresenceChannelInput>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PresenceChannelInput {
+    id: String,
+    name: String,
+    topic: String,
+    secret: vwf_nat::channel::ChannelSecret,
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum PresenceVerdict {
+    Ignore,
+    Text {
+        channel_id: String,
+        channel_name: String,
+        sender_name: String,
+        text: String,
+        time_ms: u64,
+    },
+    CallOffer {
+        channel_id: String,
+        channel_name: String,
+        call_id: u64,
+        caller_name: String,
+        video: bool,
+    },
+    CallStop {
+        channel_id: String,
+        call_id: u64,
+    },
+}
+
+fn inspect_envelope(config_json: &str, topic: &str, wire: &str) -> PresenceVerdict {
+    let Ok(config) = serde_json::from_str::<PresenceConfigInput>(config_json) else {
+        return PresenceVerdict::Ignore;
+    };
+    let Some(ch) = config.channels.iter().find(|c| c.topic == topic) else {
+        return PresenceVerdict::Ignore;
+    };
+    let Ok(env) = ch.secret.open(wire) else {
+        return PresenceVerdict::Ignore;
+    };
+    let is_mine = env.sender_id == config.user_id;
+    match env.payload {
+        vwf_nat::channel::ChannelPayload::Text { text } => {
+            if is_mine {
+                PresenceVerdict::Ignore
+            } else {
+                PresenceVerdict::Text {
+                    channel_id: ch.id.clone(),
+                    channel_name: ch.name.clone(),
+                    sender_name: if env.sender_name.is_empty() {
+                        ch.name.clone()
+                    } else {
+                        env.sender_name
+                    },
+                    text,
+                    time_ms: env.time_ms,
+                }
+            }
+        }
+        vwf_nat::channel::ChannelPayload::CallOffer { call_id, video, .. } => {
+            if is_mine {
+                PresenceVerdict::Ignore
+            } else {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                if now_ms.saturating_sub(env.time_ms) > 90_000 {
+                    return PresenceVerdict::Ignore;
+                }
+                PresenceVerdict::CallOffer {
+                    channel_id: ch.id.clone(),
+                    channel_name: ch.name.clone(),
+                    call_id,
+                    caller_name: if env.sender_name.is_empty() {
+                        ch.name.clone()
+                    } else {
+                        env.sender_name
+                    },
+                    video,
+                }
+            }
+        }
+        vwf_nat::channel::ChannelPayload::CallAnswered { call_id } => {
+            if is_mine {
+                PresenceVerdict::CallStop { channel_id: ch.id.clone(), call_id }
+            } else {
+                PresenceVerdict::Ignore
+            }
+        }
+        vwf_nat::channel::ChannelPayload::CallEnd { call_id }
+        | vwf_nat::channel::ChannelPayload::CallDecline { call_id } => {
+            PresenceVerdict::CallStop { channel_id: ch.id.clone(), call_id }
+        }
+        _ => PresenceVerdict::Ignore,
+    }
+}
+
+/// Разбор и расшифровка сообщения из фонового сервиса Android (`PresenceService.kt`).
+/// Паника не должна уйти в Java — там это падение всего процесса.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_addfsw_poigrulkiny_PresenceService_nativeInspectEnvelope<
+    'local,
+>(
+    mut env: jni::JNIEnv<'local>,
+    _this: jni::objects::JObject<'local>,
+    config_json: jni::objects::JString<'local>,
+    topic: jni::objects::JString<'local>,
+    wire: jni::objects::JString<'local>,
+) -> jni::sys::jstring {
+    let json = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> String {
+        let cfg: String = env.get_string(&config_json).map(Into::into).unwrap_or_default();
+        let top: String = env.get_string(&topic).map(Into::into).unwrap_or_default();
+        let msg: String = env.get_string(&wire).map(Into::into).unwrap_or_default();
+        let verdict = inspect_envelope(&cfg, &top, &msg);
+        serde_json::to_string(&verdict).unwrap_or_else(|_| r#"{"kind":"ignore"}"#.into())
+    }))
+    .unwrap_or_else(|_| r#"{"kind":"ignore"}"#.into());
+
+    env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+}

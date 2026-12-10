@@ -24,3 +24,9 @@
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;
 }
+
+# JNI-методы (CameraCapture.nativeCameraFrame, PresenceService.nativeInspectEnvelope)
+# должны сохранять имена классов и методов в релизной сборке с R8.
+-keepclasseswithmembernames,includedescriptorclasses class * {
+    native <methods>;
+}
