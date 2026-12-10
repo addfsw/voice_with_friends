@@ -7,6 +7,8 @@
 
 pub mod capture;
 pub(crate) mod codec;
+#[cfg(windows)]
+mod dxgi;
 pub mod share;
 pub mod view;
 

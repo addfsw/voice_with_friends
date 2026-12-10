@@ -4,22 +4,31 @@
 //! Media Foundation сама переводит в NV12 (в том числе из MJPEG, в котором
 //! многие камеры отдают 720p).
 
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
 use anyhow::Context;
+use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer, IMFActivate, IMFAttributes, IMFMediaType, IMFSourceReader, MF_API_VERSION,
-    MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
-    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SDK_VERSION, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
+    IMF2DBuffer, IMF2DBuffer2, IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaEvent,
+    IMFMediaType, IMFSample, IMFSourceReader, IMFSourceReaderCallback,
+    IMFSourceReaderCallback_Impl, MF_API_VERSION, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_MT_DEFAULT_STRIDE,
+    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SDK_VERSION,
+    MF_SOURCE_READER_ASYNC_CALLBACK, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF2DBuffer_LockFlags_Read,
     MFCreateAttributes, MFCreateDeviceSource, MFCreateMediaType,
     MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFMediaType_Video,
-    MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFVideoFormat_NV12,
+    MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFVideoFormat_I420, MFVideoFormat_IYUV,
+    MFVideoFormat_MJPG, MFVideoFormat_NV12, MFVideoFormat_RGB24, MFVideoFormat_RGB32,
+    MFVideoFormat_UYVY, MFVideoFormat_YUY2,
 };
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
-use windows::core::{GUID, HSTRING, Interface, PWSTR};
+use windows::Win32::System::Com::{
+    COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
+use windows::core::{GUID, HRESULT, HSTRING, Interface, PWSTR, Ref, implement};
 
 use super::{CameraInfo, CameraSource, I420};
 
@@ -29,16 +38,26 @@ const WANT_FPS: f64 = 30.0;
 
 /// Media Foundation и COM в текущем потоке. Ошибку «COM уже запущен в
 /// другом режиме» не считаем: Media Foundation работает и так.
-struct MfSession;
+struct MfSession {
+    co_initialized: bool,
+}
 
 impl MfSession {
     fn start() -> anyhow::Result<Self> {
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            MFStartup((MF_SDK_VERSION << 16) | MF_API_VERSION, MFSTARTUP_NOSOCKET)
-                .context("Media Foundation не запустилась")?;
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            if hr != RPC_E_CHANGED_MODE {
+                hr.ok().context("не удалось запустить COM")?;
+            }
+            let co_initialized = hr.is_ok();
+            if let Err(e) = MFStartup((MF_SDK_VERSION << 16) | MF_API_VERSION, MFSTARTUP_NOSOCKET) {
+                if co_initialized {
+                    CoUninitialize();
+                }
+                return Err(e).context("Media Foundation не запустилась");
+            }
+            Ok(Self { co_initialized })
         }
-        Ok(Self)
     }
 }
 
@@ -46,6 +65,9 @@ impl Drop for MfSession {
     fn drop(&mut self) {
         unsafe {
             let _ = MFShutdown();
+            if self.co_initialized {
+                CoUninitialize();
+            }
         }
     }
 }
@@ -121,40 +143,69 @@ pub fn open(id: &str) -> anyhow::Result<Box<dyn CameraSource>> {
             &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
             &HSTRING::from(id.as_str()),
         )?;
-        let source = MFCreateDeviceSource(&attributes)
-            .context("камера не открылась: она отключена или занята другой программой")?;
-
+        let (sender, samples) = mpsc::sync_channel(1);
+        let format = Arc::new(Mutex::new(None));
+        let callback: IMFSourceReaderCallback =
+            SampleCallback { sender, format: Arc::clone(&format) }.into();
         let mut reader_attributes = None;
-        MFCreateAttributes(&mut reader_attributes, 1)?;
+        MFCreateAttributes(&mut reader_attributes, 2)?;
         let reader_attributes = reader_attributes.context("пустые атрибуты")?;
         // Перевод в NV12 (и распаковку MJPEG) делает сама Media Foundation.
         reader_attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
+        reader_attributes.SetUnknown(&MF_SOURCE_READER_ASYNC_CALLBACK, &callback)?;
+        let source = MFCreateDeviceSource(&attributes)
+            .context("камера не открылась: она отключена или занята другой программой")?;
+        // После успешного создания reader сам вызывает Shutdown у источника.
         let reader = MFCreateSourceReaderFromMediaSource(&source, &reader_attributes)
+            .inspect_err(|_| {
+                let _ = source.Shutdown();
+            })
             .context("не удалось читать кадры камеры")?;
 
-        let (width, height) = choose_mode(&reader)?;
+        let native = choose_mode(&reader)?;
         let output = MFCreateMediaType()?;
         output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-        output.SetUINT64(&MF_MT_FRAME_SIZE, (u64::from(width) << 32) | u64::from(height))?;
+        output.SetUINT64(&MF_MT_FRAME_SIZE, native.GetUINT64(&MF_MT_FRAME_SIZE)?)?;
+        if let Ok(rate) = native.GetUINT64(&MF_MT_FRAME_RATE) {
+            output.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
+        }
         reader
             .SetCurrentMediaType(STREAM, None, &output)
             .context("камера не отдаёт кадры в нужном формате")?;
-        Ok(Box::new(WindowsCamera { reader, width, height, _mf: mf }))
+        *format.lock().unwrap() = Some(Format::current(&reader)?);
+        Ok(Box::new(WindowsCamera { reader, format, samples, pending: false, _mf: mf }))
     }
 }
 
 const STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
 /// Выбирает режим камеры: высота ближе всего к 720 (не больше), частота —
-/// не меньше 25 к/с, если такая есть. Возвращает размер кадра.
-unsafe fn choose_mode(reader: &IMFSourceReader) -> anyhow::Result<(u32, u32)> {
+/// не меньше 25 к/с, если такая есть. Возвращает принятый режим.
+unsafe fn choose_mode(reader: &IMFSourceReader) -> anyhow::Result<IMFMediaType> {
     unsafe {
-        let mut best: Option<(i64, IMFMediaType, u32, u32)> = None;
+        let mut best: Option<(i64, IMFMediaType)> = None;
         for index in 0.. {
             let Ok(native) = reader.GetNativeMediaType(STREAM, index) else { break };
             let Ok(size) = native.GetUINT64(&MF_MT_FRAME_SIZE) else { continue };
             let (w, h) = ((size >> 32) as u32, size as u32);
+            let Ok(subtype) = native.GetGUID(&MF_MT_SUBTYPE) else { continue };
+            if w < 2
+                || h < 2
+                || ![
+                    MFVideoFormat_NV12,
+                    MFVideoFormat_YUY2,
+                    MFVideoFormat_MJPG,
+                    MFVideoFormat_I420,
+                    MFVideoFormat_IYUV,
+                    MFVideoFormat_UYVY,
+                    MFVideoFormat_RGB24,
+                    MFVideoFormat_RGB32,
+                ]
+                .contains(&subtype)
+            {
+                continue;
+            }
             let fps = native.GetUINT64(&MF_MT_FRAME_RATE).map_or(30.0, |rate| {
                 let (num, den) = ((rate >> 32) as u32, rate as u32);
                 if den == 0 { 0.0 } else { f64::from(num) / f64::from(den) }
@@ -170,62 +221,258 @@ unsafe fn choose_mode(reader: &IMFSourceReader) -> anyhow::Result<(u32, u32)> {
             let fps_bonus = -((fps.min(WANT_FPS)) as i64);
             let score = fps_penalty + height_penalty * 10 + fps_bonus;
             if best.as_ref().is_none_or(|(s, ..)| score < *s) {
-                best = Some((score, native, w, h));
+                best = Some((score, native));
             }
         }
-        let (_, native, w, h) = best.context("камера не сообщает режимы съёмки")?;
+        let (_, native) = best.context("камера не сообщает режимы съёмки")?;
         reader.SetCurrentMediaType(STREAM, None, &native).context("режим камеры не включился")?;
-        Ok((w, h))
+        Ok(native)
     }
 }
 
-struct WindowsCamera {
-    reader: IMFSourceReader,
+/// Параметры именно выходного NV12: камера может сменить тип во время съёмки.
+#[derive(Clone, Copy)]
+struct Format {
     width: u32,
     height: u32,
-    _mf: MfSession,
+    stride: i32,
 }
 
-impl CameraSource for WindowsCamera {
-    fn frame(&mut self, _deadline: Instant) -> anyhow::Result<Option<I420>> {
-        // Чтение синхронное: камера сама отдаёт кадры со своей частотой.
+impl Format {
+    fn current(reader: &IMFSourceReader) -> anyhow::Result<Self> {
         unsafe {
-            let mut flags = 0u32;
-            let mut sample = None;
-            self.reader
-                .ReadSample(STREAM, 0, None, Some(&mut flags), None, Some(&mut sample))
-                .context("камера перестала отдавать кадры")?;
+            let media = reader.GetCurrentMediaType(STREAM)?;
+            anyhow::ensure!(
+                media.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_NV12,
+                "камера сменила формат кадров на неподдерживаемый"
+            );
+            let size = media.GetUINT64(&MF_MT_FRAME_SIZE)?;
+            let (width, height) = ((size >> 32) as u32, size as u32);
+            anyhow::ensure!(width >= 2 && height >= 2, "камера сообщила неверный размер кадра");
+            let stride = media.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(width) as i32;
+            let stride = if stride >= 0 { stride.max(width.try_into()?) } else { stride };
+            Ok(Self { width, height, stride })
+        }
+    }
+
+    fn read(&self, sample: &IMFSample) -> anyhow::Result<Option<I420>> {
+        unsafe {
+            let buffer = sample.ConvertToContiguousBuffer()?;
+            if let Ok(surface) = buffer.cast::<IMF2DBuffer2>() {
+                let (mut row, mut start) = (std::ptr::null_mut(), std::ptr::null_mut());
+                let (mut pitch, mut len) = (0, 0);
+                surface.Lock2DSize(
+                    MF2DBuffer_LockFlags_Read,
+                    &mut row,
+                    &mut pitch,
+                    &mut start,
+                    &mut len,
+                )?;
+                let _locked = BufferLock::Surface(&surface);
+                if start.is_null() || row.is_null() {
+                    return Ok(None);
+                }
+                let Some(offset) = row.addr().checked_sub(start.addr()) else { return Ok(None) };
+                let Some(available) = (len as usize).checked_sub(offset) else { return Ok(None) };
+                return Ok(self.copy(row, pitch, available));
+            }
+
+            // У старой 2D-поверхности Lock возвращает упакованную копию NV12,
+            // у обычного линейного буфера сохраняется шаг выходного медиатипа.
+            let pitch = if buffer.cast::<IMF2DBuffer>().is_ok() {
+                i32::try_from(self.width)?
+            } else {
+                self.stride
+            };
+            let mut data = std::ptr::null_mut();
+            let mut len = 0;
+            buffer.Lock(&mut data, None, Some(&mut len))?;
+            let _locked = BufferLock::Linear(&buffer);
+            Ok(self.copy(data, pitch, len as usize))
+        }
+    }
+
+    /// Буфер остаётся под Lock, пока копируются строки. Байты отступов
+    /// поверхности могут быть недоступны, поэтому срезы охватывают только пиксели.
+    unsafe fn copy(&self, data: *const u8, pitch: i32, len: usize) -> Option<I420> {
+        if data.is_null() {
+            return None;
+        }
+        let pitch = usize::try_from(pitch).ok()?;
+        let luma_len = validate_nv12_buffer(self.width as usize, self.height as usize, pitch, len)?;
+        let mut frame = I420::new(self.width, self.height);
+        let width = frame.width as usize;
+        let (y, u, v) = frame.planes_mut();
+        for (row, dest) in y.chunks_exact_mut(width).enumerate() {
+            let pixels = unsafe { std::slice::from_raw_parts(data.add(row * pitch), width) };
+            dest.copy_from_slice(pixels);
+        }
+        for (row, (u, v)) in
+            u.chunks_exact_mut(width / 2).zip(v.chunks_exact_mut(width / 2)).enumerate()
+        {
+            let pixels =
+                unsafe { std::slice::from_raw_parts(data.add(luma_len + row * pitch), width) };
+            for ((u, v), pair) in u.iter_mut().zip(v).zip(pixels.as_chunks::<2>().0) {
+                *u = pair[0];
+                *v = pair[1];
+            }
+        }
+        Some(frame)
+    }
+}
+
+/// Нужны обе плоскости с учётом шага, даже если текущая строка короче шага.
+fn validate_nv12_buffer(
+    width: usize,
+    height: usize,
+    pitch: usize,
+    buf_len: usize,
+) -> Option<usize> {
+    if width < 2 || height < 2 || pitch < width {
+        return None;
+    }
+    let y = pitch.checked_mul(height)?;
+    let required = y.checked_add(pitch.checked_mul(height / 2)?)?;
+    (required <= buf_len && required <= isize::MAX as usize).then_some(y)
+}
+
+/// Блокировка снимается и при возврате ошибки, и при раскрутке стека.
+enum BufferLock<'a> {
+    Surface(&'a IMF2DBuffer2),
+    Linear(&'a IMFMediaBuffer),
+}
+
+impl Drop for BufferLock<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = match self {
+                Self::Surface(buffer) => buffer.Unlock2D(),
+                Self::Linear(buffer) => buffer.Unlock(),
+            };
+        }
+    }
+}
+
+enum Sample {
+    Frame(Option<I420>),
+    FormatChanged,
+}
+
+#[implement(IMFSourceReaderCallback)]
+struct SampleCallback {
+    sender: mpsc::SyncSender<anyhow::Result<Sample>>,
+    format: Arc<Mutex<Option<Format>>>,
+}
+
+impl IMFSourceReaderCallback_Impl for SampleCallback_Impl {
+    fn OnReadSample(
+        &self,
+        status: HRESULT,
+        _: u32,
+        flags: u32,
+        _: i64,
+        sample: Ref<'_, IMFSample>,
+    ) -> windows::core::Result<()> {
+        let result = (|| {
+            status.ok().context("камера перестала отдавать кадры")?;
             if flags & (MF_SOURCE_READERF_ERROR.0 as u32 | MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)
                 != 0
             {
                 anyhow::bail!("камера отключилась");
             }
-            let Some(sample) = sample else { return Ok(None) };
-            let buffer = sample.ConvertToContiguousBuffer()?;
-            let (w, h) = (self.width as usize, self.height as usize);
-            if let Ok(buffer2d) = buffer.cast::<IMF2DBuffer>() {
-                let mut data = std::ptr::null_mut();
-                let mut pitch = 0i32;
-                buffer2d.Lock2D(&mut data, &mut pitch)?;
-                let frame = (pitch > 0).then(|| {
-                    let pitch = pitch as usize;
-                    let all = std::slice::from_raw_parts(data, pitch * h * 3 / 2);
-                    let (y, uv) = all.split_at(pitch * h);
-                    I420::from_nv12(self.width, self.height, y, pitch, uv, pitch)
-                });
-                let _ = buffer2d.Unlock2D();
-                return Ok(frame);
+            // Первый кадр нового формата пропускаем: размеры перечитает владелец reader.
+            if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+                return Ok(Sample::FormatChanged);
             }
-            let mut data = std::ptr::null_mut();
-            let mut len = 0u32;
-            buffer.Lock(&mut data, None, Some(&mut len))?;
-            let frame = (len as usize >= w * h * 3 / 2).then(|| {
-                let all = std::slice::from_raw_parts(data, len as usize);
-                let (y, uv) = all.split_at(w * h);
-                I420::from_nv12(self.width, self.height, y, w, uv, w)
-            });
-            let _ = buffer.Unlock();
-            Ok(frame)
+            let frame = if let Some(sample) = sample.as_ref() {
+                let format = self
+                    .format
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .context("неизвестен формат кадра камеры")?;
+                format.read(sample)?
+            } else {
+                None
+            };
+            Ok(Sample::Frame(frame))
+        })();
+        // На один ReadSample приходит один ответ. Получатель мог уже закрыть камеру.
+        let _ = self.sender.try_send(result);
+        Ok(())
+    }
+
+    fn OnFlush(&self, _: u32) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnEvent(&self, _: u32, _: Ref<'_, IMFMediaEvent>) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+struct WindowsCamera {
+    reader: IMFSourceReader,
+    format: Arc<Mutex<Option<Format>>>,
+    samples: mpsc::Receiver<anyhow::Result<Sample>>,
+    pending: bool,
+    _mf: MfSession,
+}
+
+impl CameraSource for WindowsCamera {
+    fn frame(&mut self, deadline: Instant) -> anyhow::Result<Option<I420>> {
+        if !self.pending {
+            unsafe { self.reader.ReadSample(STREAM, 0, None, None, None, None) }
+                .context("не удалось запросить кадр камеры")?;
+            self.pending = true;
         }
+        match self.samples.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(sample) => {
+                self.pending = false;
+                match sample? {
+                    Sample::FormatChanged => {
+                        *self.format.lock().unwrap() = Some(Format::current(&self.reader)?);
+                        Ok(None)
+                    }
+                    Sample::Frame(frame) => Ok(frame),
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => anyhow::bail!("камера отключилась"),
+        }
+    }
+}
+
+impl Drop for WindowsCamera {
+    fn drop(&mut self) {
+        // В асинхронном режиме Flush возвращается до вызова OnFlush.
+        unsafe {
+            let _ = self.reader.Flush(STREAM);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nv12_requires_both_planes_and_valid_stride() {
+        assert_eq!(validate_nv12_buffer(4, 2, 6, 18), Some(12));
+        assert_eq!(validate_nv12_buffer(4, 2, 3, 18), None);
+        assert_eq!(validate_nv12_buffer(1, 2, 6, 18), None);
+        assert_eq!(validate_nv12_buffer(4, 1, 6, 18), None);
+        assert_eq!(validate_nv12_buffer(4, 2, 6, 17), None);
+        assert_eq!(validate_nv12_buffer(4, 2, usize::MAX, usize::MAX), None);
+    }
+
+    #[test]
+    fn nv12_copies_padded_rows() {
+        let buf = [1, 2, 3, 4, 0, 0, 5, 6, 7, 8, 0, 0, 10, 20, 30, 40, 0, 0];
+        let format = Format { width: 4, height: 2, stride: 6 };
+        let frame = unsafe { format.copy(buf.as_ptr(), format.stride, buf.len()) }.unwrap();
+        assert_eq!(frame.y_plane(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(frame.u_plane(), &[10, 30]);
+        assert_eq!(frame.v_plane(), &[20, 40]);
+        assert!(unsafe { format.copy(std::ptr::null(), 6, buf.len()) }.is_none());
+        assert!(unsafe { format.copy(buf.as_ptr(), -6, buf.len()) }.is_none());
     }
 }

@@ -716,12 +716,14 @@ async function joinTarget(target, typed = null) {
   $("cert-warning").hidden = true;
   $("manual-error").hidden = true;
   renderJoin();
-  prepareAudio();
+  let connected = false;
   try {
+    await prepareAudio();
     avatars.clear();
     const joined = await invoke("connect", {
       args: { server: target.server, name, input, output, password: password || null },
     });
+    connected = true;
     if (password) rememberPassword(target.server, password);
     rememberRecent(target, joined);
     // Пока мы в комнате, она не проверяется: после выхода — проверить заново.
@@ -729,9 +731,14 @@ async function joinTarget(target, typed = null) {
     join.prompt = null;
     join.promptError = "";
     if (manual) closeManual();
-    enterRoom(target.server, name, joined, recentRooms()[0]?.title);
+    await enterRoom(target.server, name, joined, recentRooms()[0]?.title);
   } catch (e) {
-    androidBridge?.callEnded();
+    if (connected) {
+      await invoke("disconnect").catch((error) => console.warn("отключение:", error));
+      leaveRoom();
+    } else {
+      androidBridge?.callEnded();
+    }
     notifiedMuted = null;
     if (e?.kind === "certificateChanged") {
       showCertWarning(e);
@@ -1088,18 +1095,25 @@ async function openRoom(room) {
   join.errors.delete(`room:${room.id}`);
   renderJoin();
   let hosted = null;
-  prepareAudio();
+  let connected = false;
   try {
+    await prepareAudio();
     hosted = await invoke("start_server", { roomId: room.id });
     avatars.clear();
     const joined = await invoke("connect", {
       args: { server: hosted.localAddress, name, input, output },
     });
+    connected = true;
     call.hosting = hosted.info;
     call.hostRoom = hosted.room;
-    enterRoom(hosted.localAddress, name, joined);
+    await enterRoom(hosted.localAddress, name, joined);
   } catch (e) {
-    androidBridge?.callEnded();
+    if (connected) {
+      await invoke("disconnect").catch((error) => console.warn("отключение:", error));
+      leaveRoom();
+    } else {
+      androidBridge?.callEnded();
+    }
     notifiedMuted = null;
     if (hosted) await invoke("stop_server").catch(() => {});
     join.errors.set(`room:${room.id}`, errorText(e));
@@ -1115,14 +1129,14 @@ async function openRoom(room) {
 // ---------------------------------------------------------------------------
 
 // title — название чужой комнаты, если оно известно (для уведомлений Android).
-function enterRoom(server, name, joined, title = null) {
+async function enterRoom(server, name, joined, title = null) {
   call.server = server;
   call.title = call.hosting?.name ?? title ?? "";
   // Android: уведомление «вы в комнате» держит звонок, когда программа свёрнута.
   androidBridge?.callStarted(call.title);
   notifiedMuted = false;
   setReconnecting(false);
-  applyJoined(joined);
+  await applyJoined(joined);
   renderHostControls();
   const tab = store.get("roomTab", "people");
   selectTab(tab);
@@ -1140,6 +1154,8 @@ function enterRoom(server, name, joined, title = null) {
 
 // Сведения о комнате после (пере)подключения.
 function applyJoined(joined) {
+  closeScreenView();
+  cameraGeneration++;
   const server = call.server;
   call.me = joined.me;
   call.peers = new Map(joined.peers.map((p) => [p.id, p]));
@@ -1160,20 +1176,14 @@ function applyJoined(joined) {
   // Камеру после переподключения включаем снова (на телефоне Kotlin и не
   // переставал снимать) — плитки начнут заново с новым звонком.
   clearCameraTiles();
-  if (call.camera) {
-    invoke("start_camera", { id: call.cameraId }).catch((e) => {
-      call.camera = false;
-      androidBridge?.stopCamera();
-      renderPeers();
-      toast(capitalized(errorText(e)));
-    });
-  }
+  if (call.camera) startCamera(call.cameraId, true);
   call.chat = [];
   for (const message of [...joined.chat, ...call.chatPending]) addMessage(message, false);
   call.chatPending = [];
   renderChat(true);
   renderPeers();
   for (const [id, peer] of call.peers) applySavedVolume(id, peer.name);
+  return invoke("activate_call", { token: joined.eventToken });
 }
 
 // Связь пропала, программа пытается вернуться в комнату.
@@ -1191,17 +1201,26 @@ function setReconnecting(on, attempt = 0) {
 
 listen("call-reconnecting", ({ payload }) => {
   if (!call.me) return; // уже вышли из комнаты
+  closeScreenView();
+  cameraGeneration++;
   setReconnecting(true, payload.attempt);
 });
 
-listen("call-reconnected", ({ payload }) => {
+listen("call-reconnected", async ({ payload }) => {
   if (!call.reconnecting) return; // пока шло переподключение, нажали «Выйти»
   setReconnecting(false);
-  applyJoined(payload);
+  try {
+    await applyJoined(payload);
+  } catch (e) {
+    await invoke("disconnect").catch((error) => console.warn("Не удалось завершить звонок", error));
+    leaveRoom(errorText(e));
+    return;
+  }
   toast("Связь восстановлена");
 });
 
 function leaveRoom(reason) {
+  cameraGeneration++;
   closeScreenView();
   if (call.camera) androidBridge?.stopCamera();
   call.camera = false;
@@ -1592,8 +1611,11 @@ function peerItem(peer, isMe) {
   if (peer.muted) side.append(statusIcon(icon("mic", true), isMe ? "Микрофон выключен" : "Выключил микрофон"));
   if (peer.deafened) side.append(statusIcon(icon("headphones", true), isMe ? "Звук выключен" : "Выключил звук"));
   if (!isMe) side.append(qualityIcon(peer.id));
-  if (!isMe && savedVolumes()[peer.name] === 0) {
-    side.append(statusIcon(icon("volume-off"), "Вы заглушили его для себя"));
+  if (!isMe) {
+    const muted = statusIcon(icon("volume-off"), "Вы заглушили его для себя");
+    muted.classList.add("volume-off");
+    muted.hidden = savedVolumes()[peer.name] !== 0;
+    side.append(muted);
   }
   if (!isMe) {
     // Громкость и права хоста — в меню человека, чтобы список был чистым.
@@ -1724,16 +1746,22 @@ function peerMenu(peer) {
   title.className = "menu-title";
   title.textContent = peer.name;
 
-  const volume = volumeControl(peer.id, peer.name);
+  const muteText = document.createTextNode("");
+  const updateMute = () => {
+    const muted = savedVolumes()[peer.name] === 0;
+    muteText.textContent = muted ? "Снова слышать" : "Заглушить для себя";
+    const badge = wrap.closest("[data-id]")?.querySelector(".status-icon.volume-off");
+    if (badge) badge.hidden = !muted;
+  };
+  const volume = volumeControl(peer.id, peer.name, updateMute);
 
   const localMute = document.createElement("button");
   localMute.type = "button";
-  const mutedForMe = savedVolumes()[peer.name] === 0;
-  localMute.append(icon("volume-off"));
-  localMute.append(mutedForMe ? "Снова слышать" : "Заглушить для себя");
+  localMute.append(icon("volume-off"), muteText);
+  updateMute();
   localMute.addEventListener("click", () => {
     closeMenus();
-    setLocalMute(peer, !mutedForMe);
+    setLocalMute(peer, savedVolumes()[peer.name] !== 0);
   });
 
   // На телефоне подсказку значка не увидеть — качество связи пишем и в меню.
@@ -1800,6 +1828,11 @@ function setLocalMute(peer, muted) {
 }
 
 function closeMenus() {
+  if (capturingKey) {
+    capturingKey = false;
+    $("ptt-key").classList.remove("listening");
+    showPttKey(store.get("pttKey", null));
+  }
   for (const menu of document.querySelectorAll(".menu")) menu.hidden = true;
   $("address-btn").setAttribute("aria-expanded", "false");
   $("leave-btn").setAttribute("aria-expanded", "false");
@@ -1819,7 +1852,7 @@ function setDeafened(deafened) {
   invoke("set_deafened", { deafened });
 }
 
-function volumeControl(id, name) {
+function volumeControl(id, name, updateMute) {
   const row = document.createElement("label");
   row.className = "peer-volume";
   const label = document.createElement("span");
@@ -1838,6 +1871,7 @@ function volumeControl(id, name) {
     const volumes = savedVolumes();
     volumes[name] = Number(slider.value);
     store.set("volumes", volumes);
+    updateMute();
     invoke("set_volume", { id, volume: slider.value / 100 }).catch(() => {});
   });
   row.append(label, slider, value);
@@ -1857,6 +1891,7 @@ function applySavedVolume(id, name) {
 }
 
 listen("peer-joined", ({ payload }) => {
+  if (!call.me) return;
   call.peers.set(payload.id, payload);
   applySavedVolume(payload.id, payload.name);
   renderPeers();
@@ -1864,6 +1899,7 @@ listen("peer-joined", ({ payload }) => {
 });
 
 listen("peer-left", ({ payload }) => {
+  if (!call.me) return;
   call.peers.delete(payload.id);
   avatars.delete(payload.id);
   call.quality.delete(payload.id);
@@ -1894,8 +1930,10 @@ listen("local-status", ({ payload }) => {
 });
 
 listen("call-ended", async ({ payload }) => {
+  if (!call.me && !call.hosting) return;
   await invoke("disconnect").catch(() => {});
   if (call.hosting) await invoke("stop_server").catch(() => {});
+  if (!call.me && !call.hosting) return;
   leaveRoom(`Звонок завершён: ${payload.reason}`);
 });
 
@@ -2115,6 +2153,8 @@ function watchButton(peer, isMe) {
 // Телефон: чужой экран — слоем на весь экран поверх комнаты. Пальцами можно
 // увеличить и подвинуть картинку, двойное касание — увеличить или вернуть.
 const sv = {
+  openGen: 0,
+  pendingPeer: null,
   view: null,
   peer: null,
   kind: null, // "screen" или "camera"
@@ -2130,11 +2170,26 @@ const sv = {
 
 async function openScreenView(peer) {
   closeScreenView();
+  const gen = sv.openGen;
+  sv.pendingPeer = peer.id;
   try {
     await invoke("open_viewer", { id: peer.id, name: peer.name });
   } catch (e) {
-    return toast(errorText(e));
+    if (gen === sv.openGen) {
+      sv.pendingPeer = null;
+      toast(errorText(e));
+    }
+    return;
   }
+  if (gen !== sv.openGen || !call.me) {
+    if (gen === sv.openGen) sv.pendingPeer = null;
+    const reopened = sv.pendingPeer === peer.id || (sv.kind === "screen" && sv.peer === peer.id);
+    if (!call.me || !reopened) {
+      await invoke("stop_watching", { id: peer.id }).catch((e) => console.debug("закрытие просмотра:", e));
+    }
+    return;
+  }
+  sv.pendingPeer = null;
   sv.peer = peer.id;
   sv.kind = "screen";
   $("sv-title").textContent = `Экран: ${peer.name}`;
@@ -2183,7 +2238,15 @@ function openCameraView(id) {
 }
 
 function closeScreenView() {
-  if (!sv.view) return false;
+  sv.openGen++;
+  const wasOpening = sv.pendingPeer !== null;
+  sv.pendingPeer = null;
+  sv.pointers.clear();
+  sv.pinch = null;
+  sv.lastTap = 0;
+  clearTimeout(sv.barTimer);
+  sv.barTimer = null;
+  if (!sv.view) return wasOpening;
   const { peer, kind } = sv;
   sv.view.stop();
   if (kind === "screen") invoke("stop_watching", { id: peer }).catch(() => {});
@@ -2595,53 +2658,107 @@ document.addEventListener("visibilitychange", () => {
   for (const id of cameraTiles.keys()) syncCameraTile(id);
 });
 
-// Android: разрешение на камеру спрашивает Kotlin, ответ — сюда.
+// Android: одновременные попытки включения ждут один системный диалог.
 let cameraPermission = null;
 window.onAndroidCamera = (granted) => {
-  cameraPermission?.(Boolean(granted));
+  cameraPermission?.resolve(Boolean(granted));
   cameraPermission = null;
 };
 
 function askCameraPermission() {
   if (!androidBridge) return Promise.resolve(true);
-  return new Promise((resolve) => {
-    cameraPermission = resolve;
-    androidBridge.requestCameraPermission();
-  });
-}
-
-async function startCamera(id = store.get("camera", "")) {
-  if (isAndroid) {
-    if (!(await askCameraPermission())) {
-      toast("Без разрешения на камеру видео не включить. Его можно дать в настройках Android");
-      return;
-    }
-    if (id !== "back") id = "front";
-  }
+  if (cameraPermission) return cameraPermission.promise;
+  let answer;
+  const promise = new Promise((resolve) => { answer = resolve; });
+  cameraPermission = { promise, resolve: answer };
   try {
-    await invoke("start_camera", { id });
+    androidBridge.requestCameraPermission();
   } catch (e) {
-    toast(capitalized(errorText(e)));
-    return;
+    cameraPermission = null;
+    throw e;
   }
-  // Rust уже ждёт кадры — теперь их можно снимать (на телефоне снимает Kotlin).
-  androidBridge?.startCamera(id !== "back");
-  call.camera = true;
-  call.cameraId = id;
-  call.cameraViewers = 0;
-  renderPeers();
+  return promise;
 }
 
-async function stopCamera() {
-  androidBridge?.stopCamera();
+let cameraGeneration = 0;
+let cameraStarting = null;
+let cameraCommands = Promise.resolve();
+
+// В Rust одна камера на звонок: новый старт ждёт очистки предыдущего.
+function queueCamera(action) {
+  cameraCommands = cameraCommands.then(action).catch((e) => console.warn("Ошибка команды камеры", e));
+  return cameraCommands;
+}
+
+async function stopCameraCapture() {
+  try {
+    androidBridge?.stopCamera();
+  } finally {
+    await invoke("stop_camera").catch((e) => console.warn("Не удалось остановить камеру", e));
+  }
+}
+
+async function startCamera(id = store.get("camera", ""), alreadyPermitted = false) {
+  if (!call.me || call.reconnecting) return;
+  const generation = ++cameraGeneration;
+  cameraStarting = generation;
+  const current = () => generation === cameraGeneration && call.me && !call.reconnecting;
+  try {
+    if (isAndroid) {
+      if (!alreadyPermitted && !(await askCameraPermission())) {
+        if (current()) toast("Без разрешения на камеру видео не включить. Его можно дать в настройках Android");
+        return;
+      }
+      if (id !== "back") id = "front";
+    }
+    await queueCamera(async () => {
+      if (!current()) return;
+      try {
+        await invoke("start_camera", { id });
+        if (!current()) {
+          await stopCameraCapture();
+          return;
+        }
+        // Rust уже ждёт кадры — теперь их можно снимать.
+        androidBridge?.startCamera(id !== "back", generation);
+        call.camera = true;
+        call.cameraId = id;
+        call.cameraViewers = 0;
+        renderPeers();
+      } catch (e) {
+        await stopCameraCapture();
+        if (current()) {
+          call.camera = false;
+          call.cameraViewers = 0;
+          renderPeers();
+          toast(capitalized(errorText(e)));
+        }
+      }
+    });
+  } catch (e) {
+    if (current()) toast(capitalized(errorText(e)));
+  } finally {
+    if (cameraStarting === generation) cameraStarting = null;
+  }
+}
+
+function stopCamera() {
+  ++cameraGeneration;
+  cameraStarting = null;
   call.camera = false;
   call.cameraViewers = 0;
-  renderPeers();
-  await invoke("stop_camera").catch(() => {});
+  if (call.me) renderPeers();
+  return queueCamera(stopCameraCapture);
 }
 
+window.onAndroidCameraError = (generation) => {
+  if (generation !== cameraGeneration || !call.me) return;
+  stopCamera();
+  toast("Не удалось включить камеру телефона");
+};
+
 $("camera-btn").addEventListener("click", () => {
-  if (call.camera) stopCamera();
+  if (call.camera || cameraStarting === cameraGeneration) stopCamera();
   else startCamera();
 });
 
@@ -2721,7 +2838,8 @@ listen("camera-viewers", ({ payload }) => {
 listen("camera-stopped", ({ payload }) => {
   androidBridge?.stopCamera();
   call.camera = false;
-  renderPeers();
+  cameraGeneration++;
+  if (call.me) renderPeers();
   toast(`Камера отключилась: ${payload.reason}`);
 });
 
@@ -2852,11 +2970,23 @@ $("muted-hint").addEventListener("click", () => {
 
 let internetTimer = null;
 
+function updateRoomFlag(id, key, value) {
+  const saved = myRooms.find((room) => room.id === id);
+  if (saved) saved[key] = value;
+  if (call.hostRoom?.id === id) call.hostRoom[key] = value;
+}
+
 async function setInternet(enabled) {
+  const id = call.hostRoom?.id;
+  if (!id) return;
   try {
-    renderInternet(await invoke("set_internet", { enabled }));
+    const status = await invoke("set_internet", { enabled });
+    updateRoomFlag(id, "internet", status.enabled);
+    if (call.hostRoom?.id !== id) return;
+    renderInternet(status);
   } catch (e) {
-    $("internet").checked = false;
+    if (call.hostRoom?.id !== id) return;
+    $("internet").checked = call.hostRoom.internet;
     toast(errorText(e));
     renderInternet(null);
     return;
@@ -2906,12 +3036,14 @@ $("internet").addEventListener("change", () => setInternet($("internet").checked
 
 $("room-lan").addEventListener("change", async () => {
   if (!call.hostRoom) return;
+  const id = call.hostRoom.id;
   const visible = $("room-lan").checked;
   try {
-    await invoke("set_room_lan", { id: call.hostRoom.id, visible });
-    call.hostRoom.lan = visible;
+    await invoke("set_room_lan", { id, visible });
+    updateRoomFlag(id, "lan", visible);
   } catch (e) {
-    $("room-lan").checked = !visible;
+    if (call.hostRoom?.id !== id) return;
+    $("room-lan").checked = call.hostRoom.lan;
     toast(errorText(e));
   }
 });
@@ -3063,7 +3195,10 @@ listen("update-progress", ({ payload }) => {
 // Ход скачивания APK (MainActivity.installUpdate).
 window.onAndroidUpdate = (percent) => {
   if (percent === -1) {
-    toast("Не удалось скачать обновление. Проверьте интернет и попробуйте ещё раз");
+    toast("Не удалось скачать обновление или открыть установщик");
+    resetUpdateButton();
+  } else if (percent === -3) {
+    toast("Обновление уже загружается");
     resetUpdateButton();
   } else if (percent === -2) {
     toast("Разрешите «Поигрулькиным» устанавливать приложения и нажмите «Обновить» ещё раз");
@@ -3182,7 +3317,8 @@ const MODIFIER_CODES = new Set([
 ]);
 let capturingKey = false;
 
-$("ptt-key").addEventListener("click", () => {
+$("ptt-key").addEventListener("click", (event) => {
+  event.stopPropagation();
   capturingKey = true;
   $("ptt-key").textContent = "Нажмите клавишу… (Esc — отмена)";
   $("ptt-key").classList.add("listening");
@@ -3194,6 +3330,7 @@ window.addEventListener("keydown", async (event) => {
   capturingKey = false;
   $("ptt-key").classList.remove("listening");
   if (event.code === "Escape") {
+    event.stopImmediatePropagation();
     showPttKey(store.get("pttKey", null));
     return;
   }
@@ -3617,8 +3754,8 @@ function audioRoute() {
   return route in AUDIO_ROUTES ? route : "auto";
 }
 
-function prepareAudio() {
-  stopMicTest(false);
+async function prepareAudio() {
+  await stopMicTest(false);
   androidBridge?.prepareCall(audioRoute());
 }
 
@@ -3626,34 +3763,47 @@ function prepareAudio() {
 // Проверка микрофона до входа: запись, затем она проигрывается
 // ---------------------------------------------------------------------------
 
-const micTest = { timer: null, loudest: -120 };
+const micTest = { timer: null, starting: false, gen: 0, loudest: -120, pending: Promise.resolve() };
 
-async function startMicTest() {
+function startMicTest() {
+  if (micTest.starting || micTest.timer || call.me || join.busy || roomsBusy) return;
   const { input, output } = formValues();
-  // Телефон: режим «разговор» и выбранный динамик — как в звонке.
-  androidBridge?.prepareCall(audioRoute());
+  const generation = ++micTest.gen;
+  micTest.starting = true;
   micTest.loudest = -120;
   $("mic-test-hint").hidden = true;
-  try {
-    await invoke("mic_test_start", { input, output });
-  } catch (e) {
-    androidBridge?.callEnded();
-    finishMicTest(errorText(e));
-    return;
-  }
   document.querySelector(".mic-test").classList.add("running");
-  clearInterval(micTest.timer);
-  micTest.timer = setInterval(refreshMicTest, 80);
+  // Следующая проверка начинает работу только после остановки предыдущей.
+  micTest.pending = micTest.pending.then(async () => {
+    if (generation !== micTest.gen) return;
+    try {
+      androidBridge?.prepareCall(audioRoute());
+      await invoke("mic_test_start", { input, output });
+      if (generation !== micTest.gen) {
+        await stopBackendMicTest();
+        return;
+      }
+      micTest.starting = false;
+      micTest.timer = setInterval(() => refreshMicTest(generation), 80);
+    } catch (e) {
+      if (generation === micTest.gen) finishMicTest(errorText(e));
+    }
+  });
+  return micTest.pending;
 }
 
-async function refreshMicTest() {
+function stopBackendMicTest() {
+  return invoke("mic_test_stop").catch((e) => console.warn("Не удалось остановить проверку микрофона", e));
+}
+
+async function refreshMicTest(generation) {
   let state;
   try {
     state = await invoke("mic_test_status");
   } catch {
     return;
   }
-  if (!micTest.timer) return;
+  if (generation !== micTest.gen || !micTest.timer) return;
   const bar = $("mic-test-bar");
   const label = $("mic-test-label");
   if (state.phase === "recording") {
@@ -3690,11 +3840,15 @@ function finishMicTest(problem) {
 // Останавливает проверку. `endAudio` — на телефоне выйти из режима «разговор»
 // (не нужно, если сразу начинается звонок).
 function stopMicTest(endAudio) {
-  if (!micTest.timer) return;
+  if (!micTest.starting && !micTest.timer) return micTest.pending;
+  const starting = micTest.starting;
+  ++micTest.gen;
+  micTest.starting = false;
   clearInterval(micTest.timer);
   micTest.timer = null;
-  invoke("mic_test_stop").catch(() => {});
-  if (endAudio) androidBridge?.callEnded();
+  // Незавершённый mic_test_start сам освободит устройство после ответа.
+  if (!starting) micTest.pending = micTest.pending.then(stopBackendMicTest);
+  if (endAudio && !call.me) androidBridge?.callEnded();
   document.querySelector(".mic-test").classList.remove("running");
   $("mic-test-label").textContent = "Проверить микрофон";
   const bar = $("mic-test-bar");
@@ -3702,10 +3856,11 @@ function stopMicTest(endAudio) {
   bar.classList.remove("active");
   $("mic-test-hint").classList.remove("error");
   $("mic-test-hint").hidden = true;
+  return micTest.pending;
 }
 
 $("mic-test-btn").addEventListener("click", () => {
-  if (micTest.timer) stopMicTest(true);
+  if (micTest.starting || micTest.timer) stopMicTest(true);
   else startMicTest();
 });
 

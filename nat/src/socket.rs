@@ -30,7 +30,16 @@ pub struct NatSocket {
     /// Ждущие ответа STUN-запросы.
     pending: Mutex<HashMap<TransactionId, oneshot::Sender<SocketAddr>>>,
     /// Кому сообщать, с каких адресов пришли «пробойники».
-    punches: Mutex<Option<mpsc::UnboundedSender<SocketAddr>>>,
+    punches: Mutex<Option<mpsc::Sender<SocketAddr>>>,
+}
+
+/// Отмена запроса (включая внешний timeout) тоже освобождает запись.
+struct PendingStun<'a>(&'a NatSocket, TransactionId);
+
+impl Drop for PendingStun<'_> {
+    fn drop(&mut self) {
+        self.0.pending.lock().unwrap().remove(&self.1);
+    }
 }
 
 impl fmt::Debug for NatSocket {
@@ -82,6 +91,7 @@ impl NatSocket {
         let id: TransactionId = crate::random_bytes();
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
+        let _pending = PendingStun(self, id);
         let request = stun::binding_request(&id);
 
         // UDP может потерять пакет — повторяем запрос несколько раз.
@@ -99,7 +109,6 @@ impl NatSocket {
                 Err(_) => continue,
             }
         }
-        self.pending.lock().unwrap().remove(&id);
         result.with_context(|| format!("STUN-сервер {server} не ответил"))
     }
 
@@ -107,8 +116,8 @@ impl NatSocket {
     /// по которому его на самом деле видно, — он может отличаться от того, что
     /// хост узнал у STUN (например, если STUN у него ходит через VPN, а к нам —
     /// напрямую). Подписчик один: новый вызов заменяет прежнего.
-    pub fn watch_punches(&self) -> mpsc::UnboundedReceiver<SocketAddr> {
-        let (tx, rx) = mpsc::unbounded_channel();
+    pub fn watch_punches(&self) -> mpsc::Receiver<SocketAddr> {
+        let (tx, rx) = mpsc::channel(32);
         *self.punches.lock().unwrap() = Some(tx);
         rx
     }
@@ -119,7 +128,7 @@ impl NatSocket {
             return false;
         }
         if let Some(tx) = self.punches.lock().unwrap().as_ref() {
-            let _ = tx.send(from);
+            let _ = tx.try_send(from);
         }
         true
     }
@@ -154,19 +163,21 @@ impl AsyncUdpSocket for NatSocket {
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
         let count = ready!(self.inner.poll_recv(cx, bufs, meta))?;
-        for (buf, meta) in bufs.iter().zip(meta.iter_mut()).take(count) {
+        for (buf, meta) in bufs.iter_mut().zip(meta.iter_mut()).take(count) {
             let stride = meta.stride.max(1);
-            let first = &buf[..meta.len.min(stride)];
-            if self.take_punch(first, meta.addr) {
-                meta.len = 0;
-            } else if self.take_stun(first) {
-                // Остальные сегменты из той же пачки — тоже ответы STUN.
-                for segment in buf[..meta.len].chunks(stride).skip(1) {
-                    self.take_stun(segment);
+            let mut kept = 0;
+            for offset in (0..meta.len).step_by(stride) {
+                let end = (offset + stride).min(meta.len);
+                let segment = &buf[offset..end];
+                if self.take_stun(segment) || self.take_punch(segment, meta.addr) {
+                    continue;
                 }
-                // Пустую датаграмму quinn просто пропустит.
-                meta.len = 0;
+                if kept != offset {
+                    buf.copy_within(offset..end, kept);
+                }
+                kept += end - offset;
             }
+            meta.len = kept;
         }
         Poll::Ready(Ok(count))
     }
@@ -185,5 +196,25 @@ impl AsyncUdpSocket for NatSocket {
 
     fn may_fragment(&self) -> bool {
         self.inner.may_fragment()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_stun_releases_pending_id() {
+        let socket = NatSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = socket.local_addr().unwrap();
+        let mut request = Box::pin(socket.stun(addr, Duration::from_secs(30)));
+        tokio::select! {
+            biased;
+            _ = &mut request => panic!("запрос завершился без ответа"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(socket.pending.lock().unwrap().len(), 1);
+        drop(request);
+        assert!(socket.pending.lock().unwrap().is_empty());
     }
 }

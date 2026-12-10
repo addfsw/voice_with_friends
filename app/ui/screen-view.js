@@ -12,6 +12,8 @@
 // camera: { layer } — показывать камеру участника в слое layer (0 — для
 // маленькой плитки); слой меняется методом setLayer без перезапуска.
 
+let nextCameraToken = 1;
+
 function createScreenView({ peer, canvas, img, onFrame, onFail, camera = null }) {
   const { listen } = window.__TAURI__.event;
   const { invoke, convertFileSrc, Channel } = window.__TAURI__.core;
@@ -22,6 +24,7 @@ function createScreenView({ peer, canvas, img, onFrame, onFail, camera = null })
   const timers = [];
   let stopped = false;
   let unlisten = null;
+  const token = camera ? nextCameraToken++ : null;
 
   // --- Основной путь: WebCodecs ---
 
@@ -31,7 +34,8 @@ function createScreenView({ peer, canvas, img, onFrame, onFail, camera = null })
   let waitingKeyframe = true;
   let lastAsk = 0;
   let lastOutput = 0;
-  let firstPacket = 0;
+  let firstPacket = null;
+  let lastPacket = null;
   let failures = 0;
   let direct = false;
 
@@ -75,33 +79,52 @@ function createScreenView({ peer, canvas, img, onFrame, onFail, camera = null })
   }
 
   function onDecoded(frame) {
-    if (stopped) return frame.close();
-    lastOutput = performance.now();
-    failures = 0;
-    if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-      canvas.width = frame.displayWidth;
-      canvas.height = frame.displayHeight;
+    try {
+      if (stopped || !direct) return;
+      lastOutput = performance.now();
+      failures = 0;
+      if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+        canvas.width = frame.displayWidth;
+        canvas.height = frame.displayHeight;
+      }
+      ctx.drawImage(frame, 0, 0);
+      canvas.hidden = false;
+      onFrame(frame.displayWidth, frame.displayHeight);
+    } finally {
+      frame.close();
     }
-    ctx.drawImage(frame, 0, 0);
-    canvas.hidden = false;
-    onFrame(frame.displayWidth, frame.displayHeight);
-    frame.close();
+  }
+
+  function closeDecoder() {
+    const old = decoder;
+    decoder = null;
+    codec = null;
+    if (old && old.state !== "closed") old.close();
   }
 
   function onDecoderError(error) {
     console.warn("декодер:", error);
-    decoder = null;
+    closeDecoder();
     failures += 1;
-    if (failures >= 3) useJpeg("декодер видеокарты выдаёт ошибки");
+    if (failures >= 3) useJpeg("декодер видеокарты выдаёт ошибки").catch(onStartError);
     else askKeyframe();
   }
 
   function configure(newCodec) {
-    if (decoder && decoder.state !== "closed") decoder.close();
-    codec = newCodec;
-    decoder = new VideoDecoder({ output: onDecoded, error: onDecoderError });
-    // Без description декодер ждёт поток Annex B — именно такой даёт OpenH264.
-    decoder.configure({ codec, optimizeForLatency: true });
+    closeDecoder();
+    const next = new VideoDecoder({
+      output: onDecoded,
+      error: (error) => { if (decoder === next) onDecoderError(error); },
+    });
+    decoder = next;
+    // Без description декодер получает поток Annex B от OpenH264.
+    try {
+      next.configure({ codec: newCodec, optimizeForLatency: true });
+      codec = newCodec;
+    } catch (error) {
+      closeDecoder();
+      throw error;
+    }
   }
 
   function onPacket(message) {
@@ -112,7 +135,9 @@ function createScreenView({ peer, canvas, img, onFrame, onFail, camera = null })
     const frameNo = view.getUint32(0, true);
     const keyframe = packet[4] !== 0;
     const data = packet.subarray(VIDEO_HEADER);
-    if (!firstPacket) firstPacket = performance.now();
+    const now = performance.now();
+    if (lastPacket === null || now - lastPacket >= 2000) firstPacket = now;
+    lastPacket = now;
 
     // Пропущенный кадр ломает все следующие до опорного.
     const gap = expected !== null && frameNo !== expected;
@@ -121,12 +146,12 @@ function createScreenView({ peer, canvas, img, onFrame, onFail, camera = null })
       return;
     }
     expected = (frameNo + 1) >>> 0;
-    if (keyframe) {
-      const spsCodec = codecFromSps(data) ?? codec ?? "avc1.42E01F";
-      if (!decoder || decoder.state === "closed" || spsCodec !== codec) configure(spsCodec);
-      waitingKeyframe = false;
-    }
     try {
+      if (keyframe) {
+        const spsCodec = codecFromSps(data) ?? codec ?? "avc1.42E01F";
+        if (!decoder || decoder.state === "closed" || spsCodec !== codec) configure(spsCodec);
+        waitingKeyframe = false;
+      }
       decoder.decode(
         new EncodedVideoChunk({
           type: keyframe ? "key" : "delta",
@@ -142,10 +167,12 @@ function createScreenView({ peer, canvas, img, onFrame, onFail, camera = null })
   // Страховка: кадры идут, а на экране ничего — переходим на JPEG.
   timers.push(
     setInterval(() => {
-      if (!direct || !firstPacket) return;
+      if (!direct || firstPacket === null) return;
       const now = performance.now();
       const since = Math.max(firstPacket, lastOutput);
-      if (now - since > 4000) useJpeg("видеокарта не показала ни кадра");
+      if (lastPacket > lastOutput && now - since > 4000 && now - lastPacket < 2000) {
+        useJpeg("видеокарта не показала ни кадра").catch(onStartError);
+      }
     }, 1000),
   );
 
@@ -194,21 +221,24 @@ function createScreenView({ peer, canvas, img, onFrame, onFail, camera = null })
 
   async function useJpeg(reason) {
     if (jpeg || stopped) return;
+    direct = false;
+    for (const timer of timers.splice(0)) clearInterval(timer);
+    closeDecoder();
+    canvas.hidden = true;
     if (camera) {
       // Камеру через JPEG не показываем: плитка вернётся к аватарке.
       console.warn(`камера ${peer} не показывается: ${reason ?? "нет WebCodecs"}`);
-      direct = false;
-      canvas.hidden = true;
+      unsubscribeCamera();
       onFail?.();
       return;
     }
     if (reason) console.warn(`переключаюсь на JPEG: ${reason}`);
-    direct = false;
     jpeg = true;
-    if (decoder && decoder.state !== "closed") decoder.close();
-    decoder = null;
-    canvas.hidden = true;
     await invoke("subscribe_screen", { id: peer, direct: false, channel: new Channel() });
+  }
+
+  function unsubscribeCamera() {
+    invoke("unsubscribe_camera", { id: peer, token }).catch((e) => console.debug("закрытие камеры:", e));
   }
 
   async function start() {
@@ -218,7 +248,8 @@ function createScreenView({ peer, canvas, img, onFrame, onFail, camera = null })
       const channel = new Channel();
       channel.onmessage = onPacket;
       if (camera) {
-        await invoke("subscribe_camera", { id: peer, layer: camera.layer, channel });
+        await invoke("subscribe_camera", { id: peer, layer: camera.layer, token, channel });
+        if (stopped || !direct) unsubscribeCamera();
       } else {
         await invoke("subscribe_screen", { id: peer, direct: true, channel });
       }
@@ -227,10 +258,12 @@ function createScreenView({ peer, canvas, img, onFrame, onFail, camera = null })
     }
   }
 
-  start().catch((e) => {
+  function onStartError(e) {
+    if (stopped) return;
     console.warn("просмотр не начался:", e);
     onFail?.();
-  });
+  }
+  start().catch(onStartError);
 
   return {
     // Камера: другой слой (плитка стала больше или меньше). Сервер
@@ -238,12 +271,12 @@ function createScreenView({ peer, canvas, img, onFrame, onFail, camera = null })
     setLayer(layer) {
       if (!camera || stopped || layer === camera.layer) return;
       camera.layer = layer;
-      invoke("set_camera_layer", { id: peer, layer }).catch(() => {});
+      invoke("set_camera_layer", { id: peer, layer, token }).catch(() => {});
     },
     // Перестать показывать. Экран: кадры перестанут приходить, когда Rust
     // забудет подписку (`stop_watching`); камера отписывается сама.
     stop() {
-      if (camera && !stopped) invoke("unsubscribe_camera", { id: peer }).catch(() => {});
+      if (camera && !stopped) unsubscribeCamera();
       stopped = true;
       direct = false;
       jpeg = false;
@@ -251,8 +284,7 @@ function createScreenView({ peer, canvas, img, onFrame, onFail, camera = null })
       unlisten?.();
       img?.removeEventListener("load", onLoad);
       img?.removeEventListener("error", onError);
-      if (decoder && decoder.state !== "closed") decoder.close();
-      decoder = null;
+      closeDecoder();
       canvas.hidden = true;
       if (img) {
         img.hidden = true;

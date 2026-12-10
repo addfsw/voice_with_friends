@@ -43,7 +43,10 @@ pub enum Mailbox {
         base: String,
     },
     /// Ящик в памяти процесса — для тестов.
-    Memory(Arc<Mutex<HashMap<String, MemoryTopic>>>),
+    Memory {
+        topics: Arc<Mutex<HashMap<String, MemoryTopic>>>,
+        loopback_only: bool,
+    },
 }
 
 /// Тема ящика в памяти: подписчики и недавние сообщения (как кэш ntfy).
@@ -64,7 +67,16 @@ impl Mailbox {
     }
 
     pub fn memory() -> Self {
-        Mailbox::Memory(Arc::default())
+        Mailbox::Memory { topics: Arc::default(), loopback_only: false }
+    }
+
+    /// Замкнутый на loopback транспорт для интеграционных тестов с локальным STUN.
+    pub fn loopback_for_tests() -> Self {
+        Mailbox::Memory { topics: Arc::default(), loopback_only: true }
+    }
+
+    pub fn is_loopback_only(&self) -> bool {
+        matches!(self, Self::Memory { loopback_only: true, .. })
     }
 
     pub async fn publish(&self, topic: &str, text: &str) -> anyhow::Result<()> {
@@ -79,7 +91,7 @@ impl Mailbox {
                     .with_context(|| format!("сервис обмена адресами ({base}) недоступен"))?;
                 check_status(response.status())
             }
-            Mailbox::Memory(topics) => {
+            Mailbox::Memory { topics, .. } => {
                 let mut topics = topics.lock().unwrap();
                 let entry = memory_topic(&mut topics, topic);
                 entry.history.push((Instant::now(), text.to_string()));
@@ -94,15 +106,28 @@ impl Mailbox {
     pub async fn recent(&self, topic: &str, window: Duration) -> anyhow::Result<Vec<String>> {
         match self {
             Mailbox::Ntfy { client, base } => {
-                let response = client
+                let mut response = client
                     .get(format!("{base}/{topic}/json?poll=1&since={}s", window.as_secs()))
                     .timeout(Duration::from_secs(10))
                     .send()
                     .await
                     .with_context(|| format!("сервис обмена адресами ({base}) недоступен"))?;
                 check_status(response.status())?;
-                let body =
-                    response.bytes().await.context("сервис обмена адресами оборвал ответ")?;
+                const LIMIT: usize = 512 * 1024;
+                anyhow::ensure!(
+                    response.content_length().is_none_or(|n| n <= LIMIT as u64),
+                    "слишком большой ответ сервиса обмена адресами"
+                );
+                let mut body = Vec::new();
+                while let Some(chunk) =
+                    response.chunk().await.context("сервис обмена адресами оборвал ответ")?
+                {
+                    anyhow::ensure!(
+                        chunk.len() <= LIMIT - body.len(),
+                        "слишком большой ответ сервиса обмена адресами"
+                    );
+                    body.extend_from_slice(&chunk);
+                }
                 Ok(body
                     .split(|&b| b == b'\n')
                     .filter_map(|line| serde_json::from_slice::<NtfyLine>(line).ok())
@@ -110,7 +135,7 @@ impl Mailbox {
                     .map(|line| line.message.unwrap_or_default())
                     .collect())
             }
-            Mailbox::Memory(topics) => {
+            Mailbox::Memory { topics, .. } => {
                 let mut topics = topics.lock().unwrap();
                 let entry = memory_topic(&mut topics, topic);
                 Ok(entry
@@ -132,13 +157,18 @@ impl Mailbox {
                 let url = format!("{base}/{topic}/json");
                 tokio::spawn(ntfy_subscription(client.clone(), url, tx));
             }
-            Mailbox::Memory(topics) => {
+            Mailbox::Memory { topics, .. } => {
                 let mut sub = memory_topic(&mut topics.lock().unwrap(), topic).tx.subscribe();
                 let _ = tx.send(MailboxEvent::Open);
                 tokio::spawn(async move {
-                    while let Ok(text) = sub.recv().await {
-                        if tx.send(MailboxEvent::Message(text)).is_err() {
-                            break;
+                    loop {
+                        tokio::select! {
+                            () = tx.closed() => break,
+                            event = sub.recv() => match event {
+                                Ok(text) => if tx.send(MailboxEvent::Message(text)).is_err() { break },
+                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(broadcast::error::RecvError::Closed) => break,
+                            }
                         }
                     }
                 });
@@ -195,17 +225,22 @@ async fn ntfy_subscription(
             Some(id) => client.get(format!("{url}?since={id}")),
             None => client.get(&url),
         };
-        let mut response = match request.send().await {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => {
-                debug!("почтовый ящик: {}", r.status());
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(30));
-                continue;
-            }
-            Err(e) => {
-                debug!("почтовый ящик: {e}");
-                tokio::time::sleep(backoff).await;
+        let response = tokio::select! {
+            () = tx.closed() => return,
+            res = tokio::time::timeout(Duration::from_secs(20), request.send()) => res,
+        };
+        let mut response = match response {
+            Ok(Ok(r)) if r.status().is_success() => r,
+            result => {
+                match result {
+                    Ok(Ok(r)) => debug!("почтовый ящик: {}", r.status()),
+                    Ok(Err(e)) => debug!("почтовый ящик: {e}"),
+                    Err(_) => debug!("почтовый ящик не ответил вовремя"),
+                }
+                tokio::select! {
+                    () = tx.closed() => return,
+                    () = tokio::time::sleep(backoff) => {}
+                }
                 backoff = (backoff * 2).min(Duration::from_secs(30));
                 continue;
             }
@@ -213,6 +248,7 @@ async fn ntfy_subscription(
         backoff = Duration::from_secs(1);
 
         let mut pending = Vec::new();
+        let mut discard = false;
         loop {
             let chunk = tokio::select! {
                 // Подписка больше не нужна — закрываем соединение сразу, а не
@@ -224,10 +260,23 @@ async fn ntfy_subscription(
                 Ok(Ok(Some(chunk))) => chunk,
                 _ => break, // конец потока, ошибка или тишина — переподключаемся
             };
-            pending.extend_from_slice(&chunk);
-            while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
-                let line: Vec<u8> = pending.drain(..=pos).collect();
-                let Ok(line) = serde_json::from_slice::<NtfyLine>(&line) else { continue };
+            // Учитываем границы строк и тогда, когда один сетевой chunk содержит много сообщений.
+            for part in chunk.split_inclusive(|&byte| byte == b'\n') {
+                if part.len() > 64 * 1024 - pending.len() {
+                    pending.clear();
+                    discard = true;
+                } else if !discard {
+                    pending.extend_from_slice(part);
+                }
+                if part.last() != Some(&b'\n') {
+                    continue;
+                }
+                if std::mem::take(&mut discard) {
+                    continue;
+                }
+                let line = serde_json::from_slice::<NtfyLine>(&pending);
+                pending.clear();
+                let Ok(line) = line else { continue };
                 let event = match line.event.as_str() {
                     "open" => MailboxEvent::Open,
                     "message" => {

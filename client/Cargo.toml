@@ -21,6 +21,7 @@ if-addrs.workspace = true
 nnnoiseless.workspace = true
 opus.workspace = true
 quinn.workspace = true
+tempfile = "3"
 ringbuf.workspace = true
 rustls.workspace = true
 tokio.workspace = true
@@ -32,7 +33,7 @@ openh264 = "0.9"
 thread-priority = "3"
 jpeg-encoder = "0.7"
 
-# Захват экрана. На Windows — xcap (DXGI для мониторов, GDI для окон).
+# Захват экрана. На Windows — Desktop Duplication и запасной GDI через xcap.
 # В Linux xcap требует PipeWire, а нам Linux нужен только для проверок,
 # поэтому там свой простой захват через X11.
 # Эхоподавление (WebRTC AEC3). На Android эхо убирает сам телефон в режиме
@@ -46,9 +47,16 @@ xcap = { version = "0.9", default-features = false }
 # что уже есть в дереве зависимостей.
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
 ] }
+# Макрос реализации COM-интерфейса обращается к windows_core напрямую.
+windows-core = "0.62"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = "0.13"

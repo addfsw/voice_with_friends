@@ -269,7 +269,7 @@ impl NoiseSuppressor {
     /// (0..1): нейросеть узнаёт речь и тогда, когда она тихая.
     fn process(&mut self, frame: &mut [f32; FRAME_SAMPLES]) -> f32 {
         let mut voice = 0f32;
-        for chunk in frame.chunks_exact_mut(DenoiseState::FRAME_SIZE) {
+        for chunk in frame.as_chunks_mut::<{ DenoiseState::FRAME_SIZE }>().0 {
             // RNNoise ждёт сэмплы в масштабе 16-битного звука, а не [-1, 1].
             for (dst, s) in self.input.iter_mut().zip(chunk.iter()) {
                 *dst = s * 32768.0;
@@ -342,10 +342,10 @@ impl EchoCanceller {
             self.render.clear();
             self.render.extend(buf.drain(..n));
         }
-        for chunk in self.render.chunks_exact(AEC_FRAME) {
+        for chunk in self.render.as_chunks::<AEC_FRAME>().0 {
             let _ = self.apm.process_render_f32(&[chunk], &mut [&mut self.output]);
         }
-        for chunk in frame.chunks_exact_mut(AEC_FRAME) {
+        for chunk in frame.as_chunks_mut::<AEC_FRAME>().0 {
             self.input.copy_from_slice(chunk);
             if self.apm.process_capture_f32(&[&self.input], &mut [&mut self.output]).is_ok() {
                 chunk.copy_from_slice(&self.output);
@@ -428,8 +428,13 @@ impl Agc {
     /// Усиливает кадр. `level_db` — его громкость до усиления, `speech` —
     /// есть ли в нём речь (только по таким кадрам подстраивается усиление).
     pub fn process(&mut self, frame: &mut [f32; FRAME_SAMPLES], level_db: f32, speech: bool) {
+        for sample in frame.iter_mut() {
+            if !sample.is_finite() {
+                *sample = 0.0;
+            }
+        }
         let start = self.gain_db;
-        if speech {
+        if speech && level_db.is_finite() {
             let want = (AGC_TARGET_DB - level_db).clamp(AGC_MIN_GAIN_DB, AGC_MAX_GAIN_DB);
             self.gain_db = if want > self.gain_db {
                 (self.gain_db + AGC_UP_DB).min(want)
@@ -440,7 +445,7 @@ impl Agc {
         let peak = frame.iter().fold(0f32, |m, s| m.max(s.abs()));
         if peak > 0.0 {
             let limit_db = 20.0 * (AGC_LIMIT / peak).log10();
-            self.gain_db = self.gain_db.min(limit_db);
+            self.gain_db = self.gain_db.min(limit_db.max(AGC_MIN_GAIN_DB));
         }
         // Внутри кадра усиление меняется плавно — без щелчков на стыках.
         let (from, to) = (db_to_gain(start), db_to_gain(self.gain_db));
@@ -855,22 +860,41 @@ impl Mixer {
     /// в `audio::start_playback`.
     pub fn spawn_output(
         self: &Arc<Self>,
-        mut playback: HeapProd<f32>,
+        playback: HeapProd<f32>,
         device_rate: u32,
+        wakeup: Arc<Wakeup>,
+        lead_ms: u32,
+    ) -> anyhow::Result<MixerOutput> {
+        self.spawn_output_with_rate(
+            playback,
+            Arc::new(AtomicU32::new(device_rate)),
+            wakeup,
+            lead_ms,
+        )
+    }
+
+    /// На Android частоту нового маршрута узнаём без перезапуска самого микшера.
+    pub(crate) fn spawn_output_with_rate(
+        self: &Arc<Self>,
+        mut playback: HeapProd<f32>,
+        device_rate: Arc<AtomicU32>,
         wakeup: Arc<Wakeup>,
         lead_ms: u32,
     ) -> anyhow::Result<MixerOutput> {
         let mixer = self.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
-        let lead = (device_rate * lead_ms / 1000) as usize;
         let thread = thread::Builder::new().name("vwf-mixer".into()).spawn(move || {
-            let mut resampler = Resampler::new(SAMPLE_RATE, device_rate);
+            let mut resampler = Resampler::new(SAMPLE_RATE, device_rate.load(Ordering::Relaxed));
             let mut frame = [0f32; FRAME_SAMPLES];
             crate::audio::raise_thread_priority();
             wakeup.register();
             while !thread_stop.load(Ordering::Relaxed) {
-                while playback.occupied_len() < lead {
+                let rate = device_rate.load(Ordering::Relaxed);
+                resampler.set_rates(SAMPLE_RATE, rate);
+                let lead = (u64::from(rate) * u64::from(lead_ms) / 1000)
+                    .min(playback.capacity().get() as u64) as usize;
+                while playback.occupied_len() < lead && !thread_stop.load(Ordering::Relaxed) {
                     mixer.mix_frame(&mut frame);
                     for &s in &frame {
                         resampler.push(s, |x| {
@@ -910,6 +934,38 @@ impl Drop for MixerOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agc_recovers_after_infinite_sample() {
+        let mut agc = Agc::default();
+        let mut frame = [0.1; FRAME_SAMPLES];
+        frame[0] = f32::INFINITY;
+        frame[1] = f32::NAN;
+        agc.process(&mut frame, f32::INFINITY, true);
+        assert!(frame.iter().all(|s| s.is_finite()));
+        let mut next = [0.1; FRAME_SAMPLES];
+        agc.process(&mut next, -20.0, true);
+        assert!(next[0] > 0.0 && agc.gain_db().is_finite());
+    }
+
+    #[test]
+    fn large_playback_lead_stops_with_a_full_buffer() {
+        use ringbuf::{HeapRb, traits::Split};
+        let (producer, consumer) = HeapRb::<f32>::new(FRAME_SAMPLES).split();
+        let mixer = Arc::new(Mixer::new(Delay::default()));
+        let output = mixer.spawn_output(producer, SAMPLE_RATE, Arc::default(), 1000).unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        while consumer.occupied_len() < FRAME_SAMPLES && Instant::now() < until {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(consumer.occupied_len(), FRAME_SAMPLES);
+        let (done, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            drop(output);
+            let _ = done.send(());
+        });
+        receiver.recv_timeout(Duration::from_secs(1)).unwrap();
+    }
 
     fn sine_frame(start: usize) -> [f32; FRAME_SAMPLES] {
         std::array::from_fn(|i| {
@@ -980,9 +1036,9 @@ mod tests {
             })
             .collect();
         let (mut before, mut after) = (0f32, 0f32);
-        for (k, chunk) in voice.chunks_exact(FRAME_SAMPLES).enumerate() {
+        for (k, chunk) in voice.as_chunks::<FRAME_SAMPLES>().0.iter().enumerate() {
             state.push_echo_ref(&silence);
-            let mut frame: [f32; FRAME_SAMPLES] = chunk.try_into().unwrap();
+            let mut frame = *chunk;
             if k >= 100 {
                 before += frame.iter().map(|s| s * s).sum::<f32>();
             }

@@ -301,6 +301,18 @@ pub enum ServerMsg {
     },
 }
 
+/// При входе сервер проверяет, что снимок комнаты поместится в одно приветствие.
+pub fn fits_control_message<M: Serialize>(msg: &M) -> bool {
+    postcard::experimental::serialized_size(msg).is_ok_and(|n| n <= MAX_CONTROL_MSG)
+}
+
+/// Сравнение отпечатков фиксированной длины не прерывается на первом отличии.
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    use subtle::ConstantTimeEq;
+    Sha256::digest(a.as_bytes()).ct_eq(&Sha256::digest(b.as_bytes())).into()
+}
+
 /// Записывает сообщение в поток: `[длина u32 LE][postcard]`.
 pub async fn write_msg<W, M>(w: &mut W, msg: &M) -> anyhow::Result<()>
 where
@@ -308,6 +320,7 @@ where
     M: Serialize,
 {
     let body = postcard::to_allocvec(msg)?;
+    anyhow::ensure!(body.len() <= MAX_CONTROL_MSG, "управляющее сообщение слишком большое");
     w.write_all(&(body.len() as u32).to_le_bytes()).await?;
     w.write_all(&body).await?;
     Ok(())
@@ -319,16 +332,29 @@ where
     R: AsyncRead + Unpin,
     M: for<'de> Deserialize<'de>,
 {
+    read_msg_limited(r, MAX_CONTROL_MSG).await
+}
+
+/// До входа в комнату клиенту достаточно короткого приветствия и пароля.
+pub async fn read_msg_limited<R, M>(r: &mut R, max_len: usize) -> anyhow::Result<Option<M>>
+where
+    R: AsyncRead + Unpin,
+    M: for<'de> Deserialize<'de>,
+{
     let mut len = [0u8; 4];
-    match r.read_exact(&mut len).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e.into()),
+    if r.read(&mut len[..1]).await? == 0 {
+        return Ok(None);
     }
+    r.read_exact(&mut len[1..]).await?;
     let len = u32::from_le_bytes(len) as usize;
-    anyhow::ensure!(len <= MAX_CONTROL_MSG, "управляющее сообщение слишком большое: {len} байт");
-    let mut body = vec![0u8; len];
-    r.read_exact(&mut body).await?;
+    anyhow::ensure!(
+        len <= max_len.min(MAX_CONTROL_MSG),
+        "управляющее сообщение слишком большое: {len} байт"
+    );
+    let mut body = Vec::with_capacity(len.min(4096));
+    if r.take(len as u64).read_to_end(&mut body).await? != len {
+        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+    }
     Ok(Some(postcard::from_bytes(&body)?))
 }
 
@@ -441,6 +467,29 @@ impl VideoHeader {
 mod tests {
     use super::*;
 
+    #[test]
+    fn compares_secret_digests() {
+        assert!(constant_time_eq("пароль", "пароль"));
+        assert!(!constant_time_eq("а", "аб"));
+        assert!(!constant_time_eq("аб", "ав"));
+    }
+
+    #[tokio::test]
+    async fn control_limits_and_partial_eof() {
+        assert!(read_msg::<_, ClientMsg>(&mut &[][..]).await.unwrap().is_none());
+        for bytes in [&[1u8][..], &[1, 0], &[1, 0, 0], &[1, 0, 0, 0]] {
+            let error = read_msg::<_, ClientMsg>(&mut &bytes[..]).await.unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+        }
+        assert!(read_msg_limited::<_, ClientMsg>(&mut &5u32.to_le_bytes()[..], 4).await.is_err());
+        let mut out = Vec::new();
+        assert!(write_msg(&mut out, &vec![0u8; MAX_CONTROL_MSG + 1]).await.is_err());
+        assert!(out.is_empty());
+    }
+
     /// Номера `Hello`, `Welcome` и `Rejected` нельзя менять: по ним разные
     /// версии программы понимают друг друга при подключении.
     #[test]
@@ -458,8 +507,13 @@ mod tests {
 
     #[test]
     fn video_header_roundtrip() {
-        let header =
-            VideoHeader { frame: 77, keyframe: true, width: 1920, height: 1080, ..Default::default() };
+        let header = VideoHeader {
+            frame: 77,
+            keyframe: true,
+            width: 1920,
+            height: 1080,
+            ..Default::default()
+        };
         let mut buf = Vec::new();
         header.encode(&mut buf);
         buf.extend_from_slice(b"h264");

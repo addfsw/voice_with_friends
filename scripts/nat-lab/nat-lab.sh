@@ -3,7 +3,7 @@
 #
 #   хост   10.1.0.2 ─┐
 #   друг-1 10.1.0.3 ─┴ роутер1 (NAT) ──┐
-#                                       ├── «интернет» 203.0.113.0/24: STUN .100/.101, ящик .100:8080
+#                                       ├── «интернет» 11.203.113.0/24: STUN .100/.101, ящик .100:8080
 #   друг-2 10.2.0.2 ─┬ роутер2 (NAT) ──┘
 #   друг-3 10.2.0.3 ─┘
 #
@@ -45,11 +45,12 @@ at() { local ns="$1"; shift; ip netns exec "vwf-$ns" "$@"; }
 
 for ns in inet r1 h1 h2 r2 g1 g2; do ip netns add "vwf-$ns"; at "$ns" ip link set lo up; done
 
-# «Интернет»: мост с адресами сервисов.
+# «Интернет»: мост без выхода из namespace. Здесь нужны адреса, которые
+# пройдут обычную проверку публичного IPv4. Физического uplink у стенда нет.
 at inet ip link add br0 type bridge
-at inet ip addr add 203.0.113.1/24 dev br0
-at inet ip addr add 203.0.113.100/24 dev br0
-at inet ip addr add 203.0.113.101/24 dev br0
+at inet ip addr add 11.203.113.1/24 dev br0
+at inet ip addr add 11.203.113.100/24 dev br0
+at inet ip addr add 11.203.113.101/24 dev br0
 at inet ip link set br0 up
 
 # Роутер N: wan в «интернете», lan — мост, к которому подключены компьютеры.
@@ -78,19 +79,19 @@ router() {
     n=$((n + 1))
   done
 }
-router r1 203.0.113.11 10.1.0 "" h1 h2
+router r1 11.203.113.11 10.1.0 "" h1 h2
 case "$MODE" in
-  cone) router r2 203.0.113.12 10.2.0 "" g1 g2 ;;
-  symmetric) router r2 203.0.113.12 10.2.0 "--random-fully" g1 g2 ;;
+  cone) router r2 11.203.113.12 10.2.0 "" g1 g2 ;;
+  symmetric) router r2 11.203.113.12 10.2.0 "--random-fully" g1 g2 ;;
   *) echo "режим: cone или symmetric"; exit 2 ;;
 esac
 
-at inet python3 "$LAB/stun_server.py" 3478 203.0.113.100 203.0.113.101 &
-at inet python3 "$LAB/mailbox_server.py" 203.0.113.100 8080 2>"$WORK/mailbox.log" &
+at inet python3 "$LAB/stun_server.py" 3478 11.203.113.100 11.203.113.101 &
+at inet python3 "$LAB/mailbox_server.py" 11.203.113.100 8080 2>"$WORK/mailbox.log" &
 sleep 1
 
-export VWF_STUN_SERVERS="203.0.113.100:3478,203.0.113.101:3478"
-export VWF_SIGNAL_URL="http://203.0.113.100:8080"
+export VWF_STUN_SERVERS="11.203.113.100:3478,11.203.113.101:3478"
+export VWF_SIGNAL_URL="http://11.203.113.100:8080"
 if [ -n "${LAB_ONLY:-}" ]; then
   echo "стенд готов: хост — vwf-h1, друзья — vwf-h2, vwf-g1, vwf-g2; переменные:"
   echo "  VWF_STUN_SERVERS=$VWF_STUN_SERVERS VWF_SIGNAL_URL=$VWF_SIGNAL_URL"

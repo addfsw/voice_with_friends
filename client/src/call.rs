@@ -123,9 +123,9 @@ impl AudioEngine {
         let (playback, speakers, wakeup) = open_output(device)?;
         // Два потока микшера не должны забирать кадры одновременно.
         self.output.thread.stop();
-        let thread = self.mixer.spawn_output(
+        let thread = self.mixer.spawn_output_with_rate(
             speakers,
-            playback.config.sample_rate,
+            playback.sample_rate.clone(),
             wakeup,
             self.settings.playback_ms.clamp(5, 200),
         )?;
@@ -188,9 +188,9 @@ fn start_output(
     device: Option<&str>,
 ) -> anyhow::Result<Output> {
     let (playback, speakers, wakeup) = open_output(device)?;
-    let thread = mixer.spawn_output(
+    let thread = mixer.spawn_output_with_rate(
         speakers,
-        playback.config.sample_rate,
+        playback.sample_rate.clone(),
         wakeup,
         settings.playback_ms.clamp(5, 200),
     )?;
@@ -254,6 +254,88 @@ struct Room {
 /// Сколько сообщений чата держать в памяти.
 const CHAT_KEEP: usize = 500;
 
+/// Захват может завершиться ещё до возврата start. Номер запуска привязывает
+/// сообщение об ошибке к конкретной камере или демонстрации.
+struct Publication<T> {
+    slot: Mutex<PublicationState<T>>,
+}
+
+struct PublicationState<T> {
+    generation: u64,
+    active: Option<T>,
+}
+
+impl<T> Default for Publication<T> {
+    fn default() -> Self {
+        Self { slot: Mutex::new(PublicationState { generation: 0, active: None }) }
+    }
+}
+
+impl<T> Publication<T> {
+    fn start(
+        &self,
+        open: impl FnOnce(u64) -> anyhow::Result<T>,
+        announce: impl Fn(bool),
+    ) -> anyhow::Result<()> {
+        let generation = self.stop(None, || announce(false)).expect("без условия");
+        let mut slot = self.slot.lock().unwrap();
+        anyhow::ensure!(slot.generation == generation, "запуск отменён");
+        let source = open(generation)?;
+        slot.active = Some(source);
+        announce(true);
+        Ok(())
+    }
+
+    fn stop(&self, expected: Option<u64>, announce: impl FnOnce()) -> Option<u64> {
+        let mut slot = self.slot.lock().unwrap();
+        if expected.is_some_and(|g| g != slot.generation || slot.active.is_none()) {
+            return None;
+        }
+        slot.generation = slot.generation.wrapping_add(1);
+        let generation = slot.generation;
+        let source = slot.active.take();
+        if source.is_some() {
+            announce();
+        }
+        // Поток захвата может в этот момент ждать тот же замок в обработчике ошибки.
+        drop(slot);
+        drop(source);
+        Some(generation)
+    }
+}
+
+struct CallTasks {
+    closer: net::Closer,
+    hanging_up: Arc<AtomicBool>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl CallTasks {
+    fn stop(&mut self) {
+        if self.hanging_up.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.closer.close_now();
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for CallTasks {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl Room {
+    fn push_voice(&self, mixer: &Mixer, from: PeerId, seq: u32, opus: &[u8]) {
+        if from == self.me.id || self.peers.contains_key(&from) {
+            mixer.push_packet(from, seq, opus);
+        }
+    }
+}
+
 /// Активный звонок.
 pub struct Call {
     pub my_id: PeerId,
@@ -262,18 +344,17 @@ pub struct Call {
     pub audio: AudioEngine,
     room: Arc<Mutex<Room>>,
     control: net::Control,
-    closer: net::Closer,
-    hanging_up: Arc<AtomicBool>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    network: CallTasks,
+    start_events: Option<tokio::sync::oneshot::Sender<()>>,
     on_event: OnEvent,
     video: net::VideoSender,
     /// Наша демонстрация экрана, если идёт.
-    sharer: Arc<Mutex<Option<Sharer>>>,
+    sharer: Arc<Publication<Sharer>>,
     /// Чьи экраны мы смотрим.
     watching: Arc<Mutex<HashSet<PeerId>>>,
     camera_video: net::VideoSender,
     /// Наша камера, если включена.
-    camera: Arc<Mutex<Option<CameraSharer>>>,
+    camera: Arc<Publication<CameraSharer>>,
     /// Чьи камеры мы смотрим и в каком слое.
     camera_watching: Arc<Mutex<HashMap<PeerId, u8>>>,
 }
@@ -309,6 +390,23 @@ impl Call {
         tx_state: Arc<TxState>,
         on_event: impl Fn(CallEvent) + Send + Sync + 'static,
     ) -> anyhow::Result<Self> {
+        let mut call =
+            Self::start_paused(server, name, credentials, trust, settings, tx_state, on_event)
+                .await?;
+        call.begin_events();
+        Ok(call)
+    }
+
+    /// Даёт интерфейсу установить начальный снимок комнаты до обработки новых событий.
+    pub async fn start_paused(
+        server: &str,
+        name: &str,
+        credentials: net::Credentials<'_>,
+        trust: net::Trust<'_>,
+        settings: &AudioSettings,
+        tx_state: Arc<TxState>,
+        on_event: impl Fn(CallEvent) + Send + Sync + 'static,
+    ) -> anyhow::Result<Self> {
         let on_event: OnEvent = Arc::new(on_event);
         let mut session = net::connect_as(server, name, credentials, trust).await?;
         let my_id = session.me.id;
@@ -325,9 +423,10 @@ impl Call {
 
         let receiver = session.voice_receiver();
         let rx_mixer = audio.mixer.clone();
+        let voice_room = room.clone();
         let voice_task = tokio::spawn(async move {
             while let Some((from, seq, opus)) = receiver.recv().await {
-                rx_mixer.push_packet(from, seq, &opus);
+                voice_room.lock().unwrap().push_voice(&rx_mixer, from, seq, &opus);
             }
         });
 
@@ -337,11 +436,11 @@ impl Call {
 
         // Демонстрация экрана: свои кадры — в сеть, чужие — в декодер.
         let video = session.video_sender();
-        let sharer: Arc<Mutex<Option<Sharer>>> = Arc::default();
+        let sharer: Arc<Publication<Sharer>> = Arc::default();
         let watching: Arc<Mutex<HashSet<PeerId>>> = Arc::default();
         // Камера: свои слои — в сеть, чужие — в окно.
         let camera_video = session.camera_sender();
-        let camera: Arc<Mutex<Option<CameraSharer>>> = Arc::default();
+        let camera: Arc<Publication<CameraSharer>> = Arc::default();
         let camera_watching: Arc<Mutex<HashMap<PeerId, u8>>> = Arc::default();
         let video_task = {
             let receiver = session.video_receiver();
@@ -354,7 +453,9 @@ impl Call {
                         VideoKind::Screen if watching.lock().unwrap().contains(&from) => {
                             CallEvent::ScreenPacket { from, header, data }
                         }
-                        VideoKind::Camera if camera_watching.lock().unwrap().contains_key(&from) => {
+                        VideoKind::Camera
+                            if camera_watching.lock().unwrap().contains_key(&from) =>
+                        {
                             CallEvent::CameraPacket { from, header, data }
                         }
                         _ => continue,
@@ -363,6 +464,7 @@ impl Call {
                 }
             })
         };
+        let (start_events, ready) = tokio::sync::oneshot::channel();
         let control_task = {
             let on_event = on_event.clone();
             let sharer = sharer.clone();
@@ -380,6 +482,9 @@ impl Call {
             let hanging_up = hanging_up.clone();
             let closer = closer.clone();
             tokio::spawn(async move {
+                if ready.await.is_err() {
+                    return;
+                }
                 let reason = loop {
                     match session.next_event().await {
                         Ok(Some(ServerMsg::PeerJoined(peer))) => {
@@ -413,23 +518,23 @@ impl Call {
                             on_event(CallEvent::Avatar { id, image });
                         }
                         Ok(Some(ServerMsg::KeyframeNeeded)) => {
-                            if let Some(sharer) = sharer.lock().unwrap().as_ref() {
+                            if let Some(sharer) = sharer.slot.lock().unwrap().active.as_ref() {
                                 sharer.request_keyframe();
                             }
                         }
                         Ok(Some(ServerMsg::Viewers { count })) => {
-                            if let Some(sharer) = sharer.lock().unwrap().as_ref() {
+                            if let Some(sharer) = sharer.slot.lock().unwrap().active.as_ref() {
                                 sharer.set_viewers(count);
                             }
                             on_event(CallEvent::Viewers(count));
                         }
                         Ok(Some(ServerMsg::CameraKeyframeNeeded { layer })) => {
-                            if let Some(camera) = camera.lock().unwrap().as_ref() {
+                            if let Some(camera) = camera.slot.lock().unwrap().active.as_ref() {
                                 camera.request_keyframe(layer);
                             }
                         }
                         Ok(Some(ServerMsg::CameraViewers { layers })) => {
-                            if let Some(camera) = camera.lock().unwrap().as_ref() {
+                            if let Some(camera) = camera.slot.lock().unwrap().active.as_ref() {
                                 camera.set_viewers(layers);
                             }
                             on_event(CallEvent::CameraViewers(layers));
@@ -466,15 +571,18 @@ impl Call {
             })
         };
 
-        let call = Self {
+        Ok(Self {
             my_id,
             fingerprint,
             audio,
             room,
             control,
-            closer,
-            hanging_up,
-            tasks: vec![voice_task, control_task, video_task],
+            network: CallTasks {
+                closer,
+                hanging_up,
+                tasks: vec![voice_task, control_task, video_task],
+            },
+            start_events: Some(start_events),
             on_event,
             video,
             sharer,
@@ -482,10 +590,16 @@ impl Call {
             camera_video,
             camera,
             camera_watching,
-        };
-        call.sync_status();
-        call.audio.mixer.play_cue(Cue::Connected);
-        Ok(call)
+        })
+    }
+
+    /// Вызывающий уже установил снимок; сообщения после Welcome ждут в том же потоке QUIC.
+    pub fn begin_events(&mut self) {
+        if let Some(ready) = self.start_events.take() {
+            self.sync_status();
+            self.audio.mixer.play_cue(Cue::Connected);
+            let _ = ready.send(());
+        }
     }
 
     /// Мы сами, как нас видит сервер.
@@ -558,36 +672,41 @@ impl Call {
     /// Начинает показывать экран: `source` — идентификатор из
     /// [`crate::screen::sources`]. Предыдущая демонстрация, если была, заканчивается.
     pub fn start_share(&self, source: &str, settings: ShareSettings) -> anyhow::Result<()> {
-        self.stop_share();
         let video = self.video.clone();
         let control = self.control.clone();
         let on_event = self.on_event.clone();
-        let sharer = Sharer::start(
-            source,
-            settings,
-            move |frame| video.send(frame),
-            move |reason| {
-                control.send(ClientMsg::SetSharing { sharing: false });
-                on_event(CallEvent::ShareStopped(reason));
+        let owner = Arc::downgrade(&self.sharer);
+        self.sharer.start(
+            move |generation| {
+                Sharer::start(
+                    source,
+                    settings,
+                    move |frame| video.send(frame),
+                    move |reason| {
+                        if let Some(owner) = owner.upgrade()
+                            && owner
+                                .stop(Some(generation), || {
+                                    control.send(ClientMsg::SetSharing { sharing: false })
+                                })
+                                .is_some()
+                        {
+                            on_event(CallEvent::ShareStopped(reason));
+                        }
+                    },
+                )
             },
-        )?;
-        *self.sharer.lock().unwrap() = Some(sharer);
-        self.control.send(ClientMsg::SetSharing { sharing: true });
-        Ok(())
+            |sharing| self.control.send(ClientMsg::SetSharing { sharing }),
+        )
     }
 
     /// Заканчивает показ экрана.
     pub fn stop_share(&self) {
-        let sharer = self.sharer.lock().unwrap().take();
-        if let Some(sharer) = sharer {
-            drop(sharer);
-            self.control.send(ClientMsg::SetSharing { sharing: false });
-        }
+        self.sharer.stop(None, || self.control.send(ClientMsg::SetSharing { sharing: false }));
     }
 
     /// Идёт ли наша демонстрация.
     pub fn sharing(&self) -> bool {
-        self.sharer.lock().unwrap().is_some()
+        self.sharer.slot.lock().unwrap().active.is_some()
     }
 
     /// Смотреть экран участника `id` (или перестать). Кадры приходят
@@ -612,51 +731,56 @@ impl Call {
     /// если была, выключается. Своё превью приходит событиями
     /// [`CallEvent::CameraPacket`] с нашим id.
     pub fn start_camera(&self, id: &str) -> anyhow::Result<()> {
-        self.stop_camera();
         let layers = crate::camera::platform_layers();
         let video = self.camera_video.clone();
         let control = self.control.clone();
         let on_event = self.on_event.clone();
         let preview_event = self.on_event.clone();
+        let owner = Arc::downgrade(&self.camera);
         let me = self.my_id;
-        let camera = CameraSharer::start(
-            id,
-            layers,
-            move |frame| video.send(frame),
-            move |frame| {
-                preview_event(CallEvent::CameraPacket {
-                    from: me,
-                    header: frame.header,
-                    data: frame.data,
-                })
+        self.camera.start(
+            move |generation| {
+                CameraSharer::start(
+                    id,
+                    layers,
+                    move |frame| video.send(frame),
+                    move |frame| {
+                        preview_event(CallEvent::CameraPacket {
+                            from: me,
+                            header: frame.header,
+                            data: frame.data,
+                        })
+                    },
+                    move |reason| {
+                        if let Some(owner) = owner.upgrade()
+                            && owner
+                                .stop(Some(generation), || {
+                                    control.send(ClientMsg::SetCamera { layers: 0 })
+                                })
+                                .is_some()
+                        {
+                            on_event(CallEvent::CameraStopped(reason));
+                        }
+                    },
+                )
             },
-            move |reason| {
-                control.send(ClientMsg::SetCamera { layers: 0 });
-                on_event(CallEvent::CameraStopped(reason));
-            },
-        )?;
-        *self.camera.lock().unwrap() = Some(camera);
-        self.control.send(ClientMsg::SetCamera { layers });
-        Ok(())
+            |on| self.control.send(ClientMsg::SetCamera { layers: if on { layers } else { 0 } }),
+        )
     }
 
     /// Выключает камеру.
     pub fn stop_camera(&self) {
-        let camera = self.camera.lock().unwrap().take();
-        if let Some(camera) = camera {
-            drop(camera);
-            self.control.send(ClientMsg::SetCamera { layers: 0 });
-        }
+        self.camera.stop(None, || self.control.send(ClientMsg::SetCamera { layers: 0 }));
     }
 
     /// Включена ли наша камера.
     pub fn camera_on(&self) -> bool {
-        self.camera.lock().unwrap().is_some()
+        self.camera.slot.lock().unwrap().active.is_some()
     }
 
     /// Своё превью открылось заново — нужен опорный кадр слоя 0.
     pub fn camera_preview_keyframe(&self) {
-        if let Some(camera) = self.camera.lock().unwrap().as_ref() {
+        if let Some(camera) = self.camera.slot.lock().unwrap().active.as_ref() {
             camera.request_keyframe(0);
         }
     }
@@ -682,14 +806,22 @@ impl Call {
     }
 
     /// Завершает звонок.
-    pub async fn hang_up(self) {
-        self.sharer.lock().unwrap().take();
-        self.camera.lock().unwrap().take();
-        self.hanging_up.store(true, Ordering::Relaxed);
-        self.closer.close().await;
-        for task in &self.tasks {
-            task.abort();
-        }
+    pub async fn hang_up(mut self) {
+        self.stop();
+        self.network.closer.close().await;
+    }
+
+    fn stop(&mut self) {
+        self.network.stop();
+        // Соединение уже закрыто; сообщать серверу об остановке источников не требуется.
+        self.sharer.stop(None, || {});
+        self.camera.stop(None, || {});
+    }
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -714,6 +846,74 @@ pub fn image_type(data: &[u8]) -> Option<&'static str> {
         Some("image/webp")
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn dropping_call_tasks_closes_connection_without_ended() {
+        let server = vwf_server::Server::bind(vwf_server::Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            echo: false,
+            data_dir: None,
+            name: "Тест".into(),
+            discovery: None,
+            admin_token: None,
+        })
+        .unwrap();
+        let addr = server.local_addr().unwrap().to_string();
+        tokio::spawn(server.run());
+        let mut session = net::connect(&addr, "Тест").await.unwrap();
+        let closer = session.closer();
+        let hanging_up = Arc::new(AtomicBool::new(false));
+        let ending = hanging_up.clone();
+        let (ended, observed) = tokio::sync::oneshot::channel();
+        let reader = tokio::spawn(async move {
+            while let Ok(Some(_)) = session.next_event().await {}
+            if !ending.load(Ordering::SeqCst) {
+                let _ = ended.send(());
+            }
+        });
+        drop(CallTasks { closer: closer.clone(), hanging_up, tasks: vec![reader] });
+        assert!(timeout(Duration::from_secs(2), observed).await.unwrap().is_err());
+        assert!(closer.close_reason().is_some());
+    }
+
+    #[test]
+    fn departed_peer_cannot_recreate_speaker() {
+        let me = PeerInfo::new(1, "Хост");
+        let peer = PeerInfo::new(2, "Гость");
+        let mut room =
+            Room { me, peers: HashMap::from([(peer.id, peer.clone())]), chat: VecDeque::new() };
+        let mixer = Mixer::new(Delay::default());
+        room.push_voice(&mixer, peer.id, 1, &[1]);
+        assert_eq!(mixer.stats().len(), 1);
+        room.peers.remove(&peer.id);
+        mixer.remove_speaker(peer.id);
+        room.push_voice(&mixer, peer.id, 2, &[1]);
+        assert!(mixer.stats().is_empty());
+        room.push_voice(&mixer, room.me.id, 3, &[1]);
+        assert_eq!(mixer.stats().len(), 1);
+    }
+
+    #[test]
+    fn stale_capture_error_cannot_stop_replacement() {
+        let publication = Publication::default();
+        let events = Mutex::new(Vec::new());
+        let announce = |on| events.lock().unwrap().push(on);
+        publication.start(Ok, announce).unwrap();
+        let old = publication.slot.lock().unwrap().active.unwrap();
+        publication.start(Ok, announce).unwrap();
+        assert!(publication.stop(Some(old), || announce(false)).is_none());
+        let current = publication.slot.lock().unwrap().active.unwrap();
+        assert!(publication.stop(Some(current), || announce(false)).is_some());
+        assert!(publication.slot.lock().unwrap().active.is_none());
+        assert_eq!(*events.lock().unwrap(), [true, false, true, false]);
     }
 }
 

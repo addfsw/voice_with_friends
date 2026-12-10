@@ -3,6 +3,8 @@
 
 #[cfg(target_os = "android")]
 mod aaudio;
+#[cfg(any(target_os = "android", test))]
+mod aaudio_state;
 pub mod audio;
 pub mod call;
 pub mod camera;

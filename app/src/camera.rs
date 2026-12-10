@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::Ordering;
 
 use serde::Serialize;
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -21,8 +22,21 @@ use crate::{AppState, CmdResult};
 #[derive(Default)]
 pub struct Cameras {
     /// Плитки, которые показывают камеру участника (и свою — по нашему id).
-    sinks: Mutex<HashMap<PeerId, Channel<InvokeResponseBody>>>,
+    sinks: Mutex<HashMap<PeerId, (u64, Channel<InvokeResponseBody>)>>,
     requester: Mutex<Option<KeyframeRequester>>,
+}
+
+impl Cameras {
+    /// Поздняя команда от старой плитки не может закрыть текущий канал.
+    fn unsubscribe(&self, id: PeerId, token: u64) -> bool {
+        let mut sinks = self.sinks.lock().unwrap();
+        if sinks.get(&id).is_some_and(|(current, _)| *current == token) {
+            sinks.remove(&id);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Новый звонок: старые плитки ему не нужны, опорные кадры просим у него.
@@ -40,14 +54,17 @@ pub fn forget(app: &AppHandle, id: Option<PeerId>) {
         Some(id) => {
             sinks.remove(&id);
         }
-        None => sinks.clear(),
+        None => {
+            sinks.clear();
+            cameras.requester.lock().unwrap().take();
+        }
     }
 }
 
 /// Пришёл кадр камеры (чужой или своё превью).
 pub fn on_packet(app: &AppHandle, from: PeerId, header: VideoHeader, data: Vec<u8>) {
     let channel = app.state::<Cameras>().sinks.lock().unwrap().get(&from).cloned();
-    let Some(channel) = channel else { return };
+    let Some((_, channel)) = channel else { return };
     let mut packet = Vec::with_capacity(VideoHeader::LEN + data.len());
     header.encode(&mut packet);
     packet.extend_from_slice(&data);
@@ -73,8 +90,7 @@ pub async fn camera_sources() -> CmdResult<Vec<CameraEntry>> {
 /// Включает камеру `id` (пустой — первую).
 #[tauri::command]
 pub async fn start_camera(state: State<'_, AppState>, id: String) -> CmdResult<()> {
-    let call = state.call.lock().await;
-    let call = call.as_ref().ok_or("нет связи с комнатой")?;
+    let generation = state.generation.load(Ordering::SeqCst);
     let id = if id.is_empty() {
         let list = tauri::async_runtime::spawn_blocking(vwf_client::camera::cameras)
             .await
@@ -84,6 +100,11 @@ pub async fn start_camera(state: State<'_, AppState>, id: String) -> CmdResult<(
     } else {
         id
     };
+    let call = state.call.lock().await;
+    let call = call.as_ref().ok_or("нет связи с комнатой")?;
+    if state.generation.load(Ordering::SeqCst) != generation {
+        return Err("включение камеры отменено: звонок изменился".into());
+    }
     call.start_camera(&id).map_err(|e| format!("камера не включилась: {e:#}"))
 }
 
@@ -103,11 +124,18 @@ pub async fn subscribe_camera(
     state: State<'_, AppState>,
     id: PeerId,
     layer: u8,
+    token: u64,
     channel: Channel<InvokeResponseBody>,
 ) -> CmdResult<()> {
-    app.state::<Cameras>().sinks.lock().unwrap().insert(id, channel);
     let call = state.call.lock().await;
     let call = call.as_ref().ok_or("нет связи с комнатой")?;
+    let cameras = app.state::<Cameras>();
+    let mut sinks = cameras.sinks.lock().unwrap();
+    if sinks.get(&id).is_some_and(|(current, _)| *current > token) {
+        return Ok(());
+    }
+    sinks.insert(id, (token, channel));
+    drop(sinks);
     if id == call.my_id {
         call.camera_preview_keyframe();
     } else {
@@ -119,8 +147,19 @@ pub async fn subscribe_camera(
 
 /// Плитка стала другого размера (или развернули на весь экран): другой слой.
 #[tauri::command]
-pub async fn set_camera_layer(state: State<'_, AppState>, id: PeerId, layer: u8) -> CmdResult<()> {
-    if let Some(call) = state.call.lock().await.as_ref() {
+pub async fn set_camera_layer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: PeerId,
+    layer: u8,
+    token: u64,
+) -> CmdResult<()> {
+    let slot = state.call.lock().await;
+    let cameras = app.state::<Cameras>();
+    let sinks = cameras.sinks.lock().unwrap();
+    if sinks.get(&id).is_some_and(|(current, _)| *current == token)
+        && let Some(call) = slot.as_ref()
+    {
         call.watch_camera(id, Some(layer));
     }
     Ok(())
@@ -132,9 +171,12 @@ pub async fn unsubscribe_camera(
     app: AppHandle,
     state: State<'_, AppState>,
     id: PeerId,
+    token: u64,
 ) -> CmdResult<()> {
-    app.state::<Cameras>().sinks.lock().unwrap().remove(&id);
-    if let Some(call) = state.call.lock().await.as_ref() {
+    let call = state.call.lock().await;
+    if app.state::<Cameras>().unsubscribe(id, token)
+        && let Some(call) = call.as_ref()
+    {
         call.watch_camera(id, None);
     }
     Ok(())
@@ -154,4 +196,18 @@ pub async fn request_camera_keyframe(
         requester.request_camera(id);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_camera_token_keeps_new_subscription() {
+        let cameras = Cameras::default();
+        cameras.sinks.lock().unwrap().insert(7, (2, Channel::new(|_| Ok(()))));
+        assert!(!cameras.unsubscribe(7, 1));
+        assert!(cameras.unsubscribe(7, 2));
+        assert!(cameras.sinks.lock().unwrap().is_empty());
+    }
 }

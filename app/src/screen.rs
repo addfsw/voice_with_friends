@@ -49,13 +49,41 @@ pub struct Screens {
     /// Декодер в JPEG; запускается, только если он кому-то нужен.
     jpeg: Mutex<Option<Viewer>>,
     /// Как попросить опорный кадр у показывающего (у текущего звонка).
-    requester: Mutex<Option<KeyframeRequester>>,
+    requests: Arc<KeyframeRequests>,
+}
+
+type SendKeyframeRequest = Box<dyn Fn(PeerId) + Send + Sync>;
+
+#[derive(Default)]
+struct KeyframeRequests {
+    generation: AtomicU64,
+    send: Mutex<Option<SendKeyframeRequest>>,
 }
 
 impl Screens {
+    fn generation(&self) -> u64 {
+        self.requests.generation.load(Ordering::Relaxed)
+    }
+
+    fn set_requester(&self, send: impl Fn(PeerId) + Send + Sync + 'static) {
+        *self.requests.send.lock().unwrap() = Some(Box::new(send));
+    }
+
     fn request_keyframe(&self, id: PeerId) {
-        if let Some(requester) = self.requester.lock().unwrap().as_ref() {
-            requester.request(id);
+        if let Some(send) = self.requests.send.lock().unwrap().as_ref() {
+            send(id);
+        }
+    }
+
+    fn jpeg_requester(&self, generation: u64) -> impl Fn(PeerId) + Send + 'static + use<> {
+        let requests = self.requests.clone();
+        move |id| {
+            let current = requests.send.lock().unwrap();
+            if requests.generation.load(Ordering::Relaxed) == generation
+                && let Some(send) = current.as_ref()
+            {
+                send(id);
+            }
         }
     }
 
@@ -66,11 +94,43 @@ impl Screens {
             viewer.forget(id);
         }
     }
+
+    fn clear(&self) {
+        // Отсоединяем старый декодер до очистки подписок; его последний
+        // callback проверит поколение даже при повторном использовании id.
+        let decoder = {
+            let mut jpeg = self.jpeg.lock().unwrap();
+            let mut sinks = self.sinks.lock().unwrap();
+            {
+                let mut send = self.requests.send.lock().unwrap();
+                self.requests.generation.fetch_add(1, Ordering::Relaxed);
+                *send = None;
+            }
+            if let Some(viewer) = jpeg.as_ref() {
+                for id in sinks.keys() {
+                    viewer.forget(*id);
+                }
+            }
+            sinks.clear();
+            self.frames.lock().unwrap().clear();
+            jpeg.take()
+        };
+        drop(decoder);
+    }
+
+    fn save_jpeg(&self, generation: u64, id: PeerId, jpeg: Vec<u8>) -> bool {
+        let sinks = self.sinks.lock().unwrap();
+        if self.generation() != generation || !matches!(sinks.get(&id), Some(Sink::Jpeg)) {
+            return false;
+        }
+        self.frames.lock().unwrap().insert(id, Arc::new(jpeg));
+        true
+    }
 }
 
 /// Новый звонок: опорные кадры просим уже у него.
 pub fn set_requester(app: &AppHandle, requester: KeyframeRequester) {
-    *app.state::<Screens>().requester.lock().unwrap() = Some(requester);
+    app.state::<Screens>().set_requester(move |id| requester.request(id));
 }
 
 /// Метка окна просмотра экрана участника `id`.
@@ -79,6 +139,7 @@ pub fn window_label(id: PeerId) -> String {
 }
 
 /// Участник из метки окна просмотра.
+#[cfg(desktop)]
 pub fn peer_of_window(label: &str) -> Option<PeerId> {
     label.strip_prefix("screen-")?.parse().ok()
 }
@@ -86,11 +147,15 @@ pub fn peer_of_window(label: &str) -> Option<PeerId> {
 /// Пришёл кадр экрана, который мы смотрим.
 pub fn on_packet(app: &AppHandle, from: PeerId, header: VideoHeader, data: Vec<u8>) {
     let screens = app.state::<Screens>();
-    let direct = match screens.sinks.lock().unwrap().get(&from) {
-        Some(Sink::Direct(channel)) => Some(channel.clone()),
-        Some(Sink::Jpeg) => None,
-        // Окно ещё не открылось — подписавшись, оно само попросит опорный кадр.
-        None => return,
+    let (direct, generation) = {
+        let sinks = screens.sinks.lock().unwrap();
+        let channel = match sinks.get(&from) {
+            Some(Sink::Direct(channel)) => Some(channel.clone()),
+            Some(Sink::Jpeg) => None,
+            // Окно ещё не открылось — подписавшись, оно само попросит опорный кадр.
+            None => return,
+        };
+        (channel, screens.generation())
     };
     if let Some(channel) = direct {
         let mut packet = Vec::with_capacity(VideoHeader::LEN + data.len());
@@ -100,12 +165,14 @@ pub fn on_packet(app: &AppHandle, from: PeerId, header: VideoHeader, data: Vec<u
         return;
     }
     let mut jpeg = screens.jpeg.lock().unwrap();
+    if screens.generation() != generation {
+        return;
+    }
     if jpeg.is_none() {
         let frames_app = app.clone();
-        let keyframe_app = app.clone();
         *jpeg = Viewer::start(
-            move |frame| on_frame(&frames_app, frame),
-            move |id| keyframe_app.state::<Screens>().request_keyframe(id),
+            move |frame| on_frame(&frames_app, generation, frame),
+            screens.jpeg_requester(generation),
         )
         .map_err(|e| eprintln!("{e:#}"))
         .ok();
@@ -126,9 +193,11 @@ struct FrameReady {
 }
 
 /// Готов JPEG-кадр: запоминаем и сообщаем его окну.
-fn on_frame(app: &AppHandle, frame: ViewerFrame) {
+fn on_frame(app: &AppHandle, generation: u64, frame: ViewerFrame) {
     let screens = app.state::<Screens>();
-    screens.frames.lock().unwrap().insert(frame.from, Arc::new(frame.jpeg));
+    if !screens.save_jpeg(generation, frame.from, frame.jpeg) {
+        return;
+    }
     let n = screens.counter.fetch_add(1, Ordering::Relaxed) + 1;
     let event = FrameReady { id: frame.from, n, width: frame.width, height: frame.height };
     #[cfg(desktop)]
@@ -170,9 +239,10 @@ pub fn close_viewer(app: &AppHandle, id: PeerId) {
 
 /// Закрывает все окна просмотра (звонок закончился).
 pub fn close_all_viewers(app: &AppHandle) {
+    app.state::<Screens>().clear();
+    #[cfg(desktop)]
     for (label, window) in app.webview_windows() {
-        if let Some(id) = peer_of_window(&label) {
-            app.state::<Screens>().forget(id);
+        if peer_of_window(&label).is_some() {
             let _ = window.close();
         }
     }
@@ -269,12 +339,18 @@ async fn open_viewer_window(
 /// Просмотр закрыт (на телефоне — слой в главном окне): кадры больше не нужны.
 #[tauri::command]
 pub async fn stop_watching(app: AppHandle, id: PeerId) {
-    stop(&app, id).await;
+    stop(&app, id, None).await;
 }
 
-async fn stop(app: &AppHandle, id: PeerId) {
-    app.state::<Screens>().forget(id);
-    if let Some(call) = app.state::<AppState>().call.lock().await.as_ref() {
+async fn stop(app: &AppHandle, id: PeerId, generation: Option<u64>) {
+    let state = app.state::<AppState>();
+    let call = state.call.lock().await;
+    let screens = app.state::<Screens>();
+    if generation.is_some_and(|generation| generation != screens.generation()) {
+        return;
+    }
+    screens.forget(id);
+    if let Some(call) = call.as_ref() {
         call.watch(id, false);
     }
 }
@@ -292,13 +368,14 @@ async fn open_viewer_window(
         let _ = window.set_focus();
         return Ok(());
     }
-    {
+    let (generation, screen_generation) = {
         let call = state.call.lock().await;
         let call = call.as_ref().ok_or("нет связи с комнатой")?;
         call.watch(id, true);
-    }
+        (state.generation.load(Ordering::SeqCst), app.state::<Screens>().generation())
+    };
     let query: String = url_escape(&name);
-    WebviewWindowBuilder::new(
+    let opened = WebviewWindowBuilder::new(
         &app,
         &label,
         WebviewUrl::App(format!("viewer.html?id={id}&name={query}").into()),
@@ -306,16 +383,39 @@ async fn open_viewer_window(
     .title(format!("{name} — экран · Поигрулькины"))
     .inner_size(1280.0, 760.0)
     .min_inner_size(480.0, 300.0)
-    .build()
-    .map_err(|e| format!("не удалось открыть окно: {e}"))?;
-    Ok(())
-}
-
-/// Окно просмотра закрыли — перестаём смотреть.
-#[cfg(desktop)]
-pub fn viewer_closed(app: &AppHandle, id: PeerId) {
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move { stop(&app, id).await });
+    .build();
+    match opened {
+        Ok(window) => {
+            let close_app = app.clone();
+            window.on_window_event(move |event| {
+                if matches!(event, tauri::WindowEvent::Destroyed) {
+                    let app = close_app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        stop(&app, id, Some(screen_generation)).await;
+                    });
+                }
+            });
+            if state.generation.load(Ordering::SeqCst) != generation
+                || app.state::<Screens>().generation() != screen_generation
+            {
+                let _ = window.close();
+                return Err("просмотр отменён: звонок завершён".into());
+            }
+            Ok(())
+        }
+        // Два открытия одного экрана могли опередить друг друга.
+        Err(_) if app.get_webview_window(&label).is_some() => Ok(()),
+        Err(e) => {
+            let call = state.call.lock().await;
+            if state.generation.load(Ordering::SeqCst) == generation
+                && app.state::<Screens>().generation() == screen_generation
+                && let Some(call) = call.as_ref()
+            {
+                call.watch(id, false);
+            }
+            Err(format!("не удалось открыть окно: {e}"))
+        }
+    }
 }
 
 #[cfg(desktop)]
@@ -330,4 +430,59 @@ fn url_escape(text: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jpeg_viewer_requests_from_the_current_call() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let screens = Screens::default();
+        let (tx, rx) = channel();
+        let old = tx.clone();
+        screens.set_requester(move |id| old.send(("old", id)).unwrap());
+        let generation = screens.generation();
+        let late = screens.jpeg_requester(generation);
+        let viewer = Viewer::start(drop, screens.jpeg_requester(generation)).unwrap();
+        let delta = VideoHeader {
+            frame: 1,
+            keyframe: false,
+            width: 16,
+            height: 16,
+            kind: vwf_proto::VideoKind::Screen,
+            layer: 0,
+        };
+        let timeout = Duration::from_secs(2);
+        viewer.push(1, delta, vec![]);
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), ("old", 1));
+
+        let new = tx.clone();
+        screens.set_requester(move |id| new.send(("new", id)).unwrap());
+        viewer.push(2, delta, vec![]);
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), ("new", 2));
+
+        screens.clear();
+        screens.set_requester(move |id| tx.send(("next call", id)).unwrap());
+        late(2);
+        screens.jpeg_requester(screens.generation())(2);
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), ("next call", 2));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn clear_removes_subscriptions_and_rejects_old_jpeg() {
+        let screens = Screens::default();
+        screens.sinks.lock().unwrap().insert(1, Sink::Jpeg);
+        assert!(screens.save_jpeg(0, 1, vec![1]));
+        screens.clear();
+        assert!(screens.sinks.lock().unwrap().is_empty());
+        assert!(screens.frames.lock().unwrap().is_empty());
+        screens.sinks.lock().unwrap().insert(1, Sink::Jpeg);
+        assert!(!screens.save_jpeg(0, 1, vec![2]));
+        assert!(screens.frames.lock().unwrap().is_empty());
+    }
 }

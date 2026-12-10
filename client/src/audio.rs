@@ -8,7 +8,7 @@
 //! в lock-free кольцевые буферы, а кодирование и микширование происходят
 //! в обычных потоках (см. `pipeline`).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::Thread;
 use std::time::Duration;
@@ -191,15 +191,10 @@ fn pick_config(device: &Device, input: bool) -> anyhow::Result<cpal::SupportedSt
 ///
 /// Первую секунду после запуска xrun'ы не считаем: WASAPI часто выдаёт их,
 /// пока аудиодвижок Windows раскручивается.
-fn stream_error_handler(
-    label: &'static str,
-    xruns: Arc<AtomicU64>,
-) -> impl FnMut(cpal::Error) + Send + 'static {
+fn stream_error_handler(xruns: Arc<AtomicU64>) -> impl FnMut(cpal::Error) + Send + 'static {
     let started = Instant::now();
     move |err| {
-        if err.kind() != cpal::ErrorKind::Xrun {
-            eprintln!("{label}: ошибка аудиопотока: {err}");
-        } else if started.elapsed() >= Duration::from_secs(1) {
+        if err.kind() != cpal::ErrorKind::Xrun || started.elapsed() >= Duration::from_secs(1) {
             xruns.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -294,7 +289,7 @@ where
             }
             wakeup.wake();
         },
-        stream_error_handler("микрофон", glitches.clone()),
+        stream_error_handler(glitches.clone()),
         None,
     )?;
     Ok(stream)
@@ -305,6 +300,8 @@ pub struct Playback {
     _stream: StreamHandle,
     pub device_name: String,
     pub config: StreamConfig,
+    /// На Android маршрут и частота устройства могут смениться прямо во время звонка.
+    pub sample_rate: Arc<AtomicU32>,
     /// Сколько раз воспроизведению не хватило звука (или система сообщила о сбое).
     pub glitches: Arc<AtomicU64>,
 }
@@ -347,7 +344,13 @@ pub fn start_playback(
     }?;
     stream.play()?;
     Ok((
-        Playback { _stream: stream, device_name: device_name(&device), config, glitches },
+        Playback {
+            _stream: stream,
+            device_name: device_name(&device),
+            sample_rate: Arc::new(AtomicU32::new(config.sample_rate)),
+            config,
+            glitches,
+        },
         producer,
     ))
 }
@@ -392,7 +395,7 @@ where
             }
             wakeup.wake();
         },
-        stream_error_handler("вывод", glitches.clone()),
+        stream_error_handler(glitches.clone()),
         None,
     )?;
     Ok(stream)
@@ -405,14 +408,16 @@ pub fn start_capture(
     wakeup: Arc<Wakeup>,
 ) -> anyhow::Result<(Capture, HeapCons<f32>)> {
     let stream = crate::aaudio::Stream::open(true)?;
+    let rate = stream.sample_rate();
     let config = StreamConfig {
         channels: stream.channels(),
-        sample_rate: stream.sample_rate(),
+        sample_rate: rate.load(Ordering::Relaxed),
         buffer_size: cpal::BufferSize::Default,
     };
     let (mut producer, consumer) = HeapRb::<f32>::new(SAMPLE_RATE as usize).split();
     let mut resampler = Resampler::new(config.sample_rate, SAMPLE_RATE);
     stream.start(Box::new(move |samples: &mut [f32]| {
+        resampler.set_rates(rate.load(Ordering::Relaxed), SAMPLE_RATE);
         for &sample in samples.iter() {
             resampler.push(sample, |s| {
                 let _ = producer.try_push(s);
@@ -429,6 +434,12 @@ pub fn start_capture(
     Ok((capture, consumer))
 }
 
+/// При смене гарнитуры AAudio переоткрывает поток, сохраняя тот же буфер воспроизведения.
+#[cfg(any(target_os = "android", test))]
+fn android_playback_capacity(sample_rate: u32) -> usize {
+    sample_rate.max(SAMPLE_RATE) as usize / 2
+}
+
 /// Воспроизведение на Android: голос в разговоре, устройство выбирает система.
 #[cfg(target_os = "android")]
 pub fn start_playback(
@@ -436,12 +447,14 @@ pub fn start_playback(
     wakeup: Arc<Wakeup>,
 ) -> anyhow::Result<(Playback, HeapProd<f32>)> {
     let stream = crate::aaudio::Stream::open(false)?;
+    let sample_rate = stream.sample_rate();
     let config = StreamConfig {
         channels: stream.channels(),
-        sample_rate: stream.sample_rate(),
+        sample_rate: sample_rate.load(Ordering::Relaxed),
         buffer_size: cpal::BufferSize::Default,
     };
-    let (producer, mut consumer) = HeapRb::<f32>::new(config.sample_rate as usize / 2).split();
+    let (producer, mut consumer) =
+        HeapRb::<f32>::new(android_playback_capacity(config.sample_rate)).split();
     let glitches = Arc::new(AtomicU64::new(0));
     let underruns = glitches.clone();
     let mut primed = false;
@@ -464,10 +477,13 @@ pub fn start_playback(
         }
         wakeup.wake();
     }))?;
-    let playback =
-        Playback {
-            _stream: stream, device_name: "Звук телефона".into(), config, glitches
-        };
+    let playback = Playback {
+        _stream: stream,
+        device_name: "Звук телефона".into(),
+        config,
+        sample_rate,
+        glitches,
+    };
     Ok((playback, producer))
 }
 
@@ -492,5 +508,17 @@ impl GlitchCounter {
         let new = total - self.reported;
         self.reported = total;
         Some(format!("{}: сбоев звука: {new} (всего {total})", self.label))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::android_playback_capacity;
+
+    #[test]
+    fn android_playback_keeps_half_a_second_after_route_change() {
+        assert_eq!(android_playback_capacity(8_000), 24_000);
+        assert_eq!(android_playback_capacity(48_000), 24_000);
+        assert_eq!(android_playback_capacity(96_000), 48_000);
     }
 }

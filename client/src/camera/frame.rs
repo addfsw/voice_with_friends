@@ -22,14 +22,18 @@ impl I420 {
     /// Чёрный кадр. Нечётные стороны округляются вниз до чётных.
     pub fn new(width: u32, height: u32) -> Self {
         let (width, height) = ((width & !1).max(2), (height & !1).max(2));
-        let luma = (width * height) as usize;
-        let mut data = vec![0u8; luma * 3 / 2];
+        let size = (width as usize).checked_mul(height as usize).and_then(|y| {
+            y.checked_add(y / 2).filter(|&len| len <= isize::MAX as usize).map(|len| (y, len))
+        });
+        let (width, height, luma, len) =
+            size.map_or((2, 2, 4, 6), |(y, len)| (width, height, y, len));
+        let mut data = vec![0u8; len];
         data[luma..].fill(128);
         Self { width, height, data }
     }
 
     fn luma_len(&self) -> usize {
-        (self.width * self.height) as usize
+        self.width as usize * self.height as usize
     }
 
     fn chroma_len(&self) -> usize {
@@ -67,7 +71,8 @@ impl I420 {
         uv: &[u8],
         uv_stride: usize,
     ) -> Self {
-        Self::from_planes(width, height, y, y_stride, uv, &uv[1..], uv_stride, 2)
+        let Some(v) = uv.get(1..) else { return Self::new(2, 2) };
+        Self::from_planes(width, height, y, y_stride, uv, v, uv_stride, 2)
     }
 
     /// Из трёх плоскостей с произвольным шагом (так отдаёт кадры камера
@@ -84,6 +89,26 @@ impl I420 {
         uv_stride: usize,
         uv_pixel_stride: usize,
     ) -> Self {
+        let (w, h) = ((width & !1) as usize, (height & !1) as usize);
+        if w < 2 || h < 2 || uv_pixel_stride == 0 {
+            return Self::new(2, 2);
+        }
+        let fits = |plane: &[u8], stride: usize, rows: usize, row_bytes: usize| {
+            stride >= row_bytes
+                && (rows - 1)
+                    .checked_mul(stride)
+                    .and_then(|offset| offset.checked_add(row_bytes))
+                    .is_some_and(|len| len <= plane.len())
+        };
+        let uv_bytes =
+            (w / 2 - 1).checked_mul(uv_pixel_stride).and_then(|last| last.checked_add(1));
+        if !fits(y, y_stride, h, w)
+            || !uv_bytes.is_some_and(|bytes| {
+                fits(u, uv_stride, h / 2, bytes) && fits(v, uv_stride, h / 2, bytes)
+            })
+        {
+            return Self::new(2, 2);
+        }
         let mut frame = Self::new(width, height);
         let (w, h) = (frame.width as usize, frame.height as usize);
         let (cw, ch) = (w / 2, h / 2);
@@ -110,6 +135,10 @@ impl I420 {
 
     /// Из RGBA (проверочная камера, тесты). Коэффициенты BT.601, как у кодера.
     pub fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Self {
+        let bytes = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4));
+        if width < 2 || height < 2 || bytes.is_none_or(|n| n > rgba.len()) {
+            return Self::new(2, 2);
+        }
         let mut frame = Self::new(width, height);
         let (w, h) = (frame.width as usize, frame.height as usize);
         let src_w = width as usize;
@@ -128,8 +157,10 @@ impl I420 {
         for y in 0..h / 2 {
             for x in 0..cw {
                 let (r, g, b) = px(x * 2, y * 2);
-                du[y * cw + x] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
-                dv[y * cw + x] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                du[y * cw + x] =
+                    (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                dv[y * cw + x] =
+                    (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
             }
         }
         frame
@@ -215,6 +246,19 @@ mod tests {
         assert_eq!(frame.y_plane(), &[0; 8]);
         assert_eq!(frame.u_plane(), &[128; 2]);
         assert_eq!(frame.v_plane(), &[128; 2]);
+    }
+
+    #[test]
+    fn malformed_camera_planes_return_black() {
+        let black = I420::new(2, 2);
+        assert_eq!(I420::from_nv12(4, 2, &[1; 8], 4, &[], 4), black);
+        for size in [0, 1] {
+            assert_eq!(I420::from_rgba(size, size, &[]), black);
+            assert_eq!(I420::from_planes(size, size, &[], 0, &[], &[], 0, 1), black);
+        }
+        assert_eq!(I420::from_planes(4, 4, &[1; 16], 4, &[2], &[3], 2, 1), black);
+        assert_eq!(I420::from_planes(4, 4, &[1; 16], 4, &[2; 8], &[3; 8], 4, usize::MAX), black);
+        assert_eq!(I420::from_rgba(2, 2, &[1; 15]), black);
     }
 
     #[test]

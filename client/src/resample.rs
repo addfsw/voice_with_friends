@@ -11,7 +11,7 @@ pub struct Resampler {
     /// Положение следующего выходного сэмпла между `prev` (0.0) и текущим входным (1.0).
     pos: f64,
     prev: f32,
-    passthrough: bool,
+    rates: (u32, u32),
 }
 
 impl Resampler {
@@ -20,7 +20,14 @@ impl Resampler {
             step: from_rate as f64 / to_rate as f64,
             pos: 0.0,
             prev: 0.0,
-            passthrough: from_rate == to_rate,
+            rates: (from_rate, to_rate),
+        }
+    }
+
+    /// При смене маршрута начинаем интерполяцию заново, без сэмплов старого устройства.
+    pub(crate) fn set_rates(&mut self, from: u32, to: u32) {
+        if self.rates != (from, to) {
+            *self = Self::new(from, to);
         }
     }
 
@@ -28,7 +35,7 @@ impl Resampler {
     /// (0, 1 или несколько раз). Не выделяет память — можно звать из аудиопотока.
     #[inline]
     pub fn push(&mut self, sample: f32, mut out: impl FnMut(f32)) {
-        if self.passthrough {
+        if self.rates.0 == self.rates.1 {
             out(sample);
             return;
         }
@@ -65,6 +72,23 @@ mod tests {
         assert!((out.len() as i64 - 48_000).abs() <= 1, "{}", out.len());
         let out = run(48_000, 44_100, 48_000);
         assert!((out.len() as i64 - 44_100).abs() <= 1, "{}", out.len());
+    }
+
+    #[test]
+    fn rate_change_resets_phase_only_on_switch() {
+        let mut resampler = Resampler::new(48_000, 48_000);
+        let mut out = vec![];
+        for sample in 0..4 {
+            resampler.set_rates(16_000, 48_000);
+            resampler.push(sample as f32, |s| out.push(s));
+        }
+        assert_eq!(out, run(16_000, 48_000, 4));
+        out.clear();
+        resampler.set_rates(48_000, 8_000);
+        for sample in 0..12 {
+            resampler.push(sample as f32, |s| out.push(s));
+        }
+        assert_eq!(out, run(48_000, 8_000, 12));
     }
 
     #[test]

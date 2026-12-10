@@ -14,7 +14,7 @@ mod fake;
 mod frame;
 mod sharer;
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 pub mod android;
 #[cfg(windows)]
 mod windows;
@@ -91,7 +91,9 @@ pub fn cameras() -> anyhow::Result<Vec<CameraInfo>> {
     #[cfg(target_os = "android")]
     list.extend(android::cameras());
     if fake_enabled() {
-        list.push(CameraInfo { id: fake::ID.into(), name: "Проверочная камера".into() });
+        list.push(CameraInfo {
+            id: fake::ID.into(), name: "Проверочная камера".into()
+        });
     }
     Ok(list)
 }

@@ -6082,6 +6082,7 @@ dependencies = [
  "ringbuf",
  "rustls",
  "sonora",
+ "tempfile",
  "thread-priority",
  "tokio",
  "tracing-subscriber",
@@ -6089,6 +6090,7 @@ dependencies = [
  "vwf-proto",
  "vwf-server",
  "windows 0.62.2",
+ "windows-core 0.62.2",
  "x11rb",
  "xcap",
 ]
@@ -6119,6 +6121,7 @@ dependencies = [
  "postcard",
  "serde",
  "sha2",
+ "subtle",
  "tokio",
 ]
 

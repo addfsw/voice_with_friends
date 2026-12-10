@@ -28,7 +28,8 @@ fn installed_exe() -> Option<PathBuf> {
 }
 
 fn registry_exe() -> Option<PathBuf> {
-    let key = HSTRING::from(format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{PRODUCT}"));
+    let key =
+        HSTRING::from(format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{PRODUCT}"));
     let mut buf = vec![0u16; 1024];
     let mut size = (buf.len() * 2) as u32;
     // SAFETY: буфер и его размер в байтах — наши, функция пишет не больше `size`.

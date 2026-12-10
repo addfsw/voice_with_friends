@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ringbuf::traits::{Consumer, Observer, Producer};
 use vwf_proto::{FRAME_SAMPLES, SAMPLE_RATE};
@@ -123,6 +123,7 @@ fn run(
     let total = (seconds * SAMPLE_RATE as f32) as usize;
     let mut recorded = Vec::with_capacity(total);
 
+    let mut last_progress = Instant::now();
     // Запись.
     {
         let (_capture, mut mic) = audio::start_capture(input.as_deref(), wakeup.clone())?;
@@ -132,12 +133,14 @@ fn run(
                 return Ok(());
             }
             if mic.occupied_len() < FRAME_SAMPLES {
+                check_device_progress(last_progress)?;
                 wakeup.wait(WAKE_TIMEOUT);
                 continue;
             }
             mic.pop_slice(&mut frame);
             shared.level_db_bits.store(level_db(&frame).to_bits(), Ordering::Relaxed);
-            recorded.extend_from_slice(&frame);
+            last_progress = Instant::now();
+            recorded.extend_from_slice(&frame[..FRAME_SAMPLES.min(total - recorded.len())]);
             shared.progress.store((recorded.len() * 1000 / total) as u32, Ordering::Relaxed);
         }
     }
@@ -147,7 +150,8 @@ fn run(
 
     // Воспроизведение записанного.
     let (playback, mut speaker) = audio::start_playback(output.as_deref(), wakeup.clone())?;
-    let mut resampler = Resampler::new(SAMPLE_RATE, playback.config.sample_rate);
+    let mut resampler = Resampler::new(SAMPLE_RATE, playback.sample_rate.load(Ordering::Relaxed));
+    last_progress = Instant::now();
     let mut next = 0;
     let mut pending = Vec::new();
     while next < recorded.len() || !pending.is_empty() {
@@ -155,6 +159,7 @@ fn run(
             return Ok(());
         }
         if pending.is_empty() {
+            resampler.set_rates(SAMPLE_RATE, playback.sample_rate.load(Ordering::Relaxed));
             let end = (next + FRAME_SAMPLES).min(recorded.len());
             for &s in &recorded[next..end] {
                 resampler.push(s, |out| pending.push(out));
@@ -163,16 +168,34 @@ fn run(
             shared.progress.store((next * 1000 / recorded.len()) as u32, Ordering::Relaxed);
         }
         let pushed = speaker.push_slice(&pending);
+        if pushed > 0 {
+            last_progress = Instant::now();
+        } else {
+            check_device_progress(last_progress)?;
+        }
         pending.drain(..pushed);
         if !pending.is_empty() {
             wakeup.wait(WAKE_TIMEOUT);
         }
     }
     // Дожидаемся, пока устройство доиграет то, что осталось в буфере.
-    while speaker.occupied_len() > 0 && !stop.load(Ordering::Relaxed) {
+    let mut remaining = speaker.occupied_len();
+    while remaining > 0 && !stop.load(Ordering::Relaxed) {
         wakeup.wait(WAKE_TIMEOUT);
+        let now = speaker.occupied_len();
+        if now < remaining {
+            last_progress = Instant::now();
+        }
+        check_device_progress(last_progress)?;
+        remaining = now;
     }
     thread::sleep(Duration::from_millis(100));
+    Ok(())
+}
+
+/// Отключённое устройство может больше ни разу не вызвать колбэк.
+fn check_device_progress(last: Instant) -> anyhow::Result<()> {
+    anyhow::ensure!(last.elapsed() < Duration::from_secs(3), "устройство звука перестало отвечать");
     Ok(())
 }
 

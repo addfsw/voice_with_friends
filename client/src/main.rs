@@ -248,10 +248,11 @@ async fn connect(
     let settings = args.settings();
     let tx_state = args.tx_state();
     // Новый сертификат принимаем не больше одного раза за запуск.
-    let mut accept_new_certificate = trust_new_certificate;
-    let call = loop {
+    let invite = vwf_nat::invite::looks_like_invite(server);
+    let mut accept_new_certificate = trust_new_certificate && !invite;
+    let mut call = loop {
         let trust = Trust::Known(&known);
-        let result = Call::start(
+        let result = Call::start_paused(
             server,
             name,
             credentials,
@@ -271,12 +272,15 @@ async fn connect(
                 }
                 Some(_) => {
                     println!("ВНИМАНИЕ: {e}.");
+                    if invite {
+                        anyhow::bail!("сертификат сервера не совпадает с приглашением");
+                    }
                     println!(
                         "Если хост подтвердил новый код, подключитесь с --trust-new-certificate \
                          (запомненные сертификаты: {}).",
                         known_path.display()
                     );
-                    return Ok(());
+                    return Err(e);
                 }
                 None => return Err(e),
             },
@@ -310,6 +314,7 @@ async fn connect(
     }
 
     let history = call.chat();
+    call.begin_events();
     if !history.is_empty() {
         println!("Последние сообщения в чате:");
         for message in history.iter().skip(history.len().saturating_sub(10)) {

@@ -15,6 +15,22 @@ pub struct Image {
     pub rgba: Vec<u8>,
 }
 
+impl Image {
+    /// Проверяем длину до передачи буфера кодеку, в том числе при смене размера окна.
+    pub(super) fn byte_len(width: u32, height: u32) -> Option<usize> {
+        (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)
+            .filter(|&len| len <= isize::MAX as usize)
+    }
+
+    pub(super) fn is_valid(&self) -> bool {
+        self.width > 0
+            && self.height > 0
+            && Self::byte_len(self.width, self.height) == Some(self.rgba.len())
+    }
+}
+
 /// Что можно показать.
 #[derive(Clone, Debug)]
 pub struct Source {
@@ -62,13 +78,13 @@ fn sleep_until(deadline: Instant) {
 
 #[cfg(windows)]
 mod platform {
-    use std::sync::mpsc::{Receiver, RecvTimeoutError};
     use std::time::Instant;
 
     use anyhow::Context;
-    use xcap::{Frame, Monitor, VideoRecorder, Window};
+    use xcap::{Monitor, Window};
 
     use super::{FrameSource, Image, Source, sleep_until};
+    use crate::screen::dxgi::Duplicator;
 
     pub fn sources() -> anyhow::Result<Vec<Source>> {
         let mut list = Vec::new();
@@ -119,14 +135,7 @@ mod platform {
                 .into_iter()
                 .find(|m| m.id().ok() == Some(id))
                 .context("монитор не найден — возможно, его отключили")?;
-            // DXGI бывает недоступен (удалённый рабочий стол, некоторые
-            // ноутбуки с двумя видеокартами) — тогда снимаем через GDI.
-            return Ok(match monitor.video_recorder() {
-                Ok((recorder, frames)) if recorder.start().is_ok() => {
-                    Box::new(Dxgi { recorder, frames, running: true })
-                }
-                _ => Box::new(MonitorGdi(monitor)),
-            });
+            return Ok(Box::new(MonitorCapture { id, monitor: MonitorGdi(monitor), mode: None }));
         }
         if let Some(id) = id.strip_prefix("window:") {
             let id: u32 = id.parse()?;
@@ -139,40 +148,40 @@ mod platform {
         anyhow::bail!("неизвестный источник {id}")
     }
 
-    struct Dxgi {
-        recorder: VideoRecorder,
-        frames: Receiver<Frame>,
-        running: bool,
+    enum MonitorMode {
+        Dxgi(Duplicator),
+        Gdi,
     }
 
-    impl FrameSource for Dxgi {
+    struct MonitorCapture {
+        id: u32,
+        monitor: MonitorGdi,
+        mode: Option<MonitorMode>,
+    }
+
+    impl FrameSource for MonitorCapture {
         fn frame(&mut self, deadline: Instant) -> anyhow::Result<Option<Image>> {
-            let wait = deadline.saturating_duration_since(Instant::now());
-            match self.frames.recv_timeout(wait) {
-                Ok(f) => Ok(Some(Image { width: f.width, height: f.height, rgba: f.raw })),
-                Err(RecvTimeoutError::Timeout) => Ok(None),
-                Err(RecvTimeoutError::Disconnected) => {
-                    anyhow::bail!("захват экрана прервался (сменилось разрешение или видеорежим?)")
-                }
+            if self.mode.is_none() {
+                self.resume();
+            }
+            match &self.mode {
+                Some(MonitorMode::Dxgi(dxgi)) => dxgi.frame(deadline),
+                _ => self.monitor.frame(deadline),
             }
         }
 
         fn pause(&mut self) {
-            if std::mem::replace(&mut self.running, false) {
-                let _ = self.recorder.stop();
-            }
+            self.mode = None;
         }
 
         fn resume(&mut self) {
-            if !std::mem::replace(&mut self.running, true) {
-                let _ = self.recorder.start();
+            if self.mode.is_none() {
+                // В удалённом сеансе и на части драйверов DXGI недоступен.
+                self.mode = Some(match Duplicator::open(self.id) {
+                    Ok(dxgi) => MonitorMode::Dxgi(dxgi),
+                    Err(_) => MonitorMode::Gdi,
+                });
             }
-        }
-    }
-
-    impl Drop for Dxgi {
-        fn drop(&mut self) {
-            let _ = self.recorder.stop();
         }
     }
 
@@ -198,7 +207,8 @@ mod platform {
             }
             let image = self.0.capture_image().context("окно закрыли или его не снять")?;
             let (width, height) = image.dimensions();
-            Ok(Some(Image { width, height, rgba: image.into_raw() }))
+            let frame = Image { width, height, rgba: image.into_raw() };
+            Ok(frame.is_valid().then_some(frame))
         }
     }
 }
@@ -255,7 +265,7 @@ mod platform {
             // 24-битный экран X11 хранит пиксели как BGRX.
             let mut rgba = reply.data;
             anyhow::ensure!(rgba.len() == w as usize * h as usize * 4, "неожиданный формат экрана");
-            for px in rgba.chunks_exact_mut(4) {
+            for px in rgba.as_chunks_mut::<4>().0 {
                 px.swap(0, 2);
                 px[3] = 255;
             }

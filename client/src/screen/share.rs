@@ -89,7 +89,9 @@ impl Sharer {
                     }
                 };
                 let state = Loop { stop, keyframe, viewers, settings };
-                if let Err(e) = state.run(source, send) {
+                if let Err(e) = state.run(source, send)
+                    && !state.stop.load(Ordering::Acquire)
+                {
                     on_error(format!("{e:#}"));
                 }
             })?
@@ -105,11 +107,17 @@ impl Sharer {
     /// Прислать опорный кадр (новый зритель или у кого-то потерялись кадры).
     pub fn request_keyframe(&self) {
         self.keyframe.store(true, Ordering::Relaxed);
+        if let Some(thread) = &self.thread {
+            thread.thread().unpark();
+        }
     }
 
     /// Сколько человек смотрит. Пока никто — экран не снимается.
     pub fn set_viewers(&self, count: u32) {
         self.viewers.store(count, Ordering::Relaxed);
+        if let Some(thread) = &self.thread {
+            thread.thread().unpark();
+        }
     }
 
     pub fn viewers(&self) -> u32 {
@@ -121,7 +129,11 @@ impl Drop for Sharer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            t.thread().unpark();
+            // Обработчик ошибки может освободить последний дескриптор на потоке показа.
+            if t.thread().id() != thread::current().id() {
+                let _ = t.join();
+            }
         }
     }
 }
@@ -148,6 +160,7 @@ impl Loop {
         let mut frame_no = 0u32;
         let mut next = Instant::now();
         let mut paused = false;
+        let mut retry_key = false;
 
         while !self.stop.load(Ordering::Relaxed) {
             if self.viewers.load(Ordering::Relaxed) == 0 {
@@ -155,7 +168,7 @@ impl Loop {
                     source.pause();
                     paused = true;
                 }
-                thread::sleep(Duration::from_millis(100));
+                thread::park();
                 next = Instant::now();
                 continue;
             }
@@ -164,14 +177,20 @@ impl Loop {
                 paused = false;
             }
 
-            next += frame_time;
             let now = Instant::now();
-            if next < now {
-                // Не успеваем (медленный захват или кодер) — не пытаемся
-                // догнать пропущенные кадры.
-                next = now;
-            }
-            let fresh = source.frame(next)?;
+            let fresh = if now >= next {
+                // Темп задаёт поток показа: DXGI может вернуть кадр мгновенно,
+                // а медленный снимок GDI не должен накапливать пропущенные такты.
+                next = now + frame_time;
+                source.frame(now)?
+            } else if last.is_some() && !retry_key && self.keyframe.load(Ordering::Relaxed) {
+                // Новый зритель получает сохранённую картинку даже при 1 к/с.
+                None
+            } else {
+                thread::park_timeout((next - now).min(Duration::from_millis(50)));
+                continue;
+            };
+            let fresh = fresh.filter(Image::is_valid);
             let changed = fresh.is_some();
             if let Some(image) = fresh {
                 let (w, h) = codec::fit(image.width, image.height, self.settings.max_height);
@@ -182,7 +201,7 @@ impl Loop {
                     codec::scale(&image, w, h)
                 });
             }
-            let want_key = self.keyframe.load(Ordering::Relaxed);
+            let want_key = retry_key || self.keyframe.load(Ordering::Relaxed);
             let Some(image) = &last else { continue };
             if !changed && !want_key {
                 continue;
@@ -194,8 +213,13 @@ impl Loop {
                 encoder = Some(H264Encoder::new(image.width, image.height, fps, bitrate)?);
             }
             let encoder = encoder.as_mut().expect("создан выше");
-            self.keyframe.store(false, Ordering::Relaxed);
-            let Some((data, keyframe)) = encoder.encode(image, want_key)? else { continue };
+            let want_key = self.keyframe.swap(false, Ordering::AcqRel) | want_key;
+            let encoded = encoder.encode(image, want_key)?;
+            retry_key = want_key && !encoded.as_ref().is_some_and(|(_, keyframe)| *keyframe);
+            if retry_key {
+                self.keyframe.store(true, Ordering::Release);
+            }
+            let Some((data, keyframe)) = encoded else { continue };
             let header = VideoHeader {
                 frame: frame_no,
                 keyframe,
@@ -204,12 +228,72 @@ impl Loop {
                 ..Default::default()
             };
             frame_no = frame_no.wrapping_add(1);
-            if !send(VideoFrame { header, data }) {
-                // Кадр выброшен — у зрителей дальше всё сломается, пока не
-                // придёт опорный кадр. Шлём его, как только сеть разгрузится.
-                self.keyframe.store(true, Ordering::Relaxed);
-            }
+            // При полной очереди повторяем опорный кадр на следующем такте,
+            // чтобы затор в сети не раскрутил цикл кодирования.
+            retry_key |= !send(VideoFrame { header, data });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    /// Пока экран меняется, источник способен немедленно выдать всю очередь.
+    struct Burst {
+        remaining: u8,
+        quiet: Arc<AtomicBool>,
+        quiet_tx: Option<mpsc::Sender<()>>,
+    }
+
+    impl FrameSource for Burst {
+        fn frame(&mut self, deadline: Instant) -> anyhow::Result<Option<Image>> {
+            if self.remaining > 0 && !self.quiet.load(Ordering::Relaxed) {
+                self.remaining -= 1;
+                return Ok(Some(Image {
+                    width: 32,
+                    height: 32,
+                    rgba: vec![self.remaining; 32 * 32 * 4],
+                }));
+            }
+            if let Some(tx) = self.quiet_tx.take() {
+                tx.send(())?;
+            }
+            thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn fast_source_respects_fps_and_wakes_on_static_screen() {
+        let quiet = Arc::new(AtomicBool::new(false));
+        let (quiet_tx, quiet_rx) = mpsc::channel();
+        let (frames_tx, frames_rx) = mpsc::channel();
+        let source = Burst { remaining: 128, quiet: quiet.clone(), quiet_tx: Some(quiet_tx) };
+        let sharer = Sharer::start_with(
+            move || Ok(Box::new(source)),
+            ShareSettings { fps: 15, max_height: 0 },
+            move |frame| frames_tx.send((Instant::now(), frame.header.keyframe)).is_ok(),
+            |error| panic!("{error}"),
+        )
+        .unwrap();
+        sharer.set_viewers(1);
+        let (first, _) = frames_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let window = Duration::from_millis(400);
+        thread::sleep(window);
+        quiet.store(true, Ordering::Relaxed);
+        quiet_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let sent = 1 + frames_rx.try_iter().filter(|(at, _)| *at <= first + window).count();
+        assert!(sent <= 8, "за 400 мс при 15 к/с передано {sent} кадров");
+
+        sharer.request_keyframe();
+        let (_, keyframe) = frames_rx.recv_timeout(Duration::from_millis(300)).unwrap();
+        assert!(keyframe);
+        let before_drop = Instant::now();
+        drop(sharer);
+        assert!(before_drop.elapsed() < Duration::from_millis(300));
     }
 }

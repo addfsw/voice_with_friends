@@ -15,11 +15,18 @@ use super::capture::Image;
 /// `max_height` по высоте (0 — без ограничения). Обе стороны чётные: этого
 /// требует формат YUV 4:2:0, с которым работает H.264.
 pub fn fit(width: u32, height: u32, max_height: u32) -> (u32, u32) {
-    let (w, h) = if max_height > 0 && height > max_height {
-        let w = (u64::from(width) * u64::from(max_height) / u64::from(height)) as u32;
-        (w, max_height)
+    if width == 0 || height == 0 {
+        return (2, 2);
+    }
+    let (long, short) = (3840, 2160);
+    let (max_w, max_h) = if width >= height { (long, short) } else { (short, long) };
+    let w = width.min(max_w);
+    let h = height.min(max_h).min(if max_height == 0 { u32::MAX } else { max_height });
+    // Выбираем ограничивающую сторону до деления, чтобы пропорции округлились лишь раз.
+    let (w, h) = if u64::from(w) * u64::from(height) <= u64::from(h) * u64::from(width) {
+        (w, (u64::from(height) * u64::from(w) / u64::from(width)) as u32)
     } else {
-        (width, height)
+        ((u64::from(width) * u64::from(h) / u64::from(height)) as u32, h)
     };
     ((w & !1).max(2), (h & !1).max(2))
 }
@@ -30,6 +37,12 @@ pub fn fit(width: u32, height: u32, max_height: u32) -> (u32, u32) {
 /// горизонтали считаются один раз на кадр, арифметика целочисленная, а
 /// строки делятся между ядрами процессора.
 pub fn scale(src: &Image, width: u32, height: u32) -> Image {
+    let Some(len) = Image::byte_len(width, height) else {
+        return Image { width: 0, height: 0, rgba: Vec::new() };
+    };
+    if len == 0 || !src.is_valid() {
+        return Image { width, height, rgba: vec![0; len] };
+    }
     if (src.width, src.height) == (width, height) {
         return src.clone();
     }
@@ -47,7 +60,7 @@ pub fn scale(src: &Image, width: u32, height: u32) -> Image {
         .collect();
     let y_step = ((sh as u64) << 16) / dh as u64;
 
-    let mut rgba = vec![0u8; dw * dh * 4];
+    let mut rgba = vec![0u8; len];
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4);
     let rows_per_thread = dh.div_ceil(threads);
     std::thread::scope(|scope| {
@@ -63,7 +76,7 @@ pub fn scale(src: &Image, width: u32, height: u32) -> Image {
                     let wy = ((fy & 0xffff) >> 8) as u32;
                     let row0 = &src.rgba[y0 * sw * 4..][..sw * 4];
                     let row1 = &src.rgba[y1 * sw * 4..][..sw * 4];
-                    for (px, &(x0, wx)) in out.chunks_exact_mut(4).zip(columns) {
+                    for (px, &(x0, wx)) in out.as_chunks_mut::<4>().0.iter_mut().zip(columns) {
                         let x1 = (x0 + 1).min(sw - 1);
                         let (a, b) = (&row0[x0 * 4..x0 * 4 + 4], &row0[x1 * 4..x1 * 4 + 4]);
                         let (c, d) = (&row1[x0 * 4..x0 * 4 + 4], &row1[x1 * 4..x1 * 4 + 4]);
@@ -223,6 +236,22 @@ mod tests {
         let src = Image { width: 4, height: 4, rgba: [10, 20, 30, 255].repeat(16) };
         let out = scale(&src, 3, 2);
         assert_eq!(out.rgba, [10, 20, 30, 255].repeat(6));
+    }
+
+    #[test]
+    fn fit_limits_wide_and_portrait_input() {
+        assert_eq!(fit(5120, 1440, 0), (3840, 1080));
+        assert_eq!(fit(5120, 2880, 0), (3840, 2160));
+        assert_eq!(fit(2560, 2880, 0), (2160, 2430));
+    }
+
+    #[test]
+    fn scale_handles_empty_or_short_frames() {
+        let empty = Image { width: 0, height: 0, rgba: Vec::new() };
+        assert!(scale(&empty, 0, 0).rgba.is_empty());
+        assert_eq!(scale(&empty, 2, 2).rgba, [0; 16]);
+        let short = Image { width: 2, height: 2, rgba: vec![1; 15] };
+        assert_eq!(scale(&short, 2, 2).rgba, [0; 16]);
     }
 
     #[test]

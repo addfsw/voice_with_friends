@@ -40,7 +40,7 @@ async fn guest_connects_to_where_host_punches_from() {
     let stun = start_stun_server(socket.local_addr().unwrap(), vpn).await;
     unsafe { std::env::set_var("VWF_STUN_SERVERS", stun.to_string()) };
 
-    let mailbox = Mailbox::memory();
+    let mailbox = Mailbox::loopback_for_tests();
     let server = vwf_server::Server::bind_with_socket(
         vwf_server::Config {
             bind: "127.0.0.1:0".parse().unwrap(),
@@ -75,4 +75,6 @@ async fn guest_connects_to_where_host_punches_from() {
     .expect("подключение по коду зависло")
     .unwrap();
     assert_eq!(session.fingerprint, fingerprint);
+    assert_eq!(host.status().guests, 1);
+    host.shutdown().await;
 }

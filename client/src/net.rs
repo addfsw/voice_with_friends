@@ -25,6 +25,7 @@ pub struct Session {
     conn: quinn::Connection,
     control_recv: quinn::RecvStream,
     control: Control,
+    video: std::sync::OnceLock<VideoReceiver>,
     /// Адрес сервера (после разрешения имени).
     pub address: SocketAddr,
     /// Отпечаток сертификата сервера.
@@ -82,8 +83,13 @@ impl Closer {
         )
     }
 
-    pub async fn close(&self) {
+    /// Из Drop можно закрыть QUIC сразу, даже без работающего Tokio runtime.
+    pub(crate) fn close_now(&self) {
         self.conn.close(0u32.into(), b"bye");
+    }
+
+    pub async fn close(&self) {
+        self.close_now();
         // Даём серверу узнать о закрытии, но не ждём вечно.
         let _ = tokio::time::timeout(Duration::from_secs(1), self.endpoint.wait_idle()).await;
     }
@@ -126,8 +132,10 @@ impl VideoSender {
                 // а приоритет ниже обычного пропускает вперёд управляющие
                 // сообщения (чат, статусы). Камера важнее экрана.
                 let _ = stream.set_priority(priority);
-                if stream.write_all(&packet).await.is_err() {
-                    break;
+                match stream.write_all(&packet).await {
+                    Ok(()) => {}
+                    Err(quinn::WriteError::ConnectionLost(_)) => break,
+                    Err(_) => continue, // Закрыт только поток этого кадра.
                 }
                 let _ = stream.finish();
             }
@@ -142,23 +150,8 @@ impl VideoSender {
     }
 }
 
-/// Приём кадров демонстрации экрана.
-pub struct VideoReceiver(quinn::Connection);
-
-impl VideoReceiver {
-    /// Ждёт следующий кадр: `(показывающий, заголовок, H.264)`.
-    /// `None` — соединение закрыто.
-    pub async fn recv(&self) -> Option<(PeerId, VideoHeader, Vec<u8>)> {
-        loop {
-            let mut stream = self.0.accept_uni().await.ok()?;
-            let limit = 4 + VideoHeader::LEN + vwf_proto::MAX_VIDEO_FRAME;
-            let Ok(data) = stream.read_to_end(limit).await else { continue };
-            let Some((from, rest)) = data.split_first_chunk::<4>() else { continue };
-            let Some((header, h264)) = VideoHeader::decode(rest) else { continue };
-            return Some((PeerId::from_le_bytes(*from), header, h264.to_vec()));
-        }
-    }
-}
+mod video;
+pub use video::VideoReceiver;
 
 /// Приём голоса.
 pub struct VoiceReceiver(quinn::Connection);
@@ -177,16 +170,29 @@ impl VoiceReceiver {
     }
 }
 
+/// Имя из адресной строки остаётся ключом доверия и при смене DNS-адреса.
+fn normalize_server_key(server: &str) -> String {
+    let server = server.trim();
+    if let Ok(addr) = server.parse::<SocketAddr>() {
+        return addr.to_string();
+    }
+    if let Ok(ip) = server.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>()
+    {
+        return SocketAddr::new(ip, vwf_proto::DEFAULT_PORT).to_string();
+    }
+    let (host, port) = server
+        .rsplit_once(':')
+        .and_then(|(h, p)| p.parse::<u16>().ok().map(|port| (h, port)))
+        .unwrap_or((server, vwf_proto::DEFAULT_PORT));
+    format!("{}:{port}", host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase())
+}
+
 /// Добавляет порт по умолчанию, если он не указан, и резолвит имя.
 async fn resolve(server: &str) -> anyhow::Result<SocketAddr> {
-    if let Ok(addr) = server.parse::<SocketAddr>() {
+    let with_port = normalize_server_key(server);
+    if let Ok(addr) = with_port.parse::<SocketAddr>() {
         return Ok(addr);
     }
-    let with_port = if server.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok()) {
-        server.to_string()
-    } else {
-        format!("{server}:{}", vwf_proto::DEFAULT_PORT)
-    };
     tokio::net::lookup_host(&with_port)
         .await
         .with_context(|| format!("не удалось найти адрес {with_port}"))?
@@ -302,7 +308,7 @@ pub async fn connect_as(
     })?
     .with_context(|| format!("не удалось подключиться к {addr}"))?;
 
-    handshake(endpoint, conn, addr, name, credentials, trust).await
+    handshake(endpoint, conn, normalize_server_key(server), name, credentials, trust).await
 }
 
 /// Подключение по коду приглашения: встреча через почтовый ящик, пробивка
@@ -325,7 +331,8 @@ async fn connect_invite_as(
     mailbox: &vwf_nat::mailbox::Mailbox,
 ) -> anyhow::Result<Session> {
     let invite = vwf_nat::invite::Invite::decode(code)?;
-    let socket = vwf_nat::socket::NatSocket::bind("0.0.0.0:0".parse().unwrap())?;
+    let bind = if mailbox.is_loopback_only() { [127, 0, 0, 1] } else { [0, 0, 0, 0] };
+    let socket = vwf_nat::socket::NatSocket::bind((bind, 0).into())?;
     let endpoint = socket.endpoint(None)?;
     // Подписываемся до встречи: «пробойники» хоста начнут приходить сразу.
     let mut punches = socket.watch_punches();
@@ -387,7 +394,15 @@ async fn connect_invite_as(
     // Остальные попытки больше не нужны.
     attempts.abort_all();
 
-    handshake(endpoint, conn, addr, name, credentials, Trust::Exact(&invite.fingerprint)).await
+    handshake(
+        endpoint,
+        conn,
+        addr.to_string(),
+        name,
+        credentials,
+        Trust::Exact(&invite.fingerprint),
+    )
+    .await
 }
 
 /// Запущена ли комната — для списка недавних комнат.
@@ -474,7 +489,7 @@ pub async fn probe_invite(
 async fn handshake(
     endpoint: quinn::Endpoint,
     conn: quinn::Connection,
-    addr: SocketAddr,
+    address: String,
     name: &str,
     credentials: Credentials<'_>,
     trust: Trust<'_>,
@@ -482,11 +497,24 @@ async fn handshake(
     // Сверяем сертификат сразу после рукопожатия — до того, как отправить
     // серверу хоть что-то (имя, секрет хоста).
     let fingerprint = presented_fingerprint(&conn)?;
-    let address = addr.to_string();
+    let addr = conn.remote_address();
     let expected = match &trust {
         Trust::Any => None,
         Trust::Exact(fp) => Some(fp.to_string()),
-        Trust::Known(known) => known.lock().unwrap().get(&address).map(str::to_string),
+        Trust::Known(store) => {
+            let mut known = store.lock().unwrap();
+            // До версии с пиннингом по имени в файле был только разрешённый IP.
+            let expected =
+                known.get(&address).or_else(|| known.get(&addr.to_string())).map(str::to_owned);
+            if known.get(&address).is_none()
+                && expected.as_ref().is_none_or(|fp| fp == &fingerprint)
+            {
+                known
+                    .remember(&address, &fingerprint)
+                    .context("не удалось сохранить сертификат сервера")?;
+            }
+            expected
+        }
     };
     if let Some(known) = expected
         && known != fingerprint
@@ -530,19 +558,12 @@ async fn handshake(
                 }
                 let _ = send.finish();
             });
-            // Первое подключение к серверу: запоминаем его сертификат.
-            if let Trust::Known(known) = trust {
-                let mut known = known.lock().unwrap();
-                if known.get(&address).is_none() {
-                    // Не смогли записать файл — подключиться это не мешает.
-                    let _ = known.remember(&address, &fingerprint);
-                }
-            }
             Ok(Session {
                 endpoint,
                 conn,
                 control_recv: recv,
                 control: Control(control_tx),
+                video: std::sync::OnceLock::new(),
                 address: addr,
                 fingerprint,
                 me: you,
@@ -576,7 +597,7 @@ impl Session {
     }
 
     pub fn video_receiver(&self) -> VideoReceiver {
-        VideoReceiver(self.conn.clone())
+        self.video.get_or_init(|| VideoReceiver::start(self.conn.clone())).clone()
     }
 
     pub fn control(&self) -> Control {
@@ -673,5 +694,74 @@ impl ServerCertVerifier for AcceptAnyServerCert {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod server_key_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn normalizes_server_names_and_bare_ipv6() {
+        for (input, key) in [
+            (" Example.COM ", "example.com:47777"),
+            ("Example.COM:1234", "example.com:1234"),
+            ("192.168.1.1", "192.168.1.1:47777"),
+            ("::1", "[::1]:47777"),
+            ("[::1]:47777", "[::1]:47777"),
+        ] {
+            assert_eq!(normalize_server_key(input), key);
+        }
+        for ip in ["::1", "2001:db8::abcd"] {
+            assert_eq!(
+                resolve(ip).await.unwrap(),
+                SocketAddr::new(ip.parse().unwrap(), vwf_proto::DEFAULT_PORT)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn domain_pin_survives_address_change() {
+        let known = Mutex::new(KnownServers::in_memory());
+        let mut endpoints = Vec::new();
+        for attempt in 0..2 {
+            let server = vwf_server::Server::bind(vwf_server::Config {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                echo: false,
+                data_dir: None,
+                name: "Тест".into(),
+                discovery: None,
+                admin_token: None,
+            })
+            .unwrap();
+            let addr = server.local_addr().unwrap();
+            endpoints.push(server.endpoint().clone());
+            tokio::spawn(server.run());
+            let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let conn = endpoint
+                .connect_with(client_config().unwrap(), addr, SERVER_NAME)
+                .unwrap()
+                .await
+                .unwrap();
+            let key = normalize_server_key("Example.COM");
+            let result = handshake(
+                endpoint,
+                conn,
+                key.clone(),
+                "Гость",
+                Credentials::default(),
+                Trust::Known(&known),
+            )
+            .await;
+            if attempt == 0 {
+                result.unwrap().close().await;
+            } else {
+                let error = result.err().unwrap();
+                assert_eq!(error.downcast_ref::<CertificateChanged>().unwrap().address, key);
+            }
+        }
+        for endpoint in endpoints {
+            endpoint.close(0u32.into(), b"done");
+        }
     }
 }

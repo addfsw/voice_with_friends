@@ -4,6 +4,7 @@
 //! открыть блокнотом и удалить строку, если сервер честно переустановили.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default)]
@@ -41,15 +42,22 @@ impl KnownServers {
 
     /// Запоминает (или заменяет) отпечаток и сразу сохраняет файл.
     pub fn remember(&mut self, address: &str, fingerprint: &str) -> std::io::Result<()> {
-        self.entries.insert(address.to_string(), fingerprint.to_string());
-        self.save()
+        let previous = self.entries.insert(address.to_string(), fingerprint.to_string());
+        if let Err(error) = self.save() {
+            if let Some(previous) = previous {
+                self.entries.insert(address.to_string(), previous);
+            } else {
+                self.entries.remove(address);
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn save(&self) -> std::io::Result<()> {
         let Some(path) = &self.path else { return Ok(()) };
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
+        let dir = parent_directory(path);
+        std::fs::create_dir_all(dir)?;
         let mut text = String::from(
             "# Поигрулькины: запомненные сертификаты серверов.\n\
              # Строка: адрес отпечаток. Удалите строку, если сервер переустановили.\n",
@@ -57,8 +65,17 @@ impl KnownServers {
         for (address, fingerprint) in &self.entries {
             text.push_str(&format!("{address} {fingerprint}\n"));
         }
-        std::fs::write(path, text)
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(text.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(path)?;
+        Ok(())
     }
+}
+
+/// У относительного имени без каталога временный файл должен лежать рядом.
+fn parent_directory(path: &Path) -> &Path {
+    path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
 /// Где консольный клиент хранит файл: `%APPDATA%\poigrulkiny\known_servers.txt`
@@ -75,6 +92,11 @@ pub fn default_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_known_file_uses_current_directory() {
+        assert_eq!(parent_directory(Path::new("bare-known.txt")), Path::new("."));
+    }
 
     #[test]
     fn save_and_load() {

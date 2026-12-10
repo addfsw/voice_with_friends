@@ -15,10 +15,13 @@
 //! поток открывается заново в отдельном потоке — звонок не прерывается.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::aaudio_state::{Reopen, ReopenState};
+use crate::audio::Wakeup;
 use anyhow::Context;
 use ndk::audio::{
     AudioCallbackResult, AudioContentType, AudioDirection, AudioError, AudioFormat,
@@ -32,24 +35,24 @@ use vwf_proto::SAMPLE_RATE;
 /// блокировок и выделения памяти.
 pub(crate) type Process = Box<dyn FnMut(&mut [f32]) + Send>;
 
-/// Самая большая порция за один вызов, в кадрах. AAudio обычно отдаёт по
-/// 2–20 мс; больше — обрезаем.
+/// Большие порции обрабатываем частями, чтобы не расширять буфер в колбэке.
 const MAX_FRAMES: usize = 16_384;
 
 /// Открытый поток AAudio. Пока значение живо — звук идёт.
 pub(crate) struct Stream {
     shared: Arc<Shared>,
+    worker: Option<JoinHandle<()>>,
 }
 
 struct Shared {
     input: bool,
-    /// Частота и число каналов, которые дала система при первом открытии.
-    sample_rate: AtomicU32,
+    /// Частота и число каналов текущего маршрута (динамик, гарнитура).
+    sample_rate: Arc<AtomicU32>,
     channels: AtomicU32,
     process: Mutex<Option<Process>>,
     stream: Mutex<Option<SendStream>>,
-    closed: AtomicBool,
-    reopening: AtomicBool,
+    reopen: ReopenState,
+    wakeup: Wakeup,
 }
 
 /// AAudio разрешает запускать, останавливать и закрывать поток из любого
@@ -64,13 +67,14 @@ impl Stream {
     pub(crate) fn open(input: bool) -> anyhow::Result<Self> {
         let shared = Arc::new(Shared {
             input,
-            sample_rate: AtomicU32::new(SAMPLE_RATE),
+            sample_rate: Arc::new(AtomicU32::new(SAMPLE_RATE)),
             channels: AtomicU32::new(1),
             process: Mutex::new(None),
             stream: Mutex::new(None),
-            closed: AtomicBool::new(false),
-            reopening: AtomicBool::new(false),
+            reopen: ReopenState::default(),
+            wakeup: Wakeup::default(),
         });
+        let mut slot = shared.stream.lock().unwrap();
         let stream = open_stream(&shared).with_context(|| {
             if input {
                 "не удалось открыть микрофон"
@@ -78,16 +82,19 @@ impl Stream {
                 "не удалось открыть динамик"
             }
         })?;
-        // Частоту и число каналов система может выбрать свои; при повторном
-        // открытии просим уже их.
-        shared.sample_rate.store(stream.sample_rate().max(1) as u32, Ordering::Relaxed);
-        shared.channels.store(stream.channel_count().max(1) as u32, Ordering::Relaxed);
-        *shared.stream.lock().unwrap() = Some(SendStream(stream));
-        Ok(Self { shared })
+        let worker_shared = shared.clone();
+        let worker = thread::Builder::new()
+            .name("vwf-aaudio".into())
+            .spawn(move || reopen(&worker_shared))
+            .context("не удалось запустить восстановление звука")?;
+        // При отказе spawn локальный stream закрывается здесь, даже если ещё идёт error-колбэк.
+        *slot = Some(SendStream(stream));
+        drop(slot);
+        Ok(Self { shared, worker: Some(worker) })
     }
 
-    pub(crate) fn sample_rate(&self) -> u32 {
-        self.shared.sample_rate.load(Ordering::Relaxed)
+    pub(crate) fn sample_rate(&self) -> Arc<AtomicU32> {
+        self.shared.sample_rate.clone()
     }
 
     pub(crate) fn channels(&self) -> u16 {
@@ -97,8 +104,9 @@ impl Stream {
     /// Запускает звук: `process` получает (микрофон) или заполняет (динамик)
     /// моно-сэмплы на частоте [`Stream::sample_rate`].
     pub(crate) fn start(&self, process: Process) -> anyhow::Result<()> {
+        let slot = self.shared.stream.lock().unwrap();
         *self.shared.process.lock().unwrap() = Some(process);
-        if let Some(stream) = self.shared.stream.lock().unwrap().as_ref() {
+        if let Some(stream) = slot.as_ref() {
             stream.0.request_start().context("не удалось запустить звук")?;
         }
         Ok(())
@@ -107,9 +115,16 @@ impl Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        self.shared.closed.store(true, Ordering::SeqCst);
-        if let Some(stream) = self.shared.stream.lock().unwrap().take() {
-            let _ = stream.0.request_stop();
+        {
+            let mut slot = self.shared.stream.lock().unwrap();
+            self.shared.reopen.close();
+            if let Some(stream) = slot.take() {
+                let _ = stream.0.request_stop();
+            }
+        }
+        self.shared.wakeup.wake();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
     }
 }
@@ -118,8 +133,7 @@ fn open_stream(shared: &Arc<Shared>) -> Result<AudioStream, AudioError> {
     let mut builder = AudioStreamBuilder::new()?
         .direction(if shared.input { AudioDirection::Input } else { AudioDirection::Output })
         .sharing_mode(AudioSharingMode::Shared)
-        .sample_rate(shared.sample_rate.load(Ordering::Relaxed) as i32)
-        .channel_count(shared.channels.load(Ordering::Relaxed) as i32)
+        .channel_count(1)
         .format(AudioFormat::PCM_Float);
     builder = if shared.input {
         // Без «быстрого» пути: на нём телефон не включает эхоподавление.
@@ -137,47 +151,74 @@ fn open_stream(shared: &Arc<Shared>) -> Result<AudioStream, AudioError> {
     let weak = Arc::downgrade(shared);
     let mut scratch = vec![0.0f32; MAX_FRAMES];
     let data = move |stream: &AudioStream, data: *mut c_void, frames: i32| {
+        if frames <= 0 || data.is_null() {
+            return AudioCallbackResult::Continue;
+        }
         let Some(shared) = weak.upgrade() else {
             return AudioCallbackResult::Stop;
         };
-        let channels = stream.channel_count().max(1) as usize;
-        let frames = (frames.max(0) as usize).min(MAX_FRAMES);
-        let mono = &mut scratch[..frames];
-        let len = frames * channels;
+        let channels = stream.channel_count() as usize;
+        let Some(len) = (frames as usize).checked_mul(channels) else {
+            return AudioCallbackResult::Stop;
+        };
+        if len > isize::MAX as usize / size_of::<f32>() {
+            return AudioCallbackResult::Stop;
+        }
         // SAFETY: AAudio передаёт буфер ровно на `frames` кадров в формате потока.
         match stream.format() {
             AudioFormat::PCM_Float => {
+                if !input {
+                    unsafe { std::ptr::write_bytes(data.cast::<f32>(), 0, len) };
+                }
                 let data = unsafe { std::slice::from_raw_parts_mut(data as *mut f32, len) };
-                run(&shared, input, mono, channels, data, |s| s, |s| s);
+                for block in data.chunks_mut(MAX_FRAMES * channels) {
+                    let mono = &mut scratch[..block.len() / channels];
+                    run(&shared, input, mono, channels, block, |s| s, |s| s);
+                }
             }
             AudioFormat::PCM_I16 => {
+                if !input {
+                    unsafe { std::ptr::write_bytes(data.cast::<i16>(), 0, len) };
+                }
                 let data = unsafe { std::slice::from_raw_parts_mut(data as *mut i16, len) };
-                run(
-                    &shared,
-                    input,
-                    mono,
-                    channels,
-                    data,
-                    |s| s as f32 / 32768.0,
-                    |s| (s.clamp(-1.0, 1.0) * 32767.0) as i16,
-                );
+                for block in data.chunks_mut(MAX_FRAMES * channels) {
+                    let mono = &mut scratch[..block.len() / channels];
+                    run(
+                        &shared,
+                        input,
+                        mono,
+                        channels,
+                        block,
+                        |s| s as f32 / 32768.0,
+                        |s| (s.clamp(-1.0, 1.0) * 32767.0) as i16,
+                    );
+                }
             }
-            _ => {}
+            _ => return AudioCallbackResult::Stop,
         }
         AudioCallbackResult::Continue
     };
 
     let weak = Arc::downgrade(shared);
-    let error = move |_: &AudioStream, err: AudioError| {
-        if err != AudioError::Disconnected {
-            eprintln!("звук: ошибка AAudio: {err:?}");
+    let error = move |_: &AudioStream, _: AudioError| {
+        if let Some(shared) = weak.upgrade() {
+            shared.reopen.disconnected();
+            shared.wakeup.wake();
         }
-        // Закрывать поток из его же колбэка нельзя: открываем заново в
-        // отдельном потоке.
-        reopen(weak.clone());
     };
 
-    builder.data_callback(Box::new(data)).error_callback(Box::new(error)).open_stream()
+    let stream =
+        builder.data_callback(Box::new(data)).error_callback(Box::new(error)).open_stream()?;
+    if !matches!(stream.format(), AudioFormat::PCM_Float | AudioFormat::PCM_I16)
+        || !(1..=u16::MAX as i32).contains(&stream.channel_count())
+        || stream.sample_rate() <= 0
+    {
+        return Err(AudioError::InvalidFormat);
+    }
+    // Первый колбэк нового маршрута уже должен увидеть его настоящую частоту.
+    shared.sample_rate.store(stream.sample_rate() as u32, Ordering::Relaxed);
+    shared.channels.store(stream.channel_count() as u32, Ordering::Relaxed);
+    Ok(stream)
 }
 
 /// Перекладывает звук между буфером AAudio (`data`, `channels` каналов) и
@@ -218,44 +259,46 @@ fn run<T: Copy>(
 }
 
 /// Открывает поток заново после отключения (сменилось устройство).
-fn reopen(weak: Weak<Shared>) {
-    let Some(shared) = weak.upgrade() else { return };
-    if shared.closed.load(Ordering::SeqCst) || shared.reopening.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    drop(shared);
-    std::thread::spawn(move || {
-        for attempt in 1..=20u64 {
-            std::thread::sleep(Duration::from_millis(150 * attempt.min(6)));
-            let Some(shared) = weak.upgrade() else { return };
-            if shared.closed.load(Ordering::SeqCst) {
-                return;
+fn reopen(shared: &Arc<Shared>) {
+    shared.wakeup.register();
+    let mut handled = 0;
+    let mut failures = 0;
+    loop {
+        let mut slot = shared.stream.lock().unwrap();
+        let epoch = match shared.reopen.next(handled) {
+            Reopen::Closed => return,
+            Reopen::Wait => {
+                drop(slot);
+                thread::park();
+                continue;
             }
-            let mut slot = shared.stream.lock().unwrap();
-            if let Some(old) = slot.take() {
-                let _ = old.0.request_stop();
-            }
-            match open_stream(&shared).and_then(|stream| {
+            Reopen::Open(epoch) => epoch,
+        };
+        if let Some(old) = slot.take() {
+            let _ = old.0.request_stop();
+        }
+        match open_stream(shared).and_then(|stream| {
+            if shared.process.lock().unwrap().is_some() {
                 stream.request_start()?;
-                Ok(stream)
-            }) {
-                Ok(stream) => {
-                    let rate = shared.sample_rate.load(Ordering::Relaxed);
-                    if stream.sample_rate() as u32 != rate {
-                        eprintln!(
-                            "звук: после переключения частота {} вместо {rate}",
-                            stream.sample_rate()
-                        );
-                    }
-                    *slot = Some(SendStream(stream));
-                    shared.reopening.store(false, Ordering::SeqCst);
-                    return;
+            }
+            Ok(stream)
+        }) {
+            Ok(stream) => {
+                *slot = Some(SendStream(stream));
+                handled = epoch;
+                failures = 0;
+            }
+            Err(e) => {
+                drop(slot);
+                failures += 1;
+                eprintln!("звук: не удалось открыть заново (попытка {failures}): {e:?}");
+                if failures == 20 {
+                    handled = epoch;
+                    failures = 0;
+                } else {
+                    shared.wakeup.wait(Duration::from_millis(150 * failures.min(6)));
                 }
-                Err(e) => eprintln!("звук: не удалось открыть заново (попытка {attempt}): {e:?}"),
             }
         }
-        if let Some(shared) = weak.upgrade() {
-            shared.reopening.store(false, Ordering::SeqCst);
-        }
-    });
+    }
 }

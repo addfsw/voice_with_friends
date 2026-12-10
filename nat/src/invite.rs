@@ -57,20 +57,31 @@ impl Invite {
 /// Идентификатор комнаты хранится в файле, чтобы код приглашения не менялся
 /// между запусками.
 pub fn load_or_create_room(path: &std::path::Path) -> std::io::Result<[u8; TOPIC_BYTES]> {
-    if let Ok(text) = std::fs::read_to_string(path) {
-        let bytes: Option<Vec<u8>> = (0..text.trim().len())
-            .step_by(2)
-            .map(|i| text.trim().get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok()))
-            .collect();
-        if let Some(Ok(room)) = bytes.map(<[u8; TOPIC_BYTES]>::try_from) {
-            return Ok(room);
+    use std::fs::File;
+    use std::io::{ErrorKind, Write};
+
+    match crate::open_private_file(path, File::options().read(true))
+        .and_then(std::io::read_to_string)
+    {
+        Ok(text) => {
+            let text = text.trim();
+            let bytes: Option<Vec<u8>> = (0..text.len())
+                .step_by(2)
+                .map(|i| text.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok()))
+                .collect();
+            if let Some(Ok(room)) = bytes.map(<[u8; TOPIC_BYTES]>::try_from) {
+                return Ok(room);
+            }
         }
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => {}
+        Err(e) => return Err(e),
     }
     let room = crate::new_room_id();
-    if let Some(dir) = path.parent() {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, hex(&room))?;
+    crate::open_private_file(path, File::options().write(true).create(true).truncate(true))?
+        .write_all(hex(&room).as_bytes())?;
     Ok(room)
 }
 
@@ -94,6 +105,23 @@ fn fingerprint_bytes(fingerprint: &str) -> Option<[u8; FINGERPRINT_BYTES]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn room_id_at_bare_path_survives_reload() {
+        let name = format!("temp_room_test_{}.txt", std::process::id());
+        let path = std::path::Path::new(&name);
+        let first = load_or_create_room(path).unwrap();
+        assert_eq!(first, load_or_create_room(path).unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(load_or_create_room(path).unwrap(), first);
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn roundtrip() {

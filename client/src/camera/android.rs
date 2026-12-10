@@ -3,16 +3,35 @@
 //! камеру включить (фронтальную или основную), решает Kotlin: окно говорит
 //! ему об этом само.
 
-use std::sync::Mutex;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use super::{CameraInfo, CameraSource, I420};
 
-/// Куда отдавать кадры: открытая камера и её номер (чтобы закрытие старой
-/// не отключило новую).
-static SINK: Mutex<Option<(u64, SyncSender<I420>)>> = Mutex::new(None);
-static NEXT: Mutex<u64> = Mutex::new(0);
+/// Слот принадлежит ровно одному открытию камеры: позднее закрытие старого
+/// источника не должно отключать новый.
+static SINK: Mutex<Option<Arc<Latest>>> = Mutex::new(None);
+
+#[derive(Default)]
+struct Latest {
+    state: Mutex<Slot>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Slot {
+    frame: Option<I420>,
+    closed: bool,
+}
+
+impl Latest {
+    fn close(&self) {
+        let mut slot = self.state.lock().unwrap();
+        slot.closed = true;
+        slot.frame = None;
+        self.changed.notify_all();
+    }
+}
 
 pub fn cameras() -> Vec<CameraInfo> {
     vec![
@@ -22,54 +41,65 @@ pub fn cameras() -> Vec<CameraInfo> {
 }
 
 pub fn open(_id: &str) -> anyhow::Result<Box<dyn CameraSource>> {
-    // Два кадра в запасе: если кодер не успевает, лишние выбрасываются.
-    let (tx, rx) = std::sync::mpsc::sync_channel(2);
-    let id = {
-        let mut next = NEXT.lock().unwrap();
-        *next += 1;
-        *next
-    };
-    *SINK.lock().unwrap() = Some((id, tx));
-    Ok(Box::new(AndroidCamera { id, rx }))
+    let latest = Arc::new(Latest::default());
+    if let Some(previous) = SINK.lock().unwrap().replace(latest.clone()) {
+        previous.close();
+    }
+    Ok(Box::new(AndroidCamera(latest)))
 }
 
-/// Новый кадр с камеры (вызывает JNI). Если камера в программе не включена
-/// или кодер не успевает, кадр выбрасывается.
+/// Новый кадр вытесняет предыдущий, чтобы кодер не копил задержку.
 pub fn push_frame(frame: I420) {
-    if let Some((_, tx)) = SINK.lock().unwrap().as_ref() {
-        let _ = tx.try_send(frame);
+    if let Some(latest) = SINK.lock().unwrap().as_ref() {
+        latest.state.lock().unwrap().frame = Some(frame);
+        latest.changed.notify_one();
     }
 }
 
-struct AndroidCamera {
-    id: u64,
-    rx: Receiver<I420>,
-}
+struct AndroidCamera(Arc<Latest>);
 
 impl CameraSource for AndroidCamera {
     fn frame(&mut self, deadline: Instant) -> anyhow::Result<Option<I420>> {
-        // Берём самый свежий кадр: старые только добавили бы задержку.
-        let mut frame = match self.rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        {
-            Ok(frame) => frame,
-            Err(RecvTimeoutError::Timeout) => return Ok(None),
-            Err(RecvTimeoutError::Disconnected) => anyhow::bail!("камера отключилась"),
-        };
-        loop {
-            match self.rx.try_recv() {
-                Ok(newer) => frame = newer,
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-            }
-        }
-        Ok(Some(frame))
+        let guard = self.0.state.lock().unwrap();
+        let (mut slot, _) = self
+            .0
+            .changed
+            .wait_timeout_while(guard, deadline.saturating_duration_since(Instant::now()), |slot| {
+                slot.frame.is_none() && !slot.closed
+            })
+            .unwrap();
+        anyhow::ensure!(!slot.closed, "камера отключилась");
+        Ok(slot.frame.take())
     }
 }
 
 impl Drop for AndroidCamera {
     fn drop(&mut self) {
         let mut sink = SINK.lock().unwrap();
-        if sink.as_ref().is_some_and(|(id, _)| *id == self.id) {
+        if sink.as_ref().is_some_and(|latest| Arc::ptr_eq(latest, &self.0)) {
             *sink = None;
         }
+        self.0.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latest_android_frame_replaces_older_frames() {
+        let mut old = open("front").unwrap();
+        let mut current = open("back").unwrap();
+        assert!(old.frame(Instant::now()).is_err());
+        drop(old);
+        for number in 1..=5 {
+            let mut image = I420::new(2, 2);
+            image.data[0] = number;
+            push_frame(image);
+        }
+        let frame = current.frame(Instant::now()).unwrap().unwrap();
+        assert_eq!(frame.data[0], 5);
+        assert!(current.frame(Instant::now()).unwrap().is_none());
     }
 }

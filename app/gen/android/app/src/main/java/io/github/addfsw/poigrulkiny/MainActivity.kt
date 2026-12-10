@@ -15,11 +15,15 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.util.Log
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import java.io.File
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.ssl.HttpsURLConnection
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.core.app.ActivityCompat
@@ -39,11 +43,22 @@ class MainActivity : TauriActivity() {
     const val EXTRA_LEAVE = "leave"
     /// Номер запроса разрешения на камеру (см. onRequestPermissionsResult).
     private const val CAMERA_REQUEST = 2
+    private const val MAX_APK_BYTES = 128L * 1024 * 1024
+    // Путь APK общий даже при пересоздании Activity.
+    private val updating = AtomicBoolean(false)
   }
 
-  private val callAudio by lazy { CallAudio(this) }
-  private val cameraCapture by lazy { CameraCapture(this) }
-  private val chatNotifier by lazy { ChatNotifier(this) }
+  private val audioDelegate = lazy { CallAudio(this) }
+  private val callAudio by audioDelegate
+  private val cameraDelegate = lazy {
+    CameraCapture(this) { token ->
+      if (alive) webView?.evaluateJavascript("window.onAndroidCameraError && window.onAndroidCameraError($token)", null)
+    }
+  }
+  private val cameraCapture by cameraDelegate
+  private val notifierDelegate = lazy { ChatNotifier(this) }
+  private val chatNotifier by notifierDelegate
+  private val alive: Boolean get() = !isFinishing && !isDestroyed
   private var webView: WebView? = null
   /// Приглашение, с которым программу открыли (ссылка или «Поделиться»),
   /// пока интерфейс его не забрал (takeInvite).
@@ -170,41 +185,72 @@ class MainActivity : TauriActivity() {
 
   override fun onDestroy() {
     unregisterReceiver(micToggle)
-    cameraCapture.stop()
-    callAudio.stop()
-    chatNotifier.clear()
+    if (cameraDelegate.isInitialized()) cameraCapture.release()
+    if (audioDelegate.isInitialized()) callAudio.stop()
+    if (notifierDelegate.isInitialized()) chatNotifier.clear()
+    if (isFinishing) stopService(Intent(this, CallService::class.java))
+    webView?.removeJavascriptInterface("PoigrulkinyAndroid")
+    webView = null
     super.onDestroy()
   }
 
   private fun updateProgress(percent: Int) {
+    if (!alive) return
     webView?.evaluateJavascript("window.onAndroidUpdate && window.onAndroidUpdate($percent)", null)
   }
 
-  /// Скачивает APK обновления в кэш программы (GitHub отдаёт его через
-  /// переадресацию на свой сервер файлов — HttpURLConnection идёт по ней сам).
-  private fun downloadApk(url: String): File {
+  private fun finishUpdate(percent: Int) {
+    try {
+      updateProgress(percent)
+    } finally {
+      updating.set(false)
+    }
+  }
+
+  /// GitHub перенаправляет к файлу релиза. Проверяем схему перед каждым новым соединением.
+  private fun downloadApk(address: String): File {
+    var url = URL(address)
+    repeat(6) {
+      if (url.protocol != "https" || url.host.isBlank()) throw IOException("для обновления нужен HTTPS")
+      val connection = url.openConnection() as HttpsURLConnection
+      connection.instanceFollowRedirects = false
+      connection.connectTimeout = 15_000
+      connection.readTimeout = 30_000
+      try {
+        when (val code = connection.responseCode) {
+          HttpURLConnection.HTTP_OK -> return saveApk(connection)
+          301, 302, 303, 307, 308 -> {
+            val location = connection.getHeaderField("Location") ?: throw IOException("нет адреса обновления")
+            url = URL(url, location)
+          }
+          else -> throw IOException("HTTP $code")
+        }
+      } finally {
+        connection.disconnect()
+      }
+    }
+    throw IOException("слишком много переадресаций при обновлении")
+  }
+
+  private fun saveApk(connection: HttpsURLConnection): File {
+    val total = connection.contentLengthLong
+    if (total > MAX_APK_BYTES) throw IOException("обновление слишком большое")
     val dir = File(cacheDir, "apk").apply { mkdirs() }
     val apk = File(dir, "Poigrulkiny-update.apk")
-    val connection = URL(url).openConnection() as HttpURLConnection
-    connection.connectTimeout = 15_000
-    connection.readTimeout = 30_000
+    var done = 0L
+    var shown = -1
     try {
-      if (connection.responseCode != HttpURLConnection.HTTP_OK) {
-        throw java.io.IOException("HTTP ${connection.responseCode}")
-      }
-      val total = connection.contentLengthLong
-      var done = 0L
-      var shown = -1
       connection.inputStream.use { input ->
         apk.outputStream().use { output ->
           val buffer = ByteArray(64 * 1024)
           while (true) {
             val read = input.read(buffer)
             if (read < 0) break
-            output.write(buffer, 0, read)
             done += read
-            // До 99: 100 — когда файл готов и открывается установщик.
-            val percent = if (total > 0) (done * 99 / total).toInt() else 0
+            if (done > MAX_APK_BYTES) throw IOException("обновление слишком большое")
+            output.write(buffer, 0, read)
+            // 100 сообщаем только после успешного запуска установщика.
+            val percent = if (total > 0) (done * 99 / total).coerceAtMost(99).toInt() else 0
             if (percent != shown) {
               shown = percent
               runOnUiThread { updateProgress(percent) }
@@ -212,10 +258,12 @@ class MainActivity : TauriActivity() {
           }
         }
       }
-    } finally {
-      connection.disconnect()
+      if (done == 0L || (total >= 0 && done != total)) throw IOException("неполное обновление")
+      return apk
+    } catch (e: Exception) {
+      apk.delete()
+      throw e
     }
-    return apk
   }
 
   /// Цвет подложки под системными панелями — как фон интерфейса.
@@ -234,6 +282,7 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun prepareCall(route: String) {
       runOnUiThread {
+        if (!alive) return@runOnUiThread
         callAudio.setRoute(route)
         callAudio.start()
       }
@@ -242,31 +291,41 @@ class MainActivity : TauriActivity() {
     /// Куда идёт звук: "auto", "speaker" или "earpiece" (см. CallAudio).
     @JavascriptInterface
     fun setAudioRoute(route: String) {
-      runOnUiThread { callAudio.setRoute(route) }
+      runOnUiThread { if (alive) callAudio.setRoute(route) }
     }
 
     /// Начался звонок: сервис с уведомлением держит микрофон и сеть в фоне.
     @JavascriptInterface
     fun callStarted(room: String) {
       // Состояние микрофона интерфейс сообщит сразу после (setMuted).
-      CallService.setMuted(false)
-      val intent = Intent(this@MainActivity, CallService::class.java)
-        .putExtra(CallService.EXTRA_ROOM, room)
-      ContextCompat.startForegroundService(this@MainActivity, intent)
+      runOnUiThread {
+        if (!alive) return@runOnUiThread
+        CallService.setMuted(false)
+        val intent = Intent(this@MainActivity, CallService::class.java)
+          .putExtra(CallService.EXTRA_ROOM, room)
+        try {
+          ContextCompat.startForegroundService(this@MainActivity, intent)
+        } catch (e: Exception) {
+          // Android может запретить сервис в фоне; открытая Activity продолжит звонок.
+          Log.w("CallService", "Не удалось запустить фоновый сервис звонка", e)
+        }
+      }
     }
 
     /// Микрофон выключили или включили — обновить уведомление звонка.
     @JavascriptInterface
     fun setMuted(muted: Boolean) {
-      CallService.setMuted(muted)
+      runOnUiThread { if (alive) CallService.setMuted(muted) }
     }
 
     @JavascriptInterface
     fun callEnded() {
-      stopService(Intent(this@MainActivity, CallService::class.java))
       runOnUiThread {
-        callAudio.stop()
-        chatNotifier.clear()
+        if (isDestroyed) return@runOnUiThread
+        stopService(Intent(this@MainActivity, CallService::class.java))
+        if (cameraDelegate.isInitialized()) cameraCapture.stop()
+        if (audioDelegate.isInitialized()) callAudio.stop()
+        if (notifierDelegate.isInitialized()) chatNotifier.clear()
       }
     }
 
@@ -275,7 +334,7 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun chatMessage(room: String, name: String, text: String, timeMs: Double) {
       runOnUiThread {
-        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+        if (alive && !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
           chatNotifier.show(room, name, text, timeMs.toLong())
         }
       }
@@ -380,31 +439,52 @@ class MainActivity : TauriActivity() {
     /// сам Android.
     @JavascriptInterface
     fun installUpdate(url: String) {
-      if (!packageManager.canRequestPackageInstalls()) {
-        runOnUiThread {
-          startActivity(
-            Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
-          )
-          updateProgress(-2)
+      runOnUiThread {
+        if (!alive) return@runOnUiThread
+        if (!url.startsWith("https://")) {
+          updateProgress(-1)
+          return@runOnUiThread
         }
-        return
-      }
-      Thread {
-        val apk = try {
-          downloadApk(url)
+        if (!updating.compareAndSet(false, true)) {
+          updateProgress(-3)
+          return@runOnUiThread
+        }
+        try {
+          if (!packageManager.canRequestPackageInstalls()) {
+            startActivity(
+              Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
+            )
+            finishUpdate(-2)
+            return@runOnUiThread
+          }
+          Thread {
+            val apk = try {
+              downloadApk(url)
+            } catch (e: Exception) {
+              runOnUiThread { finishUpdate(-1) }
+              return@Thread
+            }
+            runOnUiThread install@{
+              if (!alive) {
+                updating.set(false)
+                return@install
+              }
+              try {
+                val uri = FileProvider.getUriForFile(this@MainActivity, "$packageName.fileprovider", apk)
+                val intent = Intent(Intent.ACTION_VIEW)
+                  .setDataAndType(uri, "application/vnd.android.package-archive")
+                  .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                startActivity(intent)
+                finishUpdate(100)
+              } catch (e: Exception) {
+                finishUpdate(-1)
+              }
+            }
+          }.start()
         } catch (e: Exception) {
-          runOnUiThread { updateProgress(-1) }
-          return@Thread
+          finishUpdate(-1)
         }
-        runOnUiThread {
-          updateProgress(100)
-          val uri = FileProvider.getUriForFile(this@MainActivity, "$packageName.fileprovider", apk)
-          val install = Intent(Intent.ACTION_VIEW)
-            .setDataAndType(uri, "application/vnd.android.package-archive")
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-          startActivity(install)
-        }
-      }.start()
+      }
     }
 
     /// Перед включением камеры: есть ли разрешение (если нет — спросить).
@@ -428,13 +508,13 @@ class MainActivity : TauriActivity() {
 
     /// Включить камеру (фронтальную или основную): кадры пойдут в Rust.
     @JavascriptInterface
-    fun startCamera(front: Boolean) {
-      runOnUiThread { cameraCapture.start(front) }
+    fun startCamera(front: Boolean, token: Long) {
+      runOnUiThread { if (alive) cameraCapture.start(front, token) }
     }
 
     @JavascriptInterface
     fun stopCamera() {
-      runOnUiThread { cameraCapture.stop() }
+      runOnUiThread { if (cameraDelegate.isInitialized()) cameraCapture.stop() }
     }
 
     @JavascriptInterface

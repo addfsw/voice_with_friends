@@ -4,42 +4,95 @@
 //! `ndk_context`. Пока этого не случилось, к звуку обращаться нельзя:
 //! [`wait_ready`] ждёт.
 
-use std::sync::{Condvar, Mutex};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Condvar, Mutex, Once};
 use std::time::Duration;
 
 use tauri::Manager;
 
-static READY: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InitState {
+    Pending,
+    Ready,
+    Failed,
+}
 
-/// Передаёт Java-машину и Activity звуковой библиотеке (один раз за запуск).
+static READY: (Mutex<InitState>, Condvar) = (Mutex::new(InitState::Pending), Condvar::new());
+static CONTEXT: Once = Once::new();
+
+/// Пробуждаем ожидающие команды и при ошибке JNI, сохраняя уже готовый контекст.
+fn finish_init(state: InitState) {
+    let mut ready = READY.0.lock().unwrap_or_else(|error| error.into_inner());
+    if *ready != InitState::Ready {
+        *ready = state;
+    }
+    READY.1.notify_all();
+}
+
+/// Передаёт Java-машину и контекст приложения звуковой библиотеке один раз за запуск.
 pub fn init(app: &tauri::App) {
     let Some(window) = app.get_webview_window("main") else {
         eprintln!("android: нет главного окна, звук будет недоступен");
+        finish_init(InitState::Failed);
         return;
     };
     let result = window.with_webview(|webview| {
         webview.jni_handle().exec(|env, activity, _webview| {
-            let (Ok(vm), Ok(activity)) = (env.get_java_vm(), env.new_global_ref(activity)) else {
-                eprintln!("android: не удалось получить JavaVM или Activity");
-                return;
-            };
-            // SAFETY: указатели живут всё время работы процесса: JavaVM
-            // одна, а глобальную ссылку на Activity мы намеренно не
-            // освобождаем.
-            unsafe {
-                ndk_context::initialize_android_context(
-                    vm.get_java_vm_pointer().cast(),
-                    activity.as_obj().as_raw().cast(),
-                );
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                let vm = env.get_java_vm()?;
+                // Глобальная ссылка нужна до конца процесса, поэтому храним
+                // application context, который переживает пересоздание Activity.
+                let context = env
+                    .call_method(
+                        activity,
+                        "getApplicationContext",
+                        "()Landroid/content/Context;",
+                        &[],
+                    )?
+                    .l()?;
+                if context.is_null() {
+                    return Err(jni::errors::Error::NullPtr("application context"));
+                }
+                let context = env.new_global_ref(context)?;
+                CONTEXT.call_once(move || {
+                    // SAFETY: Once гарантирует единственную инициализацию,
+                    // а JavaVM и глобальная ссылка живут до завершения процесса.
+                    unsafe {
+                        ndk_context::initialize_android_context(
+                            vm.get_java_vm_pointer().cast(),
+                            context.as_obj().as_raw().cast(),
+                        );
+                    }
+                    std::mem::forget(context);
+                });
+                Ok::<(), jni::errors::Error>(())
+            }));
+            match result {
+                Ok(Ok(())) => {
+                    finish_init(InitState::Ready);
+                    return;
+                }
+                Ok(Err(error)) => eprintln!("android: ошибка инициализации JNI: {error}"),
+                Err(panic) => {
+                    let reason = panic
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("причина не указана");
+                    eprintln!("android: паника при инициализации JNI: {reason}");
+                }
             }
-            std::mem::forget(activity);
-            let (ready, changed) = &READY;
-            *ready.lock().unwrap() = true;
-            changed.notify_all();
+            // Если причина в Java, в журнал попадёт и стек исходного исключения.
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_describe();
+                let _ = env.exception_clear();
+            }
+            finish_init(InitState::Failed);
         });
     });
     if let Err(e) = result {
         eprintln!("android: {e}");
+        finish_init(InitState::Failed);
     }
 }
 
@@ -48,12 +101,15 @@ pub fn init(app: &tauri::App) {
 pub fn wait_ready() -> Result<(), String> {
     let (ready, changed) = &READY;
     let guard = ready.lock().unwrap();
-    let (guard, _) =
-        changed.wait_timeout_while(guard, Duration::from_secs(10), |ready| !*ready).unwrap();
-    if *guard {
-        Ok(())
-    } else {
-        Err("звук ещё не готов: перезапустите программу".into())
+    let (guard, _) = changed
+        .wait_timeout_while(guard, Duration::from_secs(10), |ready| *ready == InitState::Pending)
+        .unwrap();
+    match *guard {
+        InitState::Ready => Ok(()),
+        InitState::Pending => Err("звук ещё не готов: перезапустите программу".into()),
+        InitState::Failed => {
+            Err("не удалось подготовить звук Android: перезапустите программу".into())
+        }
     }
 }
 

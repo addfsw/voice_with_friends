@@ -72,7 +72,9 @@ impl CameraSharer {
                     }
                 };
                 let mut state = Encoders::new(layers, shared);
-                if let Err(e) = state.run(&stop, source, send, preview) {
+                if let Err(e) = state.run(&stop, source, send, preview)
+                    && !stop.load(Ordering::Acquire)
+                {
                     on_error(format!("{e:#}"));
                 }
             })?
@@ -110,7 +112,10 @@ impl Drop for CameraSharer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            // При ошибке камеры её дескриптор освобождается на самом потоке захвата.
+            if t.thread().id() != thread::current().id() {
+                let _ = t.join();
+            }
         }
     }
 }
@@ -123,6 +128,8 @@ struct Encoders {
     frame_no: [u32; CAMERA_LAYERS],
     /// Когда слою пора следующий кадр (у слоя 0 частота ниже, чем у камеры).
     due: [Instant; CAMERA_LAYERS],
+    /// После потери кадра повторяем опорный в очередной срок этого слоя.
+    retry_key: [bool; CAMERA_LAYERS],
 }
 
 impl Encoders {
@@ -133,6 +140,7 @@ impl Encoders {
             encoders: Default::default(),
             frame_no: [0; CAMERA_LAYERS],
             due: [Instant::now(); CAMERA_LAYERS],
+            retry_key: [false; CAMERA_LAYERS],
         }
     }
 
@@ -147,23 +155,33 @@ impl Encoders {
             let Some(frame) = source.frame(Instant::now() + Duration::from_millis(200))? else {
                 continue;
             };
-            let now = Instant::now();
-            for layer in 0..self.layers {
-                let viewers = self.shared.viewers[layer].load(Ordering::Relaxed);
-                if layer > 0 && viewers == 0 {
-                    // Никто не смотрит — кодер не нужен. Новый начнёт с опорного кадра.
-                    self.encoders[layer] = None;
-                    continue;
-                }
-                let Some(encoded) = self.encode(layer, &frame, now)? else { continue };
-                if layer == 0 {
-                    preview(encoded.clone());
-                }
-                if viewers > 0 && !send(encoded) {
-                    // Кадр выброшен — у зрителей картинка развалится до
-                    // опорного. Шлём его, как только сеть разгрузится.
-                    self.shared.keyframe[layer].store(true, Ordering::Relaxed);
-                }
+            self.publish_frame(&frame, Instant::now(), &mut send, &mut preview)?;
+        }
+        Ok(())
+    }
+
+    /// Все слои сверяют срок с одним моментом получения кадра камеры.
+    fn publish_frame(
+        &mut self,
+        frame: &I420,
+        now: Instant,
+        send: &mut impl FnMut(VideoFrame) -> bool,
+        preview: &mut impl FnMut(VideoFrame),
+    ) -> anyhow::Result<()> {
+        for layer in 0..self.layers {
+            let viewers = self.shared.viewers[layer].load(Ordering::Relaxed);
+            if layer > 0 && viewers == 0 {
+                // Никто не смотрит — кодер не нужен. Новый начнёт с опорного кадра.
+                self.encoders[layer] = None;
+                continue;
+            }
+            let Some(encoded) = self.encode(layer, frame, now)? else { continue };
+            if layer == 0 {
+                preview(encoded.clone());
+            }
+            if viewers > 0 && !send(encoded) {
+                // Кадр выброшен — у зрителей картинка развалится до опорного.
+                self.retry_key[layer] = true;
             }
         }
         Ok(())
@@ -178,13 +196,15 @@ impl Encoders {
     ) -> anyhow::Result<Option<VideoFrame>> {
         let spec = LAYERS[layer];
         let frame_time = Duration::from_secs(1) / spec.fps;
-        let want_key = self.shared.keyframe[layer].load(Ordering::Relaxed);
+        let flag = &self.shared.keyframe[layer];
+        let external_key = flag.load(Ordering::Relaxed);
         // Немного раньше срока — можно: камера сама даёт кадры неровно.
-        if now + frame_time / 4 < self.due[layer] && !want_key {
+        if now + frame_time / 4 < self.due[layer] && !external_key {
             return Ok(None);
         }
         // Отстали (медленный кодер, пауза) — не догоняем пропущенные кадры.
-        self.due[layer] = (self.due[layer] + frame_time).max(now + frame_time / 2);
+        self.due[layer] =
+            (self.due[layer] + frame_time).clamp(now + frame_time / 2, now + frame_time);
 
         let (w, h) = codec::fit(frame.width, frame.height, spec.max_height);
         let scaled;
@@ -200,10 +220,11 @@ impl Encoders {
             *encoder = Some(H264Encoder::new(image.width, image.height, spec.fps, bitrate)?);
         }
         let encoder = encoder.as_mut().expect("создан выше");
-        self.shared.keyframe[layer].store(false, Ordering::Relaxed);
-        let Some((data, keyframe)) = encoder.encode_yuv(image, want_key)? else {
-            return Ok(None);
-        };
+        let want_key = flag.swap(false, Ordering::AcqRel) || self.retry_key[layer];
+        let encoded = encoder.encode_yuv(image, want_key)?;
+        self.retry_key[layer] =
+            want_key && !encoded.as_ref().is_some_and(|(_, keyframe)| *keyframe);
+        let Some((data, keyframe)) = encoded else { return Ok(None) };
         let header = VideoHeader {
             frame: self.frame_no[layer],
             keyframe,
@@ -286,5 +307,67 @@ mod tests {
         assert_eq!(codec::fit(640, 480, LAYERS[2].max_height), (640, 480));
         assert!(LAYERS[0].bitrate_for(240, 180) >= LAYERS[0].bitrate / 2);
         assert_eq!(LAYERS[2].bitrate_for(1280, 720), LAYERS[2].bitrate);
+    }
+
+    #[test]
+    fn congestion_preserves_layer_fps_and_recovers_on_next_slot() {
+        let shared = Arc::new(Shared::default());
+        shared.viewers[0].store(1, Ordering::Relaxed);
+        let mut encoders = Encoders::new(1, shared);
+        let start = encoders.due[0];
+        let frame = I420::new(64, 48);
+        let mut rejected = 0;
+        let mut recovered = Vec::new();
+        // Ровно 30 кадров/с. После секунды затора освобождаем очередь на нечётном кадре.
+        for tick in 0..35 {
+            let now = start + Duration::from_secs(1) * tick / 30;
+            encoders
+                .publish_frame(
+                    &frame,
+                    now,
+                    &mut |packet| {
+                        if tick < 31 {
+                            rejected += 1;
+                            false
+                        } else {
+                            recovered.push((tick, packet.header.keyframe));
+                            true
+                        }
+                    },
+                    &mut |_| {},
+                )
+                .unwrap();
+        }
+        assert_eq!(rejected, 16, "ожидали попытки на кадрах 0, 2, …, 30");
+        assert_eq!(recovered.first(), Some(&(32, true)), "первый кадр после затора — опорный");
+        assert_eq!(recovered.len(), 2);
+    }
+
+    #[test]
+    fn layer_resumes_after_send_congestion() {
+        struct Fast;
+        impl CameraSource for Fast {
+            fn frame(&mut self, _: Instant) -> anyhow::Result<Option<I420>> {
+                thread::sleep(Duration::from_millis(1));
+                Ok(Some(I420::new(64, 48)))
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut attempts = 0;
+        let sharer = CameraSharer::start_with(
+            || Ok(Box::new(Fast)),
+            1,
+            move |_| {
+                attempts += 1;
+                attempts > 30 && tx.send(Instant::now()).is_ok()
+            },
+            |_| {},
+            |e| panic!("{e}"),
+        )
+        .unwrap();
+        sharer.set_viewers([1, 0, 0]);
+        let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let second = rx.recv_timeout(Duration::from_millis(600)).unwrap();
+        assert!(second - first < Duration::from_millis(600));
     }
 }

@@ -68,6 +68,8 @@ struct Release {
 pub struct Updates {
     #[cfg_attr(not(windows), allow(dead_code))]
     pending: std::sync::Mutex<Option<Release>>,
+    #[cfg(windows)]
+    installing: std::sync::atomic::AtomicBool,
 }
 
 /// Ход скачивания для окна: сколько байт скачано и сколько всего.
@@ -84,9 +86,8 @@ pub async fn check_update(
     app: AppHandle,
     updates: tauri::State<'_, Updates>,
 ) -> Result<Option<UpdateInfo>, String> {
-    let release = fetch(&app.package_info().version.to_string())
-        .await
-        .map_err(|e| format!("{e:#}"))?;
+    let release =
+        fetch(&app.package_info().version.to_string()).await.map_err(|e| format!("{e:#}"))?;
     let info = release.as_ref().map(|r| UpdateInfo {
         version: r.version.clone(),
         notes: r.notes.clone(),
@@ -102,8 +103,9 @@ async fn fetch(current: &str) -> anyhow::Result<Option<Release>> {
     let Some(key) = platform_key() else {
         bail!("обновление из программы есть только на Windows и Android");
     };
+    let source = latest_url();
     let response = vwf_nat::http_client()?
-        .get(latest_url())
+        .get(&source)
         .timeout(std::time::Duration::from_secs(20))
         .send()
         .await
@@ -112,12 +114,17 @@ async fn fetch(current: &str) -> anyhow::Result<Option<Release>> {
         bail!("на GitHub пока нет опубликованных обновлений");
     }
     let text = response.error_for_status()?.text().await?;
-    find_release(&text, key, current)
+    find_release(&text, key, current, source != LATEST_JSON)
 }
 
 /// Разбирает `latest.json` (его пишет workflow, задача `release`): есть ли
 /// версия новее `current` для системы `key`.
-fn find_release(latest_json: &str, key: &str, current: &str) -> anyhow::Result<Option<Release>> {
+fn find_release(
+    latest_json: &str,
+    key: &str,
+    current: &str,
+    custom_source: bool,
+) -> anyhow::Result<Option<Release>> {
     use anyhow::{Context, bail};
 
     #[derive(Deserialize)]
@@ -144,6 +151,9 @@ fn find_release(latest_json: &str, key: &str, current: &str) -> anyhow::Result<O
     let Some(file) = latest.platforms.get(key) else {
         bail!("в последнем релизе нет версии для этой системы");
     };
+    if !custom_source && !file.url.starts_with("https://") {
+        bail!("ссылка на обновление должна использовать HTTPS");
+    }
     Ok(Some(Release {
         version: version.to_string(),
         notes: latest.notes,
@@ -152,8 +162,17 @@ fn find_release(latest_json: &str, key: &str, current: &str) -> anyhow::Result<O
     }))
 }
 
-/// Скачивает новую программу, проверяет подпись, кладёт трубку и закрывает
-/// свою комнату, подменяет запущенный exe и перезапускается.
+#[cfg(windows)]
+struct Installation<'a>(&'a std::sync::atomic::AtomicBool);
+
+#[cfg(windows)]
+impl Drop for Installation<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Связь завершаем только после успешной записи проверенного обновления.
 #[cfg(windows)]
 #[tauri::command]
 pub async fn install_update(
@@ -162,6 +181,10 @@ pub async fn install_update(
 ) -> Result<(), String> {
     use tauri::Emitter;
 
+    if updates.installing.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return Err("обновление уже устанавливается".into());
+    }
+    let _installation = Installation(&updates.installing);
     let Some(release) = updates.pending.lock().unwrap().clone() else {
         return Err("сначала проверьте обновления".into());
     };
@@ -181,8 +204,8 @@ pub async fn install_update(
     .await
     .map_err(|e| format!("не удалось скачать обновление: {e:#}"))?;
     crate::selfupdate::verify(&data, &release.signature, &pubkey).map_err(|e| format!("{e:#}"))?;
-    crate::shutdown(&app).await;
     crate::selfupdate::replace_self(&data).map_err(|e| format!("{e:#}"))?;
+    crate::shutdown(&app).await;
     crate::selfupdate::restart()
 }
 
@@ -220,8 +243,15 @@ mod tests {
     }"#;
 
     #[test]
+    fn official_manifest_requires_https() {
+        let local = LATEST.replace("https://", "http://");
+        assert!(find_release(&local, "windows-x86_64-exe", "0.1.0", false).is_err());
+        assert!(find_release(&local, "windows-x86_64-exe", "0.1.0", true).is_ok());
+    }
+
+    #[test]
     fn windows_takes_the_program_itself() {
-        let release = find_release(LATEST, "windows-x86_64-exe", "0.1.66").unwrap().unwrap();
+        let release = find_release(LATEST, "windows-x86_64-exe", "0.1.66", false).unwrap().unwrap();
         assert_eq!(release.version, "0.1.67");
         assert!(release.url.ends_with("/v0.1.67/Poigrulkiny.exe"));
         assert_eq!(release.signature, "ZXhl");
@@ -229,21 +259,21 @@ mod tests {
 
     #[test]
     fn android_takes_apk() {
-        let release = find_release(LATEST, "android-aarch64", "0.1.9").unwrap().unwrap();
+        let release = find_release(LATEST, "android-aarch64", "0.1.9", false).unwrap().unwrap();
         assert_eq!(release.notes, "Камера");
         assert!(release.url.ends_with("/v0.1.67/Poigrulkiny.apk"));
     }
 
     #[test]
     fn same_or_older() {
-        assert!(find_release(LATEST, "windows-x86_64-exe", "0.1.67").unwrap().is_none());
-        assert!(find_release(LATEST, "android-aarch64", "0.2.0").unwrap().is_none());
+        assert!(find_release(LATEST, "windows-x86_64-exe", "0.1.67", false).unwrap().is_none());
+        assert!(find_release(LATEST, "android-aarch64", "0.2.0", false).unwrap().is_none());
     }
 
     #[test]
     fn no_file_for_this_system() {
         let latest = r#"{"version": "0.1.70", "platforms": {}}"#;
-        assert!(find_release(latest, "windows-x86_64-exe", "0.1.67").is_err());
+        assert!(find_release(latest, "windows-x86_64-exe", "0.1.67", false).is_err());
     }
 
     /// Установщик для старых версий (0.1.63–0.1.66) по-прежнему понимает

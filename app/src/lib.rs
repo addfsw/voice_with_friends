@@ -13,11 +13,11 @@ mod android;
 mod camera;
 mod host;
 mod rooms;
+mod screen;
 #[cfg(windows)]
 pub mod selfupdate;
 #[cfg(windows)]
 mod shortcut;
-mod screen;
 #[cfg(desktop)]
 mod tray;
 mod update;
@@ -62,6 +62,8 @@ struct AppState {
     /// Номер текущего звонка. Растёт при каждом подключении и отключении;
     /// по нему отбрасываются события и переподключения старых звонков.
     generation: AtomicU64,
+    /// Активировать доставку событий может только интерфейс именно этого подключения.
+    event_token: AtomicU64,
     /// Параметры текущего звонка — для переподключения.
     params: Mutex<Option<CallParams>>,
     /// Звуки событий.
@@ -93,12 +95,14 @@ struct Devices {
 /// На Android к звуку можно обращаться только после того, как звуковая
 /// библиотека получила Android-контекст (см. `android.rs`).
 #[cfg(target_os = "android")]
-fn audio_ready() -> CmdResult<()> {
-    android::wait_ready()
+async fn audio_ready() -> CmdResult<()> {
+    tokio::task::spawn_blocking(android::wait_ready)
+        .await
+        .map_err(|_| "не удалось дождаться готовности звука Android".to_string())?
 }
 
 #[cfg(not(target_os = "android"))]
-fn audio_ready() -> CmdResult<()> {
+async fn audio_ready() -> CmdResult<()> {
     Ok(())
 }
 
@@ -106,7 +110,7 @@ fn audio_ready() -> CmdResult<()> {
 // придётся подождать готовности звука.
 #[tauri::command]
 async fn list_devices() -> CmdResult<Devices> {
-    audio_ready()?;
+    audio_ready().await?;
     let list = audio::device_list().map_err(err)?;
     Ok(Devices {
         inputs: list.inputs,
@@ -127,7 +131,7 @@ async fn mic_test_start(
     input: Option<String>,
     output: Option<String>,
 ) -> CmdResult<()> {
-    audio_ready()?;
+    audio_ready().await?;
     if state.call.lock().await.is_some() {
         return Err("во время разговора проверка не нужна".into());
     }
@@ -137,7 +141,8 @@ async fn mic_test_start(
     let previous = state.mic_test.lock().unwrap().take();
     drop(previous);
     let test = MicTest::start(non_empty(input), non_empty(output), MIC_TEST_SECONDS);
-    *state.mic_test.lock().unwrap() = Some(test);
+    let previous = state.mic_test.lock().unwrap().replace(test);
+    drop(previous);
     Ok(())
 }
 
@@ -227,6 +232,7 @@ impl From<PeerInfo> for Peer {
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct Joined {
+    event_token: u64,
     me: Peer,
     peers: Vec<Peer>,
     /// Короткий код сертификата сервера — для сверки с хостом.
@@ -381,14 +387,32 @@ async fn start_call(
 ) -> Result<Joined, ConnectError> {
     let cancelled =
         || ConnectError::Message { message: "подключение отменено".into() };
-    let old = state.call.lock().await.take();
+    let (old, event_token) = {
+        let mut slot = state.call.lock().await;
+        if state.generation.load(Ordering::SeqCst) != generation {
+            return Err(cancelled());
+        }
+        // Даже две попытки переподключения одного поколения получают разные
+        // номера. Поздняя попытка сможет установить только свой звонок.
+        let token = state.event_token.fetch_add(1, Ordering::SeqCst) + 1;
+        let old = slot.take();
+        if old.is_some() {
+            screen::close_all_viewers(app);
+            camera::forget(app, None);
+        }
+        (old, token)
+    };
     if let Some(old) = old {
         old.hang_up().await;
     }
-    if state.generation.load(Ordering::SeqCst) != generation {
+    let current = move |state: &AppState| {
+        state.generation.load(Ordering::SeqCst) == generation
+            && state.event_token.load(Ordering::SeqCst) == event_token
+    };
+    if !current(state) {
         return Err(cancelled());
     }
-    audio_ready().map_err(|message| ConnectError::Message { message })?;
+    audio_ready().await.map_err(|message| ConnectError::Message { message })?;
 
     let settings = AudioSettings {
         input: params.input.clone(),
@@ -406,7 +430,7 @@ async fn start_call(
     let credentials =
         vwf_client::net::Credentials { admin_token, password: params.password.as_deref() };
     let events = app.clone();
-    let call = Call::start(
+    let call = Call::start_paused(
         &params.server,
         &params.name,
         credentials,
@@ -416,7 +440,7 @@ async fn start_call(
         move |event| {
             // События уже закончившегося звонка не нужны.
             let state = events.state::<AppState>();
-            if state.generation.load(Ordering::SeqCst) != generation {
+            if !current(&state) {
                 return;
             }
             let _ = match event {
@@ -470,14 +494,6 @@ async fn start_call(
         },
     )
     .await?;
-    call.mixer().set_deafened(state.deafened.load(Ordering::Relaxed));
-    call.sync_status();
-    let avatar = state.avatar.lock().unwrap().clone();
-    if !avatar.is_empty() {
-        call.set_avatar(avatar);
-    }
-    screen::set_requester(app, call.keyframe_requester());
-    camera::set_requester(app, call.keyframe_requester());
 
     // Сервер ещё не получил наш статус, поэтому mute/deafen берём свои.
     let me = Peer {
@@ -485,7 +501,14 @@ async fn start_call(
         deafened: state.deafened.load(Ordering::Relaxed),
         ..Peer::from(call.me())
     };
+    let mut slot = state.call.lock().await;
+    if !current(state) {
+        drop(slot);
+        call.hang_up().await;
+        return Err(cancelled());
+    }
     let joined = Joined {
+        event_token,
         me,
         peers: call.peers().into_iter().map(Peer::from).collect(),
         server_code: vwf_proto::short_fingerprint(&call.fingerprint),
@@ -493,19 +516,27 @@ async fn start_call(
         output_device: call.audio.playback().device_name.clone(),
         chat: call.chat().into_iter().map(ChatMessage::from).collect(),
     };
-    let mut slot = state.call.lock().await;
-    if state.generation.load(Ordering::SeqCst) != generation {
-        drop(slot);
-        call.hang_up().await;
-        return Err(cancelled());
+    call.mixer().set_deafened(state.deafened.load(Ordering::Relaxed));
+    let avatar = state.avatar.lock().unwrap().clone();
+    if !avatar.is_empty() {
+        call.set_avatar(avatar);
     }
-    if let Some(other) = slot.replace(call) {
-        // Сюда можно попасть, только если два подключения одного поколения
-        // шли одновременно, — оставляем последнее.
-        drop(slot);
-        other.hang_up().await;
-    }
+    screen::set_requester(app, call.keyframe_requester());
+    camera::set_requester(app, call.keyframe_requester());
+    *slot = Some(call);
     Ok(joined)
+}
+
+/// Первый снимок уже применён в WebView; теперь можно передавать живые события и аватарки.
+#[tauri::command]
+async fn activate_call(state: State<'_, AppState>, token: u64) -> CmdResult<()> {
+    let mut slot = state.call.lock().await;
+    if token == state.event_token.load(Ordering::Relaxed)
+        && let Some(call) = slot.as_mut()
+    {
+        call.begin_events();
+    }
+    Ok(())
 }
 
 /// Сколько пытаться вернуться в комнату после потери связи.
@@ -573,11 +604,14 @@ fn trust_server(state: State<'_, AppState>, address: String, fingerprint: String
 }
 
 #[tauri::command]
-async fn disconnect(state: State<'_, AppState>) -> CmdResult<()> {
+async fn disconnect(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
     // Сначала новое поколение: так остановится и переподключение, если оно идёт.
     state.generation.fetch_add(1, Ordering::SeqCst);
     *state.params.lock().unwrap() = None;
-    if let Some(call) = state.call.lock().await.take() {
+    let call = state.call.lock().await.take();
+    screen::close_all_viewers(&app);
+    camera::forget(&app, None);
+    if let Some(call) = call {
         call.hang_up().await;
     }
     Ok(())
@@ -614,12 +648,16 @@ async fn update_room(
     id: String,
     settings: rooms::RoomSettings,
 ) -> CmdResult<rooms::RoomConfig> {
+    let host = state.host.lock().await;
     let room = with_rooms(&state, |rooms| rooms.configure(&id, settings))?;
-    if let Some(server) = state.host.lock().await.as_ref().filter(|s| s.info.room_id == id) {
-        server.set_access(&room.password, room.max_peers);
-        server.set_lan(room.lan);
-        server.set_internet(room.internet).map_err(|e| format!("{e:#}"))?;
-    }
+    let Some(server) = host.as_ref().filter(|s| s.info.room_id == id) else {
+        return Ok(room);
+    };
+    server.set_access(&room.password, room.max_peers);
+    server.set_lan(room.lan);
+    let change = server.set_internet(room.internet).map_err(err)?;
+    drop(host);
+    change.await.map_err(|_| "комната уже закрыта")?;
     Ok(room)
 }
 
@@ -694,12 +732,16 @@ async fn set_lock(state: State<'_, AppState>, locked: bool) -> CmdResult<()> {
 /// Только для своей комнаты: доступ через интернет (пробивка NAT, код приглашения).
 #[tauri::command]
 async fn set_internet(state: State<'_, AppState>, enabled: bool) -> CmdResult<InternetStatus> {
-    let host = state.host.lock().await;
-    let server = host.as_ref().ok_or("комната не создана")?;
-    server.set_internet(enabled).map_err(|e| format!("{e:#}"))?;
-    // Запоминаем для этой комнаты: в следующий раз включится сам.
-    with_rooms(&state, |rooms| rooms.update(&server.info.room_id, |room| room.internet = enabled))?;
-    Ok(server.internet_status())
+    let change = {
+        let host = state.host.lock().await;
+        let server = host.as_ref().ok_or("комната не создана")?;
+        let change = server.set_internet(enabled).map_err(err)?;
+        with_rooms(&state, |rooms| {
+            rooms.update(&server.info.room_id, |room| room.internet = enabled)
+        })?;
+        change
+    };
+    change.await.map_err(|_| "комната уже закрыта".into())
 }
 
 #[tauri::command]
@@ -710,7 +752,8 @@ async fn internet_status(state: State<'_, AppState>) -> CmdResult<Option<Interne
 /// Останавливает свой сервер; все участники отключаются.
 #[tauri::command]
 async fn stop_server(state: State<'_, AppState>) -> CmdResult<()> {
-    if let Some(server) = state.host.lock().await.take() {
+    let server = state.host.lock().await.take();
+    if let Some(server) = server {
         server.stop().await;
     }
     Ok(())
@@ -773,10 +816,17 @@ fn local_status_changed(app: &AppHandle) {
 async fn shutdown(app: &AppHandle) {
     let state = app.state::<AppState>();
     state.generation.fetch_add(1, Ordering::SeqCst);
-    if let Some(call) = state.call.lock().await.take() {
+    *state.params.lock().unwrap() = None;
+    let mic_test = state.mic_test.lock().unwrap().take();
+    let call = state.call.lock().await.take();
+    let server = state.host.lock().await.take();
+    screen::close_all_viewers(app);
+    camera::forget(app, None);
+    drop(mic_test);
+    if let Some(call) = call {
         call.hang_up().await;
     }
-    if let Some(server) = state.host.lock().await.take() {
+    if let Some(server) = server {
         server.stop().await;
     }
 }
@@ -838,12 +888,13 @@ async fn send_chat(state: State<'_, AppState>, text: String) -> CmdResult<()> {
 /// Открывает ссылку из чата в браузере. Только http(s): ссылку прислал
 /// другой человек, и запускать по ней программы или файлы нельзя.
 #[tauri::command]
-fn open_url(url: String) -> CmdResult<()> {
+fn open_url(app: AppHandle, url: String) -> CmdResult<()> {
     let lower = url.to_ascii_lowercase();
     if !(lower.starts_with("https://") || lower.starts_with("http://")) {
         return Err("открываются только ссылки http и https".into());
     }
-    tauri_plugin_opener::open_url(url, None::<&str>).map_err(err)
+    use tauri_plugin_opener::OpenerExt;
+    app.opener().open_url(url, None::<&str>).map_err(err)
 }
 
 /// Только хост: заглушить участника для всех или вернуть ему голос.
@@ -1145,7 +1196,8 @@ pub fn run() {
         selfupdate::wait_for_previous();
         shortcut::ensure_start_menu_shortcut();
     }
-    let builder = tauri::Builder::default();
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build());
     #[cfg(desktop)]
     let builder = builder
         // Первым: второй запуск программы просто показывает уже открытое окно.
@@ -1174,6 +1226,7 @@ pub fn run() {
             avatar_file: Mutex::new(None),
             known: Mutex::new(KnownServers::in_memory()),
             generation: AtomicU64::new(0),
+            event_token: AtomicU64::new(0),
             params: Mutex::new(None),
             cues: AtomicBool::new(true),
             close_to_tray: AtomicBool::new(true),
@@ -1220,6 +1273,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_devices,
             connect,
+            activate_call,
             trust_server,
             disconnect,
             set_muted,
@@ -1287,11 +1341,11 @@ pub fn run() {
                 let app = webview.app_handle().clone();
                 tauri::async_runtime::spawn(async move {
                     let state = app.state::<AppState>();
-                    let busy =
-                        state.call.lock().await.is_some() || state.host.lock().await.is_some();
+                    let busy = state.call.lock().await.is_some()
+                        || state.host.lock().await.is_some()
+                        || state.params.lock().unwrap().is_some()
+                        || state.mic_test.lock().unwrap().is_some();
                     if busy {
-                        screen::close_all_viewers(&app);
-                        *state.params.lock().unwrap() = None;
                         shutdown(&app).await;
                     }
                 });
@@ -1310,10 +1364,7 @@ pub fn run() {
 #[cfg(desktop)]
 fn on_desktop_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
     // Окна просмотра чужого экрана закрываются как обычно.
-    if let Some(id) = screen::peer_of_window(window.label()) {
-        if let tauri::WindowEvent::Destroyed = event {
-            screen::viewer_closed(window.app_handle(), id);
-        }
+    if screen::peer_of_window(window.label()).is_some() {
         return;
     }
     let tauri::WindowEvent::CloseRequested { api, .. } = event else { return };
@@ -1328,4 +1379,5 @@ fn on_desktop_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
     // Иначе аккуратно кладём трубку и останавливаем свой сервер, чтобы
     // остальные сразу увидели, что мы ушли, а не ждали таймаута.
     tauri::async_runtime::block_on(shutdown(app));
+    app.exit(0);
 }

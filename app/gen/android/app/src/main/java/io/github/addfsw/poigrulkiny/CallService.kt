@@ -158,8 +158,14 @@ class CallService : Service() {
       .build()
   }
 
+  override fun onTaskRemoved(rootIntent: Intent?) {
+    stopSelf()
+    super.onTaskRemoved(rootIntent)
+  }
+
   override fun onDestroy() {
-    running = null
+    if (running === this) running = null
+    stopForeground(STOP_FOREGROUND_REMOVE)
     wakeLock?.takeIf { it.isHeld }?.release()
     wifiLock?.takeIf { it.isHeld }?.release()
     multicastLock?.takeIf { it.isHeld }?.release()

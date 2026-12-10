@@ -34,7 +34,7 @@ async fn guest_joins_by_invite_code() {
     // Тест в отдельном файле = отдельный процесс, других потоков ещё нет.
     unsafe { std::env::set_var("VWF_STUN_SERVERS", stun.to_string()) };
 
-    let mailbox = Mailbox::memory();
+    let mailbox = Mailbox::loopback_for_tests();
     let socket = NatSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let server = vwf_server::Server::bind_with_socket(
         vwf_server::Config {

@@ -23,6 +23,80 @@ async fn start_server(echo: bool) -> std::net::SocketAddr {
 const T: Duration = Duration::from_secs(5);
 
 #[tokio::test]
+async fn delayed_screen_frame_preserves_order_without_blocking_camera() {
+    use vwf_proto::{PeerInfo, VideoHeader, VideoKind};
+
+    // Ручная отправка с серверной стороны позволяет задержать FIN ровно
+    // одного кадра, не полагаясь на загрузку сети и производительность кодека.
+    let server = vwf_server::Server::bind(vwf_server::Config {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        echo: false,
+        data_dir: None,
+        name: "Видео".into(),
+        discovery: None,
+        admin_token: None,
+    })
+    .unwrap();
+    let address = server.local_addr().unwrap().to_string();
+    let accept = async {
+        let conn = server.endpoint().accept().await.unwrap().await.unwrap();
+        let (mut send, recv) = conn.accept_bi().await.unwrap();
+        vwf_proto::write_msg(
+            &mut send,
+            &ServerMsg::Welcome {
+                you: PeerInfo::new(2, "Зритель"), peers: vec![], chat: vec![]
+            },
+        )
+        .await
+        .unwrap();
+        (conn, send, recv)
+    };
+    let ((conn, _control_send, _control_recv), session) =
+        tokio::join!(accept, vwf_client::net::connect(&address, "Зритель"));
+    let session = session.unwrap();
+    let packet = |kind, number| {
+        let mut packet = 1u32.to_le_bytes().to_vec();
+        VideoHeader { kind, frame: number, ..Default::default() }.encode(&mut packet);
+        packet.extend_from_slice(b"video");
+        packet
+    };
+    let send_frame = async |kind, number| {
+        let mut stream = conn.open_uni().await.unwrap();
+        stream.write_all(&packet(kind, number)).await.unwrap();
+        stream
+    };
+    let receiver = session.video_receiver();
+    let mut delayed = send_frame(VideoKind::Screen, 10).await;
+    send_frame(VideoKind::Screen, 11).await.finish().unwrap();
+    send_frame(VideoKind::Camera, 3).await.finish().unwrap();
+    let (_, first, _) = timeout(Duration::from_secs(2), receiver.recv()).await.unwrap().unwrap();
+    assert_eq!((first.kind, first.frame), (VideoKind::Camera, 3));
+    delayed.finish().unwrap();
+    drop(receiver);
+    let reopened = session.video_receiver();
+    for expected in [10, 11] {
+        let (from, header, body) = timeout(T, reopened.recv()).await.unwrap().unwrap();
+        assert_eq!((from, header.kind, header.frame), (1, VideoKind::Screen, expected));
+        assert_eq!(body, b"video");
+    }
+    // Теперь задержался сам заголовок. Непрерывная цепочка камеры может
+    // продолжаться; следующий кадр экрана должен дождаться своего предшественника.
+    let mut partial = conn.open_uni().await.unwrap();
+    let screen = packet(VideoKind::Screen, 12);
+    partial.write_all(&screen[..2]).await.unwrap();
+    send_frame(VideoKind::Screen, 13).await.finish().unwrap();
+    send_frame(VideoKind::Camera, 4).await.finish().unwrap();
+    let (_, next, _) = timeout(Duration::from_secs(2), reopened.recv()).await.unwrap().unwrap();
+    assert_eq!((next.kind, next.frame), (VideoKind::Camera, 4));
+    partial.write_all(&screen[2..]).await.unwrap();
+    partial.finish().unwrap();
+    for expected in [12, 13] {
+        let (_, header, _) = timeout(T, reopened.recv()).await.unwrap().unwrap();
+        assert_eq!((header.kind, header.frame), (VideoKind::Screen, expected));
+    }
+}
+
+#[tokio::test]
 async fn voice_is_forwarded_to_others_only() {
     let addr = start_server(false).await.to_string();
 
@@ -472,6 +546,10 @@ async fn locked_room_lets_in_only_host_and_returning_members() {
     let host = vwf_client::net::connect_with_token(&addr, "Хост", Some("секрет")).await.unwrap();
     let mut alice = vwf_client::net::connect(&addr, "Алиса").await.unwrap();
     let mallory = vwf_client::net::connect(&addr, "Мэллори").await.unwrap();
+    let departed = mallory.me.id;
+    mallory.close().await;
+    expect_event(&mut alice, |e| matches!(e, ServerMsg::PeerLeft { id } if *id == departed)).await;
+    let mallory = vwf_client::net::connect(&addr, "Мэллори").await.unwrap();
     let _carol = vwf_client::net::connect(&addr, "Кэрол").await.unwrap();
 
     // Хост выгоняет Мэллори и закрывает вход.
@@ -503,6 +581,50 @@ async fn locked_room_lets_in_only_host_and_returning_members() {
         .await
         .unwrap();
     assert!(found.is_empty(), "{found:?}");
+}
+
+#[tokio::test]
+async fn concurrent_joins_share_one_free_place() {
+    let server = vwf_server::Server::bind(vwf_server::Config {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        echo: false,
+        data_dir: None,
+        name: "Комната".into(),
+        discovery: None,
+        admin_token: None,
+    })
+    .unwrap();
+    let addr = server.local_addr().unwrap().to_string();
+    server.access().set_max_peers(2);
+    tokio::spawn(server.run());
+    let mut observer = vwf_client::net::connect(&addr, "Первый").await.unwrap();
+    let (a, b) = tokio::join!(
+        vwf_client::net::connect(&addr, "Алиса"),
+        vwf_client::net::connect(&addr, "Боб"),
+    );
+    let (member, refused) = match (a, b) {
+        (Ok(member), Err(reason)) | (Err(reason), Ok(member)) => (member, reason),
+        _ => panic!("свободное место должен получить ровно один участник"),
+    };
+    assert!(format!("{refused:#}").contains(vwf_proto::ROOM_FULL_REASON));
+    let old_id = member.me.id;
+    expect_event(&mut observer, |e| matches!(e, ServerMsg::PeerJoined(p) if p.id == old_id)).await;
+    let replacement = vwf_client::net::connect(&addr, &member.me.name).await.unwrap();
+    assert_eq!(replacement.peers, vec![observer.me.clone()]);
+    assert_eq!(
+        timeout(T, observer.next_event()).await.unwrap().unwrap(),
+        Some(ServerMsg::PeerLeft { id: old_id })
+    );
+    assert_eq!(
+        timeout(T, observer.next_event()).await.unwrap().unwrap(),
+        Some(ServerMsg::PeerJoined(replacement.me.clone()))
+    );
+    let replacement_id = replacement.me.id;
+    replacement.close().await;
+    assert_eq!(
+        timeout(T, observer.next_event()).await.unwrap().unwrap(),
+        Some(ServerMsg::PeerLeft { id: replacement_id })
+    );
 }
 
 #[tokio::test]
@@ -600,6 +722,38 @@ async fn probe_tells_running_server_from_stopped() {
     assert_eq!(probe_address(&free.to_string(), wait).await, Availability::Offline);
 }
 
+#[tokio::test]
+async fn shrinking_camera_requests_keyframe_for_viewer_still_waiting() {
+    use vwf_client::screen::VideoFrame;
+    use vwf_proto::{ClientMsg, VideoHeader, VideoKind};
+
+    let addr = start_server(false).await.to_string();
+    let mut source = vwf_client::net::connect(&addr, "Камера").await.unwrap();
+    let mut viewer = vwf_client::net::connect(&addr, "Зритель").await.unwrap();
+    let id = source.me.id;
+    source.control().send(ClientMsg::SetCamera { layers: 3 });
+    expect_event(&mut viewer, |e| matches!(e, ServerMsg::PeerUpdated(p) if p.id == id && p.camera))
+        .await;
+    viewer.control().send(ClientMsg::WatchCamera { id, layer: Some(2) });
+    expect_event(&mut source, |e| matches!(e, ServerMsg::CameraKeyframeNeeded { layer: 2 })).await;
+
+    // Камера убрала слой 2, пока зритель ещё ждёт самый первый кадр.
+    source.control().send(ClientMsg::SetCamera { layers: 1 });
+    expect_event(&mut source, |e| matches!(e, ServerMsg::CameraKeyframeNeeded { layer: 0 })).await;
+    let header = VideoHeader {
+        kind: VideoKind::Camera,
+        layer: 0,
+        keyframe: true,
+        width: 64,
+        height: 48,
+        frame: 0,
+    };
+    assert!(source.camera_sender().send(VideoFrame { header, data: vec![7] }));
+    let receiver = viewer.video_receiver();
+    let (from, received, data) = timeout(T, receiver.recv()).await.unwrap().unwrap();
+    assert_eq!((from, received, data), (id, header, vec![7]));
+}
+
 /// Камера, которая отдаёт кадры 1280×720 так часто, как их берут (~30 к/с).
 struct TestCamera(u32);
 
@@ -666,11 +820,9 @@ async fn camera_layers_reach_each_viewer() {
         });
     }
     let mut wait_viewers = async |want: [u32; 3]| {
-        timeout(T, async {
-            while viewers.recv().await != Some(want) {}
-        })
-        .await
-        .unwrap_or_else(|_| panic!("не дождались зрителей по слоям {want:?}"));
+        timeout(T, async { while viewers.recv().await != Some(want) {} })
+            .await
+            .unwrap_or_else(|_| panic!("не дождались зрителей по слоям {want:?}"));
     };
 
     // Боб смотрит маленькую плитку, Кэрол — на весь экран.
@@ -714,6 +866,22 @@ async fn camera_layers_reach_each_viewer() {
     carol.control().send(ClientMsg::WatchCamera { id: alice_id, layer: None });
     wait_viewers([0, 1, 0]).await;
 
+    // При уменьшении числа слоёв источник вновь даёт опорный кадр оставшегося слоя.
+    alice_control.send(ClientMsg::SetCamera { layers: 1 });
+    wait_viewers([1, 0, 0]).await;
+    let receiver = bob.video_receiver();
+    timeout(T, async {
+        loop {
+            let (_, header, _) = receiver.recv().await.unwrap();
+            if header.layer == 0 {
+                assert!(header.keyframe);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("не перешли на оставшийся слой");
+
     // Алиса выключила камеру — это видят все.
     drop(camera);
     alice_control.send(ClientMsg::SetCamera { layers: 0 });
@@ -722,4 +890,16 @@ async fn camera_layers_reach_each_viewer() {
         |e| matches!(e, ServerMsg::PeerUpdated(p) if p.id == alice_id && !p.camera),
     )
     .await;
+}
+
+#[tokio::test]
+async fn extra_auth_preserves_room_state() {
+    let addr = start_server(false).await.to_string();
+    let mut guest = vwf_client::net::connect(&addr, "Гость").await.unwrap();
+    guest
+        .control()
+        .send(vwf_proto::ClientMsg::Auth { password: "тест".into(), app: String::new() });
+    guest.control().send(vwf_proto::ClientMsg::Chat { text: "на связи".into() });
+    assert!(matches!(expect_event(&mut guest, |msg| matches!(msg, ServerMsg::Chat(_))).await,
+        ServerMsg::Chat(message) if message.text == "на связи"));
 }

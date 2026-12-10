@@ -21,7 +21,7 @@ use vwf_proto::FRAME_MS;
 
 /// Если пропало больше кадров подряд, не пытаемся «замазывать» дыру,
 /// а сразу прыгаем к ближайшему имеющемуся пакету.
-const MAX_GAP: u32 = 25;
+const MAX_GAP: i64 = 25;
 /// Жёсткий предел на число хранимых пакетов.
 const CAPACITY: usize = 100;
 /// По скольким последним пакетам оценивать джиттер (~5 с речи).
@@ -74,11 +74,12 @@ pub enum Pop {
 }
 
 pub struct JitterBuffer {
-    packets: BTreeMap<u32, Vec<u8>>,
-    next_seq: u32,
+    packets: BTreeMap<i64, Vec<u8>>,
+    next_seq: i64,
+    latest_received: Option<i64>,
     /// Последний кадр, который уже проигран (или признан потерянным).
     /// Всё, что не новее него, пришло слишком поздно.
-    last_played: Option<u32>,
+    last_played: Option<i64>,
     playing: bool,
     delay: Delay,
     /// Точка отсчёта времени для этого собеседника.
@@ -97,6 +98,7 @@ impl JitterBuffer {
         Self {
             packets: BTreeMap::new(),
             next_seq: 0,
+            latest_received: None,
             last_played: None,
             playing: false,
             delay,
@@ -113,6 +115,12 @@ impl JitterBuffer {
     }
 
     pub fn push(&mut self, seq: u32, packet: Vec<u8>, now: Instant) {
+        // Разворачиваем номер вокруг последнего пакета: сохраняются порядок в BTreeMap
+        // и шкала времени джиттера при переходе 0xffffffff → 0 и перестановках пакетов.
+        let seq = self
+            .latest_received
+            .map_or(i64::from(seq), |last| last + i64::from(seq.wrapping_sub(last as u32) as i32));
+        self.latest_received = Some(self.latest_received.map_or(seq, |last| last.max(seq)));
         if self.transit.len() == HISTORY {
             self.transit.pop_front();
         }
@@ -215,13 +223,13 @@ impl JitterBuffer {
         now.saturating_duration_since(self.epoch).as_secs_f64() * 1000.0
     }
 
-    fn first_seq(&self) -> Option<u32> {
+    fn first_seq(&self) -> Option<i64> {
         self.packets.first_key_value().map(|(s, _)| *s)
     }
 
-    fn mark_played(&mut self, seq: u32) {
+    fn mark_played(&mut self, seq: i64) {
         self.last_played = Some(seq);
-        self.next_seq = seq.wrapping_add(1);
+        self.next_seq = seq + 1;
     }
 }
 
@@ -234,7 +242,7 @@ fn quantile_range(values: &VecDeque<f64>) -> (f64, f64) {
     (min, sorted[high])
 }
 
-fn seq_ms(seq: u32) -> f64 {
+fn seq_ms(seq: i64) -> f64 {
     seq as f64 * FRAME_MS as f64
 }
 
@@ -259,6 +267,19 @@ mod tests {
     fn setup(delay: Delay) -> (JitterBuffer, Clock) {
         let start = Instant::now();
         (JitterBuffer::new(delay, start), Clock(start))
+    }
+
+    #[test]
+    fn jitter_orders_packets_across_wrap() {
+        let (mut jb, t) = setup(Delay::Fixed(0.0));
+        jb.push(u32::MAX - 1, p(u32::MAX - 1), t.at(0));
+        assert_eq!(jb.pop(t.at(0)), Pop::Packet(p(u32::MAX - 1)));
+        for (at, seq) in [(40, 0), (41, u32::MAX), (60, 1)] {
+            jb.push(seq, p(seq), t.at(at));
+        }
+        assert_eq!(jb.pop(t.at(60)), Pop::Packet(p(u32::MAX)));
+        assert_eq!(jb.pop(t.at(80)), Pop::Packet(p(0)));
+        assert_eq!(jb.pop(t.at(100)), Pop::Packet(p(1)));
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! а качество звука определяется только клиентами.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,7 +16,7 @@ use anyhow::Context;
 use bytes::Bytes;
 use quinn::crypto::rustls::QuicServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::{info, warn};
 use vwf_proto::{
     Announcement, CAMERA_LAYERS, ChatMessage, ClientMsg, PROTOCOL_VERSION, PeerId, PeerInfo,
@@ -24,6 +24,10 @@ use vwf_proto::{
 };
 
 const MAX_NAME_CHARS: usize = 32;
+const MAX_HANDSHAKES: usize = 32;
+const MAX_HELLO_BYTES: usize = 4096;
+const LOGIN_WINDOW: Duration = Duration::from_secs(10);
+const MAX_LOGIN_FAILURES: u32 = 5;
 
 pub struct Config {
     pub bind: SocketAddr,
@@ -172,13 +176,19 @@ impl Server {
             locked: self.locked,
             access: self.access,
             admin_token: self.admin_token,
+            failed_logins: Mutex::default(),
         });
+        let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
         while let Some(incoming) = self.endpoint.accept().await {
+            let Ok(permit) = handshakes.clone().try_acquire_owned() else {
+                incoming.refuse();
+                continue;
+            };
             let room = room.clone();
             let settings = settings.clone();
             tokio::spawn(async move {
                 let remote = incoming.remote_address();
-                if let Err(e) = handle_connection(incoming, room, settings).await
+                if let Err(e) = handle_connection(incoming, room, settings, permit).await
                     && !is_probe(&e)
                 {
                     warn!("{remote}: {e:#}");
@@ -296,18 +306,130 @@ async fn send_video(conn: quinn::Connection, mut queue: mpsc::Receiver<Bytes>, p
     while let Some(packet) = queue.recv().await {
         let Ok(mut stream) = conn.open_uni().await else { break };
         let _ = stream.set_priority(priority);
-        if stream.write_all(&packet).await.is_err() {
-            break;
+        match stream.write_all(&packet).await {
+            Ok(()) => {}
+            Err(quinn::WriteError::ConnectionLost(_)) => break,
+            Err(_) => continue, // Закрыт только поток этого кадра.
         }
         let _ = stream.finish();
     }
 }
 
+/// Заголовки классифицируем в порядке открытия потоков. Тело одного слоя
+/// не задерживает другую камеру или экран, а внутри слоя сохраняется порядок H.264.
+async fn receive_video(conn: quinn::Connection, room: Arc<Mutex<Room>>, id: PeerId) {
+    const MAX_IN_FLIGHT: usize = 8;
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut previous = [const { None }; CAMERA_LAYERS + 1];
+    loop {
+        let mut stream = tokio::select! {
+            stream = conn.accept_uni(), if tasks.len() < MAX_IN_FLIGHT => {
+                let Ok(stream) = stream else { return };
+                stream
+            }
+            _ = tasks.join_next(), if !tasks.is_empty() => continue,
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut head = [0; VideoHeader::LEN];
+        if !matches!(
+            tokio::time::timeout_at(deadline, stream.read_exact(&mut head)).await,
+            Ok(Ok(()))
+        ) {
+            continue;
+        }
+        let Some((header, _)) = VideoHeader::decode(&head) else { continue };
+        let lane = match header.kind {
+            VideoKind::Screen => 0,
+            VideoKind::Camera => 1 + usize::from(header.layer),
+        };
+        let needed = {
+            let room = room.lock().unwrap();
+            room.peers.get(&id).is_some_and(|peer| {
+                !peer.kicked
+                    && match header.kind {
+                        VideoKind::Screen => {
+                            peer.info.sharing
+                                && room.peers.values().any(|p| p.watching.contains(&id))
+                        }
+                        VideoKind::Camera => {
+                            header.layer < peer.camera_layers
+                                && peer.camera_viewers[usize::from(header.layer)] > 0
+                        }
+                    }
+            })
+        };
+        if !needed {
+            let _ = stream.stop(0u32.into());
+            continue;
+        }
+        let (done, next) = tokio::sync::oneshot::channel::<()>();
+        let preceding = previous[lane].replace(next);
+        let room = room.clone();
+        tasks.spawn(async move {
+            if let Some(preceding) = preceding {
+                let _ = preceding.await;
+            }
+            let read = read_video_packet(&mut stream, id, head);
+            if let Ok(Some(packet)) = tokio::time::timeout_at(deadline, read).await {
+                let mut room = room.lock().unwrap();
+                match header.kind {
+                    VideoKind::Screen => room.forward_video(id, header.keyframe, packet),
+                    VideoKind::Camera => {
+                        room.forward_camera(id, header.layer, header.keyframe, packet)
+                    }
+                }
+            }
+            let _ = done.send(());
+        });
+    }
+}
+
+/// Храним обычные сетевые сегменты по ссылке, чтобы после FIN выделить
+/// итоговый пакет ровно один раз. Мелкие фрагменты объединяем: на них
+/// приходится не больше двух дескрипторов Bytes на каждую полную 1 КиБ.
+async fn read_video_packet(
+    stream: &mut quinn::RecvStream,
+    id: PeerId,
+    head: [u8; VideoHeader::LEN],
+) -> Option<Bytes> {
+    let mut blocks = Vec::new();
+    let mut small = Vec::new();
+    let mut size = 0;
+    while let Some(chunk) = stream.read_chunk(64 * 1024, true).await.ok()? {
+        size += chunk.bytes.len();
+        if size > vwf_proto::MAX_VIDEO_FRAME {
+            return None;
+        }
+        if chunk.bytes.len() < 1024 {
+            small.extend_from_slice(&chunk.bytes);
+            if small.len() >= 8192 {
+                blocks.push(Bytes::from(std::mem::take(&mut small)));
+            }
+        } else {
+            if !small.is_empty() {
+                blocks.push(Bytes::from(std::mem::take(&mut small)));
+            }
+            blocks.push(chunk.bytes);
+        }
+    }
+    if size == 0 {
+        return None;
+    }
+    let mut packet = Vec::with_capacity(4 + head.len() + size);
+    packet.extend_from_slice(&id.to_le_bytes());
+    packet.extend_from_slice(&head);
+    for block in blocks {
+        packet.extend_from_slice(&block);
+    }
+    packet.extend_from_slice(&small);
+    Some(Bytes::from(packet))
+}
+
 struct Room {
     next_id: PeerId,
     peers: HashMap<PeerId, Peer>,
-    /// Кто и когда недавно ушёл (по имени) — для закрытой комнаты.
-    recently_left: HashMap<String, Instant>,
+    /// На время обрыва связи запоминаем адрес входа вместе с именем участника.
+    recently_left: HashMap<String, (IpAddr, Instant)>,
     /// Последние сообщения чата (старые — первыми).
     chat: VecDeque<ChatMessage>,
     next_message_id: u64,
@@ -318,6 +440,54 @@ struct RoomSettings {
     locked: Arc<AtomicBool>,
     access: Arc<Access>,
     admin_token: Option<String>,
+    failed_logins: Mutex<HashMap<IpAddr, RateWindow>>,
+}
+
+/// За одним адресом могут быть несколько участников: небольшую серию запросов пропускаем.
+#[derive(Default)]
+struct RateWindow {
+    since: Option<Instant>,
+    count: u32,
+}
+
+impl RateWindow {
+    fn active(&self, now: Instant, window: Duration) -> bool {
+        self.since.is_some_and(|start| now.duration_since(start) < window)
+    }
+
+    fn take(&mut self, now: Instant, window: Duration, limit: u32) -> bool {
+        if !self.active(now, window) {
+            self.since = Some(now);
+            self.count = 0;
+        }
+        if self.count >= limit {
+            return false;
+        }
+        self.count += 1;
+        true
+    }
+}
+
+impl RoomSettings {
+    fn login_limited(&self, ip: IpAddr) -> bool {
+        self.failed_logins.lock().unwrap().get(&ip).is_some_and(|w| {
+            w.active(Instant::now(), LOGIN_WINDOW) && w.count >= MAX_LOGIN_FAILURES
+        })
+    }
+
+    fn record_failure(&self, ip: IpAddr) {
+        let now = Instant::now();
+        let mut failures = self.failed_logins.lock().unwrap();
+        failures.retain(|_, w| w.active(now, LOGIN_WINDOW));
+        // Чередование адресов тоже не должно неограниченно увеличивать таблицу.
+        if failures.len() >= 256
+            && !failures.contains_key(&ip)
+            && let Some((&oldest, _)) = failures.iter().min_by_key(|(_, w)| w.since)
+        {
+            failures.remove(&oldest);
+        }
+        failures.entry(ip).or_default().take(now, LOGIN_WINDOW, MAX_LOGIN_FAILURES);
+    }
 }
 
 /// Кто может войти: пароль комнаты и наибольшее число участников. Меняется
@@ -349,11 +519,7 @@ impl Access {
     fn admits(&self, password: &str) -> bool {
         match self.password.lock().unwrap().as_deref() {
             None => true,
-            Some(expected) => {
-                expected.len() == password.len()
-                    && expected.bytes().zip(password.bytes()).fold(0, |acc, (a, b)| acc | (a ^ b))
-                        == 0
-            }
+            Some(expected) => vwf_proto::constant_time_eq(expected, password),
         }
     }
 }
@@ -374,14 +540,18 @@ async fn reject(
 /// Кто ушёл из комнаты не дольше этого назад, может вернуться и в закрытую:
 /// так переподключение после обрыва связи не упирается в замок.
 const REJOIN_WINDOW: Duration = Duration::from_secs(180);
+const MAX_RECENTLY_LEFT: usize = 256;
 
 struct Peer {
     info: PeerInfo,
+    ip: IpAddr,
     conn: quinn::Connection,
     /// Очередь управляющих сообщений этому участнику (пишет отдельная задача).
-    control: mpsc::UnboundedSender<ServerMsg>,
+    control: mpsc::Sender<ServerMsg>,
     /// Когда участник отправлял последние сообщения в чат — против флуда.
     recent_chat: VecDeque<Instant>,
+    status_updates: RateWindow,
+    avatar_updates: RateWindow,
     /// Чьи экраны он смотрит.
     watching: HashSet<PeerId>,
     /// Чьи кадры ему сейчас нельзя слать до опорного: он пропустил кадр,
@@ -406,6 +576,21 @@ struct Peer {
     camera_keyframe_asked: [Option<Instant>; CAMERA_LAYERS],
     /// Последнее, что ему сообщили о зрителях его камеры по слоям.
     camera_viewers: [u32; CAMERA_LAYERS],
+}
+
+impl Peer {
+    /// Клиент с закрытым или переполненным каналом больше не получит согласованное состояние.
+    fn send_control(&self, message: ServerMsg) {
+        enqueue_control(&self.control, message, || {
+            self.conn.close(1u32.into(), "не удалось доставить события комнаты".as_bytes());
+        });
+    }
+}
+
+fn enqueue_control(queue: &mpsc::Sender<ServerMsg>, message: ServerMsg, close: impl FnOnce()) {
+    if queue.try_send(message).is_err() {
+        close();
+    }
 }
 
 /// Подписка зрителя на камеру одного участника. Как в групповых звонках
@@ -482,7 +667,7 @@ impl Room {
 
     fn send_to(&self, id: PeerId, msg: ServerMsg) {
         if let Some(peer) = self.peers.get(&id) {
-            let _ = peer.control.send(msg);
+            peer.send_control(msg);
         }
     }
 
@@ -493,7 +678,7 @@ impl Room {
             return;
         }
         peer.keyframe_asked = Some(Instant::now());
-        let _ = peer.control.send(ServerMsg::KeyframeNeeded);
+        peer.send_control(ServerMsg::KeyframeNeeded);
     }
 
     /// Сообщает показывающему, сколько у него зрителей.
@@ -514,10 +699,10 @@ impl Room {
             peer.waiting_keyframe.remove(&sharer);
             peer.watching.remove(&sharer)
         };
+        if watch && sharing {
+            self.ask_keyframe(sharer);
+        }
         if changed {
-            if watch {
-                self.ask_keyframe(sharer);
-            }
             self.send_viewer_count(sharer);
         }
     }
@@ -537,6 +722,7 @@ impl Room {
             return;
         }
         let mut lagging = false;
+        let mut removed = false;
         for peer in self.peers.values_mut() {
             if !peer.watching.contains(&from) {
                 continue;
@@ -549,11 +735,19 @@ impl Room {
                     peer.waiting_keyframe.remove(&from);
                 }
                 // Зритель не успевает: пропускаем кадры до следующего опорного.
-                Err(_) => {
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    peer.watching.remove(&from);
+                    peer.waiting_keyframe.remove(&from);
+                    removed = true;
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
                     peer.waiting_keyframe.insert(from);
                     lagging = true;
                 }
             }
+        }
+        if removed {
+            self.send_viewer_count(from);
         }
         if lagging {
             self.ask_keyframe(from);
@@ -568,7 +762,7 @@ impl Room {
             return;
         }
         *asked = Some(Instant::now());
-        let _ = peer.control.send(ServerMsg::CameraKeyframeNeeded { layer });
+        peer.send_control(ServerMsg::CameraKeyframeNeeded { layer });
     }
 
     /// Пересчитывает, сколько зрителей у каждого слоя камеры `sharer`, и
@@ -588,7 +782,7 @@ impl Room {
         let Some(peer) = self.peers.get_mut(&sharer) else { return };
         if peer.camera_viewers != counts {
             peer.camera_viewers = counts;
-            let _ = peer.control.send(ServerMsg::CameraViewers { layers: counts });
+            peer.send_control(ServerMsg::CameraViewers { layers: counts });
         }
     }
 
@@ -664,7 +858,11 @@ impl Room {
                     }
                     sub.waiting_keyframe = false;
                 }
-                Err(_) => {
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    peer.cameras.remove(&from);
+                    changed = true;
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
                     // Канал зрителя не успевает: качество на ступень ниже.
                     sub.waiting_keyframe = true;
                     let lower = layer.saturating_sub(1);
@@ -685,13 +883,96 @@ impl Room {
         }
     }
 
-    /// Можно ли `name` войти в закрытую комнату: он только что в ней был
-    /// или всё ещё числится в ней (связь оборвалась, а сервер этого пока не
-    /// заметил, — клиент переподключается).
-    fn may_rejoin(&mut self, name: &str) -> bool {
-        self.recently_left.retain(|_, left| left.elapsed() < REJOIN_WINDOW);
-        self.recently_left.contains_key(name)
-            || self.peers.values().any(|p| !p.kicked && p.info.name == name)
+    /// Решение о входе и занятие места под одним замком исключают двойную выдачу места.
+    fn join(&mut self, mut peer: Peer, settings: &RoomSettings) -> Result<PeerId, &'static str> {
+        let locked = settings.locked.load(Ordering::Relaxed);
+        let max = settings.access.max_peers.load(Ordering::Relaxed) as usize;
+        let full = max > 0 && self.peers.len() >= max;
+        if locked || full {
+            let active = self.peers.values().find(|p| {
+                !p.kicked
+                    && p.info.name == peer.info.name
+                    && p.ip == peer.ip
+                    && p.info.admin == peer.info.admin
+            });
+            if !peer.info.admin
+                && locked
+                && active.is_none()
+                && !self.may_rejoin(&peer.info.name, peer.ip)
+            {
+                return Err(vwf_proto::LOCKED_REASON);
+            }
+            if !peer.info.admin && full && active.is_none() {
+                return Err(vwf_proto::ROOM_FULL_REASON);
+            }
+            if let Some(old) = active {
+                let id = old.info.id;
+                peer.info.server_muted = old.info.server_muted;
+                old.conn.close(0u32.into(), "соединение заменено при переподключении".as_bytes());
+                self.remove_peer(id, false);
+            }
+        }
+        if self.recently_left.get(&peer.info.name).is_some_and(|(ip, _)| *ip == peer.ip) {
+            self.recently_left.remove(&peer.info.name);
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        peer.info.id = id;
+        let mut peers: Vec<PeerInfo> = self.peers.values().map(|p| p.info.clone()).collect();
+        peers.sort_by_key(|p| p.id);
+        // Welcome должен дойти до любых событий об участниках.
+        let chat = self.chat.iter().cloned().collect();
+        let welcome = ServerMsg::Welcome { you: peer.info.clone(), peers, chat };
+        if !vwf_proto::fits_control_message(&welcome) {
+            return Err("список участников слишком велик");
+        }
+        // Писатель запускается после входа. Проверяем место до объявления PeerJoined.
+        let avatars = self.peers.iter().filter(|(_, p)| !p.avatar.is_empty());
+        if avatars.clone().count() >= peer.control.capacity() {
+            return Err("слишком много аватарок для подключения");
+        }
+        peer.send_control(welcome);
+        for (&id, other) in avatars {
+            peer.send_control(ServerMsg::Avatar { id, data: other.avatar.clone() });
+        }
+        self.broadcast(id, &ServerMsg::PeerJoined(peer.info.clone()));
+        self.peers.insert(id, peer);
+        Ok(id)
+    }
+
+    fn may_rejoin(&self, name: &str, ip: IpAddr) -> bool {
+        self.recently_left
+            .get(name)
+            .is_some_and(|&(known_ip, at)| known_ip == ip && at.elapsed() < REJOIN_WINDOW)
+    }
+
+    fn remember_departure(&mut self, name: String, ip: IpAddr) {
+        let now = Instant::now();
+        self.recently_left.retain(|_, (_, at)| now.duration_since(*at) < REJOIN_WINDOW);
+        self.recently_left.insert(name, (ip, now));
+        if self.recently_left.len() > MAX_RECENTLY_LEFT
+            && let Some((oldest, _)) = self.recently_left.iter().min_by_key(|(_, (_, at))| *at)
+        {
+            let oldest = oldest.clone();
+            self.recently_left.remove(&oldest);
+        }
+    }
+
+    /// Замена старого соединения и его последующее завершение оповещают комнату один раз.
+    fn remove_peer(&mut self, id: PeerId, allow_return: bool) {
+        let Some(peer) = self.peers.remove(&id) else { return };
+        if allow_return && !peer.kicked {
+            self.remember_departure(peer.info.name, peer.ip);
+        }
+        for sharer in peer.watching {
+            self.send_viewer_count(sharer);
+        }
+        for sharer in peer.cameras.keys() {
+            self.update_camera_viewers(*sharer);
+        }
+        self.stop_sharing(id);
+        self.stop_camera(id);
+        self.broadcast(id, &ServerMsg::PeerLeft { id });
     }
 
     /// Принимает сообщение в чат от участника `from` и рассылает всем.
@@ -727,14 +1008,14 @@ impl Room {
         self.chat.push_back(message.clone());
         let msg = ServerMsg::Chat(message);
         for peer in self.peers.values() {
-            let _ = peer.control.send(msg.clone());
+            peer.send_control(msg.clone());
         }
     }
 
     fn broadcast(&self, except: PeerId, msg: &ServerMsg) {
         for (id, peer) in &self.peers {
             if *id != except {
-                let _ = peer.control.send(msg.clone());
+                peer.send_control(msg.clone());
             }
         }
     }
@@ -747,16 +1028,32 @@ impl Room {
         if peer.info != before {
             let msg = ServerMsg::PeerUpdated(peer.info.clone());
             for peer in self.peers.values() {
-                let _ = peer.control.send(msg.clone());
+                peer.send_control(msg.clone());
             }
         }
     }
 
     /// Выполняет управляющую команду участника `from`.
     fn handle_command(&mut self, from: PeerId, msg: ClientMsg) {
-        let from_admin = self.peers.get(&from).is_some_and(|p| p.info.admin);
+        let Some(peer) = self.peers.get_mut(&from) else { return };
+        let from_admin = peer.info.admin;
+        let now = Instant::now();
+        let allowed = match &msg {
+            ClientMsg::SetAvatar { .. } => peer.avatar_updates.take(now, Duration::from_secs(5), 6),
+            ClientMsg::SetStatus { .. }
+            | ClientMsg::SetSharing { .. }
+            | ClientMsg::SetCamera { .. }
+            | ClientMsg::SetServerMute { .. } => {
+                peer.status_updates.take(now, Duration::from_secs(2), 32)
+            }
+            _ => true,
+        };
+        if !allowed {
+            peer.conn.close(1u32.into(), "слишком частые изменения профиля или статуса".as_bytes());
+            return;
+        }
         match msg {
-            ClientMsg::Hello { .. } => {}
+            ClientMsg::Hello { .. } | ClientMsg::Auth { .. } => {}
             ClientMsg::SetStatus { muted, deafened } => self.update(from, |p| {
                 p.muted = muted;
                 p.deafened = deafened;
@@ -792,7 +1089,27 @@ impl Room {
                 if layers == 0 {
                     self.stop_camera(from);
                 } else if let Some(peer) = self.peers.get_mut(&from) {
+                    let shrinking = peer.camera_layers > layers;
                     peer.camera_layers = layers;
+                    if shrinking {
+                        let mut needed = [false; CAMERA_LAYERS];
+                        for viewer in self.peers.values_mut() {
+                            if let Some(sub) = viewer.cameras.get_mut(&from)
+                                && sub.current.is_none_or(|current| current >= layers)
+                            {
+                                sub.current = None;
+                                sub.waiting_keyframe = false;
+                                needed[usize::from(sub.target(layers))] = true;
+                            }
+                        }
+                        for (layer, ask) in needed.into_iter().enumerate() {
+                            if ask {
+                                self.peers.get_mut(&from).unwrap().camera_keyframe_asked[layer] =
+                                    None;
+                                self.ask_camera_keyframe(from, layer as u8);
+                            }
+                        }
+                    }
                 }
                 self.update(from, |p| p.camera = layers > 0);
                 self.update_camera_viewers(from);
@@ -800,13 +1117,12 @@ impl Room {
             ClientMsg::WatchCamera { id, layer } => self.watch_camera(from, id, layer),
             ClientMsg::RequestCameraKeyframe { id } => {
                 let layers = self.peers.get(&id).map_or(0, |p| p.camera_layers);
-                let layer = self.peers.get_mut(&from).and_then(|p| p.cameras.get_mut(&id)).map(
-                    |sub| {
+                let layer =
+                    self.peers.get_mut(&from).and_then(|p| p.cameras.get_mut(&id)).map(|sub| {
                         // У зрителя сломалась картинка: дальше только с опорного.
                         sub.waiting_keyframe = true;
                         sub.current.unwrap_or_else(|| sub.target(layers))
-                    },
-                );
+                    });
                 if let Some(layer) = layer {
                     self.ask_camera_keyframe(id, layer);
                 }
@@ -814,13 +1130,15 @@ impl Room {
             ClientMsg::Kick { id } if from_admin && id != from => {
                 if let Some(peer) = self.peers.get_mut(&id) {
                     peer.kicked = true;
+                    self.recently_left.remove(&peer.info.name);
                     info!("хост выгнал {} (id {id})", peer.info.name);
                     // Остальное (удаление из комнаты, PeerLeft) сделает
                     // обработчик соединения этого участника, когда оно закроется.
                     peer.conn.close(1u32.into(), vwf_proto::KICKED_REASON.as_bytes());
                 }
             }
-            other => warn!("id {from}: нет прав на {other:?}"),
+            ClientMsg::SetAvatar { .. } => {} // Размер уже проверен; содержимое не пишем в журнал.
+            ClientMsg::Kick { .. } | ClientMsg::SetServerMute { .. } => {}
         }
     }
 }
@@ -838,14 +1156,17 @@ async fn handle_connection(
     incoming: quinn::Incoming,
     room: Arc<Mutex<Room>>,
     settings: Arc<RoomSettings>,
+    permit: OwnedSemaphorePermit,
 ) -> anyhow::Result<()> {
-    let conn = incoming.await?;
+    let conn = tokio::time::timeout(Duration::from_secs(10), incoming)
+        .await
+        .context("не удалось установить соединение вовремя")??;
     let remote = conn.remote_address();
 
     // Клиент открывает управляющий поток и первым делом шлёт Hello.
     let (mut send, mut recv, hello) = tokio::time::timeout(Duration::from_secs(10), async {
         let (send, mut recv) = conn.accept_bi().await?;
-        let hello = vwf_proto::read_msg::<_, ClientMsg>(&mut recv).await?;
+        let hello = vwf_proto::read_msg_limited::<_, ClientMsg>(&mut recv, MAX_HELLO_BYTES).await?;
         anyhow::Ok((send, recv, hello))
     })
     .await
@@ -870,18 +1191,33 @@ async fn handle_connection(
         anyhow::bail!(reason);
     }
     // Сразу за Hello клиент присылает пароль комнаты (пустой, если не знает).
-    let auth = tokio::time::timeout(Duration::from_secs(10), vwf_proto::read_msg(&mut recv))
-        .await
-        .context("клиент не прислал пароль")??;
+    let auth = tokio::time::timeout(
+        Duration::from_secs(10),
+        vwf_proto::read_msg_limited(&mut recv, MAX_HELLO_BYTES),
+    )
+    .await
+    .context("клиент не прислал пароль")??;
     let Some(ClientMsg::Auth { password, app }) = auth else {
         anyhow::bail!("клиент не прислал пароль");
     };
 
     let name = sanitize_name(&name);
-    let admin = settings.admin_token.is_some() && admin_token == settings.admin_token;
-    if !admin && !settings.access.admits(&password) {
-        // Пауза против подбора пароля.
+    if settings.login_limited(remote.ip()) {
+        let reason = "слишком много попыток входа, попробуйте через несколько секунд";
+        reject(&mut send, &conn, reason).await?;
+        anyhow::bail!("{name}: {reason}");
+    }
+    let admin = settings
+        .admin_token
+        .as_deref()
+        .zip(admin_token.as_deref())
+        .is_some_and(|(expected, supplied)| vwf_proto::constant_time_eq(expected, supplied));
+    let password_ok = admin || settings.access.admits(&password);
+    if !password_ok || (!admin && admin_token.as_deref().is_some_and(|s| !s.is_empty())) {
+        settings.record_failure(remote.ip());
         tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    if !password_ok {
         let reason = if password.is_empty() {
             vwf_proto::PASSWORD_REQUIRED_REASON
         } else {
@@ -890,73 +1226,47 @@ async fn handle_connection(
         reject(&mut send, &conn, reason).await?;
         anyhow::bail!("{name}: {reason}");
     }
-    if !admin && settings.locked.load(Ordering::Relaxed) && !room.lock().unwrap().may_rejoin(&name)
-    {
-        reject(&mut send, &conn, vwf_proto::LOCKED_REASON).await?;
-        anyhow::bail!("{name}: {}", vwf_proto::LOCKED_REASON);
-    }
-    let max = settings.access.max_peers.load(Ordering::Relaxed) as usize;
-    let full = max > 0 && {
-        let room = room.lock().unwrap();
-        // Кто переподключается после обрыва, ещё числится в комнате — его пускаем.
-        let returning = room.peers.values().any(|p| !p.kicked && p.info.name == name);
-        room.peers.len() >= max && !returning
+    let (control, mut control_rx) = mpsc::channel(256);
+    let (video, video_rx) = mpsc::channel::<Bytes>(VIDEO_QUEUE);
+    let (camera_video, camera_rx) = mpsc::channel::<Bytes>(CAMERA_QUEUE);
+    let peer = Peer {
+        info: PeerInfo { admin, app: sanitize_app(&app), ..PeerInfo::new(0, name.clone()) },
+        ip: remote.ip(),
+        conn: conn.clone(),
+        control,
+        recent_chat: VecDeque::new(),
+        status_updates: RateWindow::default(),
+        avatar_updates: RateWindow::default(),
+        watching: HashSet::new(),
+        waiting_keyframe: HashSet::new(),
+        video,
+        keyframe_asked: None,
+        kicked: false,
+        avatar: Vec::new(),
+        cameras: HashMap::new(),
+        camera_video,
+        camera_layers: 0,
+        camera_keyframe_asked: [None; CAMERA_LAYERS],
+        camera_viewers: [0; CAMERA_LAYERS],
     };
-    if !admin && full {
-        reject(&mut send, &conn, vwf_proto::ROOM_FULL_REASON).await?;
-        anyhow::bail!("{name}: {}", vwf_proto::ROOM_FULL_REASON);
-    }
-
-    let (control_tx, mut control_rx) = mpsc::unbounded_channel();
-    let (video_tx, video_rx) = mpsc::channel::<Bytes>(VIDEO_QUEUE);
-    let (camera_tx, camera_rx) = mpsc::channel::<Bytes>(CAMERA_QUEUE);
-    let id = {
-        let mut room = room.lock().unwrap();
-        let id = room.next_id;
-        room.next_id += 1;
-        let info = PeerInfo { admin, app: sanitize_app(&app), ..PeerInfo::new(id, name.clone()) };
-        let mut peers: Vec<PeerInfo> = room.peers.values().map(|p| p.info.clone()).collect();
-        peers.sort_by_key(|p| p.id);
-        // Welcome кладём в очередь до того, как участник попадёт в комнату, —
-        // так он гарантированно получит его раньше любых PeerJoined/PeerLeft.
-        let chat = room.chat.iter().cloned().collect();
-        let _ = control_tx.send(ServerMsg::Welcome { you: info.clone(), peers, chat });
-        for (&peer_id, peer) in &room.peers {
-            if !peer.avatar.is_empty() {
-                let _ =
-                    control_tx.send(ServerMsg::Avatar { id: peer_id, data: peer.avatar.clone() });
-            }
+    let joined = room.lock().unwrap().join(peer, &settings);
+    let id = match joined {
+        Ok(id) => id,
+        Err(reason) => {
+            reject(&mut send, &conn, reason).await?;
+            anyhow::bail!("{name}: {reason}");
         }
-        room.broadcast(id, &ServerMsg::PeerJoined(info.clone()));
-        room.peers.insert(
-            id,
-            Peer {
-                info,
-                conn: conn.clone(),
-                control: control_tx,
-                recent_chat: VecDeque::new(),
-                watching: HashSet::new(),
-                waiting_keyframe: HashSet::new(),
-                video: video_tx,
-                keyframe_asked: None,
-                kicked: false,
-                avatar: Vec::new(),
-                cameras: HashMap::new(),
-                camera_video: camera_tx,
-                camera_layers: 0,
-                camera_keyframe_asked: [None; CAMERA_LAYERS],
-                camera_viewers: [0; CAMERA_LAYERS],
-            },
-        );
-        id
     };
     let role = if admin { ", хост" } else { "" };
+    drop(permit);
     info!("+ {name} (id {id}, {remote}{role})");
 
     // Писатель управляющих сообщений.
+    let writer_conn = conn.clone();
     tokio::spawn(async move {
         while let Some(msg) = control_rx.recv().await {
             if vwf_proto::write_msg(&mut send, &msg).await.is_err() {
+                writer_conn.close(1u32.into(), "не удалось доставить события комнаты".as_bytes());
                 break;
             }
         }
@@ -967,26 +1277,7 @@ async fn handle_connection(
     tokio::spawn(send_video(conn.clone(), video_rx, SCREEN_PRIORITY));
     tokio::spawn(send_video(conn.clone(), camera_rx, CAMERA_PRIORITY));
 
-    // Кадры экрана и камеры от этого участника. Читаем потоки по одному, чтобы
-    // кадры уходили зрителям в том же порядке, в каком были сняты.
-    let video_conn = conn.clone();
-    let video_room = room.clone();
-    tokio::spawn(async move {
-        while let Ok(mut stream) = video_conn.accept_uni().await {
-            let limit = vwf_proto::MAX_VIDEO_FRAME + VideoHeader::LEN;
-            let Ok(data) = stream.read_to_end(limit).await else { continue };
-            let Some((header, _)) = VideoHeader::decode(&data) else { continue };
-            let mut packet = Vec::with_capacity(4 + data.len());
-            packet.extend_from_slice(&id.to_le_bytes());
-            packet.extend_from_slice(&data);
-            let packet = Bytes::from(packet);
-            let mut room = video_room.lock().unwrap();
-            match header.kind {
-                VideoKind::Screen => room.forward_video(id, header.keyframe, packet),
-                VideoKind::Camera => room.forward_camera(id, header.layer, header.keyframe, packet),
-            }
-        }
-    });
+    tokio::spawn(receive_video(conn.clone(), room.clone(), id));
 
     // Читатель управляющих сообщений. Если клиент закрыл поток — значит, уходит.
     let reader_conn = conn.clone();
@@ -1028,24 +1319,7 @@ async fn handle_connection(
         }
     };
 
-    {
-        let mut room = room.lock().unwrap();
-        if let Some(peer) = room.peers.remove(&id) {
-            if !peer.kicked {
-                room.recently_left.insert(peer.info.name.clone(), Instant::now());
-            }
-            // Ушедший больше никого не смотрит, а его зрители — его.
-            for sharer in peer.watching {
-                room.send_viewer_count(sharer);
-            }
-            for sharer in peer.cameras.keys() {
-                room.update_camera_viewers(*sharer);
-            }
-            room.stop_sharing(id);
-            room.stop_camera(id);
-        }
-        room.broadcast(id, &ServerMsg::PeerLeft { id });
-    }
+    room.lock().unwrap().remove_peer(id, true);
     info!("- {name} (id {id}): {reason}");
     Ok(())
 }
@@ -1086,17 +1360,24 @@ fn generate_cert() -> anyhow::Result<CertAndKey> {
 /// Самоподписанный сертификат создаётся один раз и сохраняется, чтобы отпечаток
 /// сервера не менялся между перезапусками.
 fn load_or_create_cert(dir: &Path) -> anyhow::Result<CertAndKey> {
+    use std::fs::File;
+    use std::io::{Read, Write};
+
     let cert_path = dir.join("server_cert.der");
     let key_path = dir.join("server_key.der");
     if cert_path.exists() && key_path.exists() {
+        let mut key = Vec::new();
+        vwf_nat::open_private_file(&key_path, File::options().read(true))?.read_to_end(&mut key)?;
         let cert = CertificateDer::from(std::fs::read(&cert_path)?);
-        let key = PrivatePkcs8KeyDer::from(std::fs::read(&key_path)?).into();
-        return Ok((cert, key));
+        return Ok((cert, PrivatePkcs8KeyDer::from(key).into()));
     }
     let certified = rcgen::generate_simple_self_signed(vec!["vwf-server".to_string()])?;
-    std::fs::create_dir_all(dir)?;
+    if !dir.as_os_str().is_empty() {
+        std::fs::create_dir_all(dir)?;
+    }
     std::fs::write(&cert_path, certified.cert.der())?;
-    std::fs::write(&key_path, certified.signing_key.serialize_der())?;
+    vwf_nat::open_private_file(&key_path, File::options().write(true).create(true).truncate(true))?
+        .write_all(&certified.signing_key.serialize_der())?;
     info!("создан новый сертификат сервера: {}", cert_path.display());
     load_or_create_cert(dir)
 }
@@ -1110,4 +1391,46 @@ pub fn reachable_addresses(port: u16) -> Vec<(String, SocketAddr)> {
         .filter(|i| i.ip().is_ipv4() && !i.is_loopback() && !i.is_link_local())
         .map(|i| (i.name.clone(), SocketAddr::new(i.ip(), port)))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_window_restores_budget_at_boundary() {
+        let start = Instant::now();
+        let mut window = RateWindow::default();
+        assert!(window.take(start, LOGIN_WINDOW, 2));
+        assert!(window.take(start, LOGIN_WINDOW, 2));
+        assert!(!window.take(start, LOGIN_WINDOW, 2));
+        assert!(window.take(start + LOGIN_WINDOW, LOGIN_WINDOW, 2));
+    }
+
+    #[test]
+    fn stalled_control_reader_triggers_close() {
+        let (queue, mut reader) = mpsc::channel(1);
+        enqueue_control(&queue, ServerMsg::KeyframeNeeded, || panic!("очередь пуста"));
+        let mut closed = false;
+        enqueue_control(&queue, ServerMsg::KeyframeNeeded, || closed = true);
+        assert!(closed);
+        assert_eq!(reader.try_recv().unwrap(), ServerMsg::KeyframeNeeded);
+        assert!(reader.try_recv().is_err());
+    }
+
+    #[test]
+    fn departures_prune_expired_entries_and_bound_history() {
+        let mut room = Room::new();
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        // Записи появляются и чистятся также в открытой комнате.
+        room.recently_left.insert("Старый".into(), (ip, Instant::now() - REJOIN_WINDOW));
+        room.remember_departure("Новый".into(), ip);
+        assert!(!room.recently_left.contains_key("Старый"));
+        assert!(room.may_rejoin("Новый", ip));
+        assert!(!room.may_rejoin("Новый", IpAddr::from([127, 0, 0, 2])));
+        for i in 0..MAX_RECENTLY_LEFT {
+            room.remember_departure(i.to_string(), ip);
+        }
+        assert_eq!(room.recently_left.len(), MAX_RECENTLY_LEFT);
+    }
 }

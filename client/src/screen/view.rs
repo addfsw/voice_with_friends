@@ -1,7 +1,7 @@
 //! Просмотр чужого экрана: поток, который декодирует кадры и отдаёт их окну.
 
-use std::collections::HashMap;
-use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,58 @@ pub struct ViewerFrame {
 
 enum Command {
     Frame(PeerId, VideoHeader, Vec<u8>),
+    Lost(PeerId),
     Forget(PeerId),
+    Retry,
+}
+
+impl Command {
+    fn peer(&self) -> Option<PeerId> {
+        match self {
+            Self::Frame(id, ..) | Self::Lost(id) | Self::Forget(id) => Some(*id),
+            Self::Retry => None,
+        }
+    }
+}
+
+/// Ограничение очереди относится только к объёмным кадрам. Команды потери и
+/// остановки упорядочены с ними, но не ждут, пока освободится декодер.
+#[derive(Default)]
+struct Inbox {
+    state: Mutex<Pending>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct Pending {
+    queue: VecDeque<Command>,
+    closed: bool,
+}
+
+impl Inbox {
+    fn next(&self, retry: Option<Instant>) -> Option<Command> {
+        let mut pending = self.state.lock().unwrap();
+        loop {
+            if pending.closed {
+                return None;
+            }
+            if retry.is_some_and(|due| due <= Instant::now()) {
+                return Some(Command::Retry);
+            }
+            if let Some(command) = pending.queue.pop_front() {
+                return Some(command);
+            }
+            pending = match retry {
+                Some(due) => {
+                    self.wake
+                        .wait_timeout(pending, due.saturating_duration_since(Instant::now()))
+                        .unwrap()
+                        .0
+                }
+                None => self.wake.wait(pending).unwrap(),
+            };
+        }
+    }
 }
 
 /// Сколько кадров может ждать декодирования. Если декодер не успевает,
@@ -32,7 +83,7 @@ const KEYFRAME_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Декодер кадров всех показывающих. Останавливается при удалении.
 pub struct Viewer {
-    tx: Option<SyncSender<Command>>,
+    inbox: Arc<Inbox>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -44,6 +95,25 @@ struct Stream {
     /// Потеряли кадр — ждём опорный, а остальные пропускаем.
     waiting_keyframe: bool,
     asked: Option<Instant>,
+    retry: Option<Instant>,
+}
+
+impl Stream {
+    /// Если потерян последний кадр, повторяем подавленный таймером запрос
+    /// даже когда у неподвижного экрана больше ни одного пакета не придёт.
+    fn ask(&mut self, from: PeerId, final_loss: bool, request: &mut impl FnMut(PeerId)) {
+        self.waiting_keyframe = true;
+        let now = Instant::now();
+        if let Some(due) = self.asked.map(|at| at + KEYFRAME_INTERVAL).filter(|at| *at > now) {
+            if final_loss {
+                self.retry = Some(due);
+            }
+        } else {
+            self.asked = Some(now);
+            self.retry = None;
+            request(from);
+        }
+    }
 }
 
 impl Viewer {
@@ -53,22 +123,26 @@ impl Viewer {
         mut on_frame: impl FnMut(ViewerFrame) + Send + 'static,
         mut request_keyframe: impl FnMut(PeerId) + Send + 'static,
     ) -> anyhow::Result<Self> {
-        let (tx, rx) = sync_channel::<Command>(QUEUE);
+        let inbox = Arc::new(Inbox::default());
+        let worker = inbox.clone();
         let thread = thread::Builder::new().name("vwf-screen-view".into()).spawn(move || {
             crate::audio::lower_thread_priority();
             let mut streams: HashMap<PeerId, Stream> = HashMap::new();
-            let mut ask = |stream: &mut Stream, from: PeerId| {
-                stream.waiting_keyframe = true;
-                if stream.asked.is_none_or(|t| t.elapsed() >= KEYFRAME_INTERVAL) {
-                    stream.asked = Some(Instant::now());
-                    request_keyframe(from);
-                }
-            };
-            while let Ok(command) = rx.recv() {
-                let (from, header, data) = match command {
-                    Command::Frame(from, header, data) => (from, header, data),
+            while let Some(command) = worker.next(streams.values().filter_map(|s| s.retry).min()) {
+                let (from, frame) = match command {
+                    Command::Frame(from, header, data) => (from, Some((header, data))),
+                    Command::Lost(from) => (from, None),
                     Command::Forget(id) => {
                         streams.remove(&id);
+                        continue;
+                    }
+                    Command::Retry => {
+                        let now = Instant::now();
+                        for (id, stream) in &mut streams {
+                            if stream.retry.is_some_and(|due| due <= now) {
+                                stream.ask(*id, false, &mut request_keyframe);
+                            }
+                        }
                         continue;
                     }
                 };
@@ -80,6 +154,7 @@ impl Viewer {
                             expected: None,
                             waiting_keyframe: true,
                             asked: None,
+                            retry: None,
                         }),
                         Err(err) => {
                             eprintln!("{err:#}");
@@ -87,14 +162,20 @@ impl Viewer {
                         }
                     },
                 };
+                let Some((header, data)) = frame else {
+                    stream.ask(from, true, &mut request_keyframe);
+                    continue;
+                };
                 // Пропущенный кадр ломает все следующие до опорного: каждый
                 // кадр H.264 — это изменения относительно предыдущего.
                 let gap = stream.expected.is_some_and(|n| n != header.frame);
                 if !header.keyframe && (stream.waiting_keyframe || gap) {
-                    ask(stream, from);
+                    stream.ask(from, false, &mut request_keyframe);
                     continue;
                 }
                 stream.expected = Some(header.frame.wrapping_add(1));
+                // Получили опорный кадр для восстановления или продолжаем целый поток.
+                stream.retry = None;
                 match stream.decoder.decode(&data) {
                     Ok(Some((width, height, jpeg))) => {
                         stream.waiting_keyframe = false;
@@ -106,38 +187,87 @@ impl Viewer {
                         if let Ok(decoder) = H264Decoder::new() {
                             stream.decoder = decoder;
                         }
-                        ask(stream, from);
+                        stream.ask(from, true, &mut request_keyframe);
                     }
                 }
             }
         })?;
-        Ok(Self { tx: Some(tx), thread: Some(thread) })
+        Ok(Self { inbox, thread: Some(thread) })
     }
 
     /// Пришёл кадр от `from`. `false` — декодер не успевает, кадр выброшен
     /// (поток сам попросит опорный кадр, когда освободится).
     pub fn push(&self, from: PeerId, header: VideoHeader, data: Vec<u8>) -> bool {
-        let Some(tx) = &self.tx else { return false };
-        match tx.try_send(Command::Frame(from, header, data)) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
+        let mut pending = self.inbox.state.lock().unwrap();
+        let full =
+            pending.queue.iter().filter(|cmd| matches!(cmd, Command::Frame(..))).count() >= QUEUE;
+        if full {
+            let previous = pending.queue.iter().rev().find(|cmd| cmd.peer() == Some(from));
+            if !matches!(previous, Some(Command::Lost(_))) {
+                pending.queue.push_back(Command::Lost(from));
+            }
+        } else {
+            pending.queue.push_back(Command::Frame(from, header, data));
         }
+        self.inbox.wake.notify_one();
+        !full
     }
 
     /// Больше не смотрим `id` — забыть его декодер.
     pub fn forget(&self, id: PeerId) {
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(Command::Forget(id));
-        }
+        let mut pending = self.inbox.state.lock().unwrap();
+        pending.queue.retain(|cmd| cmd.peer() != Some(id));
+        pending.queue.push_back(Command::Forget(id));
+        self.inbox.wake.notify_one();
     }
 }
 
 impl Drop for Viewer {
     fn drop(&mut self) {
-        // Закрытый канал завершит поток.
-        self.tx.take();
+        self.inbox.state.lock().unwrap().closed = true;
+        self.inbox.wake.notify_one();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    #[test]
+    fn full_queue_keeps_forget_and_recovers_final_loss() {
+        let (requests, requested) = mpsc::channel();
+        let (unblock, gate) = mpsc::channel();
+        let viewer = Viewer::start(
+            |_| {},
+            move |id| {
+                requests.send(id).unwrap();
+                if id == 1 {
+                    gate.recv_timeout(Duration::from_secs(3)).unwrap();
+                }
+            },
+        )
+        .unwrap();
+        let wait = Duration::from_secs(2);
+        let delta = VideoHeader { keyframe: false, ..Default::default() };
+        // У 3 уже был запрос: потеря его последнего кадра должна пережить
+        // ограничение частоты запросов, даже если все остальные пакеты замрут.
+        assert!(viewer.push(3, delta, vec![]));
+        assert_eq!(requested.recv_timeout(wait).unwrap(), 3);
+        assert!(viewer.push(1, delta, vec![]));
+        assert_eq!(requested.recv_timeout(wait).unwrap(), 1);
+        for _ in 0..QUEUE {
+            assert!(viewer.push(2, delta, vec![]));
+        }
+        assert!(!viewer.push(3, delta, vec![]));
+        let now = Instant::now();
+        viewer.forget(2);
+        assert!(now.elapsed() < Duration::from_millis(200));
+        unblock.send(()).unwrap();
+        assert_eq!(requested.recv_timeout(wait).unwrap(), 3);
     }
 }

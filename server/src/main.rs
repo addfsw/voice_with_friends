@@ -103,7 +103,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     // Держим «встречу» живой, пока работает сервер.
-    let _rendezvous = match nat_socket {
+    let rendezvous = match nat_socket {
         Some(socket) => {
             let room = vwf_nat::invite::load_or_create_room(&room_file)?;
             let invite = vwf_nat::invite::Invite::new(room, server.fingerprint());
@@ -117,12 +117,18 @@ async fn main() -> anyhow::Result<()> {
     info!("остановить: Ctrl+C");
 
     let endpoint = server.endpoint().clone();
+    let running = server.run();
+    tokio::pin!(running);
     tokio::select! {
-        _ = server.run() => {}
+        _ = &mut running => {}
         _ = tokio::signal::ctrl_c() => {
             info!("останавливаюсь...");
             endpoint.close(0u32.into(), vwf_proto::SERVER_STOPPED_REASON.as_bytes());
+            running.await;
         }
+    }
+    if let Some(host) = rendezvous {
+        host.shutdown().await;
     }
     endpoint.wait_idle().await;
     Ok(())

@@ -18,6 +18,8 @@ use base64::Engine;
 /// программы).
 const WAIT_PID: &str = "VWF_WAIT_PID";
 
+const MAX_UPDATE_BYTES: usize = 128 * 1024 * 1024;
+
 /// Скачивает файл, сообщая ход: `(скачано, всего)`.
 pub async fn download(
     url: &str,
@@ -31,8 +33,17 @@ pub async fn download(
         .context("нет связи с GitHub")?
         .error_for_status()?;
     let total = response.content_length();
+    anyhow::ensure!(
+        total.is_none_or(|n| n <= MAX_UPDATE_BYTES as u64),
+        "файл обновления слишком большой"
+    );
     let mut data = Vec::with_capacity(total.unwrap_or(0) as usize);
-    while let Some(chunk) = response.chunk().await.context("скачивание прервалось")? {
+    while let Some(chunk) = response.chunk().await.context("скачивание прервалось")?
+    {
+        anyhow::ensure!(
+            chunk.len() <= MAX_UPDATE_BYTES - data.len(),
+            "файл обновления слишком большой"
+        );
         data.extend_from_slice(&chunk);
         progress(data.len() as u64, total);
     }
@@ -65,10 +76,13 @@ pub fn replace_self(data: &[u8]) -> anyhow::Result<()> {
     let dir = current.parent().map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     let staged = dir.join(format!(".poigrulkiny-update-{}.exe", std::process::id()));
     std::fs::write(&staged, data).with_context(|| {
-        format!("нет прав записать в папку {} — переложите программу туда, где можно", dir.display())
+        format!(
+            "нет прав записать в папку {} — переложите программу туда, где можно",
+            dir.display()
+        )
     })?;
-    let result = self_replace::self_replace(&staged)
-        .context("не удалось заменить программу новой версией");
+    let result =
+        self_replace::self_replace(&staged).context("не удалось заменить программу новой версией");
     let _ = std::fs::remove_file(&staged);
     result
 }
@@ -87,7 +101,9 @@ pub fn restart() -> ! {
 /// копия закроется (не дольше 10 секунд).
 pub fn wait_for_previous() {
     use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
 
     let Some(pid) = std::env::var(WAIT_PID).ok().and_then(|v| v.parse::<u32>().ok()) else {
         return;

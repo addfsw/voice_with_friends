@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::bail;
 use serde::Serialize;
 use tauri::async_runtime::JoinHandle;
+use tokio::sync::{mpsc, oneshot};
 use vwf_nat::invite::{Invite, load_or_create_room};
 use vwf_nat::mailbox::Mailbox;
 use vwf_nat::rendezvous::HostRendezvous;
@@ -57,10 +58,7 @@ pub struct InternetStatus {
 
 pub struct HostedServer {
     endpoint: quinn::Endpoint,
-    /// Общий сокет QUIC и пробивки NAT.
-    socket: Arc<NatSocket>,
-    invite: Invite,
-    rendezvous: Mutex<Option<HostRendezvous>>,
+    internet: InternetAccess,
     task: JoinHandle<()>,
     /// Секрет хоста: с ним наше собственное подключение получает права
     /// заглушать и выгонять. Каждый запуск комнаты — новый.
@@ -70,6 +68,73 @@ pub struct HostedServer {
     lan: Arc<AtomicBool>,
     access: Arc<vwf_server::Access>,
     pub info: HostInfo,
+}
+
+/// Один обработчик на открытие комнаты. Он держит сокет вплоть до публикации
+/// Closed, в том числе если комната тут же открывается заново на том же порту.
+struct InternetAccess {
+    invite: Invite,
+    active: Arc<Mutex<Option<HostRendezvous>>>,
+    changes: mpsc::UnboundedSender<InternetChange>,
+}
+
+struct InternetChange {
+    mailbox: Option<Mailbox>,
+    completed: oneshot::Sender<InternetStatus>,
+}
+
+impl InternetAccess {
+    fn new(socket: Arc<NatSocket>, invite: Invite) -> Self {
+        let active = Arc::new(Mutex::new(None));
+        let (changes, mut pending) = mpsc::unbounded_channel::<InternetChange>();
+        let current = active.clone();
+        let room = invite.clone();
+        tokio::spawn(async move {
+            while let Some(change) = pending.recv().await {
+                if let Some(mailbox) = change.mailbox {
+                    current.lock().unwrap().get_or_insert_with(|| {
+                        HostRendezvous::start(socket.clone(), mailbox, room.topic())
+                    });
+                } else {
+                    let host = current.lock().unwrap().take();
+                    if let Some(host) = host {
+                        host.shutdown().await;
+                    }
+                }
+                let _ = change.completed.send(Self::status(&room, &current));
+            }
+            let host = current.lock().unwrap().take();
+            if let Some(host) = host {
+                host.shutdown().await;
+            }
+        });
+        Self { invite, active, changes }
+    }
+
+    fn change(
+        &self,
+        mailbox: Option<Mailbox>,
+    ) -> anyhow::Result<oneshot::Receiver<InternetStatus>> {
+        let (completed, receive) = oneshot::channel();
+        self.changes
+            .send(InternetChange { mailbox, completed })
+            .map_err(|_| anyhow::anyhow!("комната уже закрыта"))?;
+        Ok(receive)
+    }
+
+    fn status(invite: &Invite, active: &Mutex<Option<HostRendezvous>>) -> InternetStatus {
+        let mut status = InternetStatus { invite: invite.encode(), ..InternetStatus::default() };
+        if let Some(rendezvous) = active.lock().unwrap().as_ref() {
+            let host = rendezvous.status();
+            status.enabled = true;
+            status.public = host.public.map(|a| a.to_string());
+            status.mapped = host.mapped.map(|a| a.to_string());
+            status.symmetric = host.symmetric;
+            status.error = host.error;
+            status.guests = host.guests;
+        }
+        status
+    }
 }
 
 impl HostedServer {
@@ -141,9 +206,7 @@ impl HostedServer {
             .collect();
         Ok(Self {
             endpoint,
-            socket,
-            invite,
-            rendezvous: Mutex::new(None),
+            internet: InternetAccess::new(socket, invite),
             task,
             admin_token,
             fingerprint,
@@ -163,32 +226,12 @@ impl HostedServer {
 
     /// Включает или выключает доступ через интернет. Пока он включён, программа
     /// обращается к STUN-серверам и к почтовому ящику (ntfy.sh).
-    pub fn set_internet(&self, enabled: bool) -> anyhow::Result<()> {
-        let mut rendezvous = self.rendezvous.lock().unwrap();
-        if enabled && rendezvous.is_none() {
-            let mailbox = Mailbox::from_env()?;
-            *rendezvous =
-                Some(HostRendezvous::start(self.socket.clone(), mailbox, self.invite.topic()));
-        } else if !enabled {
-            *rendezvous = None;
-        }
-        Ok(())
+    pub fn set_internet(&self, enabled: bool) -> anyhow::Result<oneshot::Receiver<InternetStatus>> {
+        self.internet.change(enabled.then(Mailbox::from_env).transpose()?)
     }
 
     pub fn internet_status(&self) -> InternetStatus {
-        let rendezvous = self.rendezvous.lock().unwrap();
-        let mut status =
-            InternetStatus { invite: self.invite.encode(), ..InternetStatus::default() };
-        if let Some(rendezvous) = rendezvous.as_ref() {
-            let host = rendezvous.status();
-            status.enabled = true;
-            status.public = host.public.map(|a| a.to_string());
-            status.mapped = host.mapped.map(|a| a.to_string());
-            status.symmetric = host.symmetric;
-            status.error = host.error;
-            status.guests = host.guests;
-        }
-        status
+        InternetAccess::status(&self.internet.invite, &self.internet.active)
     }
 
     /// «Никого больше не пускать»: новые участники получают отказ.
@@ -215,8 +258,10 @@ impl HostedServer {
     /// Останавливает сервер: все участники получат «сервер остановлен».
     pub async fn stop(self) {
         // Сначала перестаём отвечать гостям, потом закрываем сервер.
-        self.rendezvous.lock().unwrap().take();
-        drop(self.socket);
+        if let Ok(closed) = self.internet.change(None) {
+            let _ = closed.await;
+        }
+        drop(self.internet);
         self.endpoint.close(0u32.into(), vwf_proto::SERVER_STOPPED_REASON.as_bytes());
         let _ = tokio::time::timeout(Duration::from_secs(1), self.endpoint.wait_idle()).await;
         drop(self.endpoint);
@@ -224,20 +269,9 @@ impl HostedServer {
     }
 }
 
-/// 128 случайных бит в шестнадцатеричном виде. Источник случайности — тот же,
-/// что у `HashMap` в стандартной библиотеке (ключи из ОС при старте процесса).
+/// Секрет хоста для входа в собственную комнату.
 fn random_token() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    let part = || {
-        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-        hasher.write_u128(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
-        );
-        hasher.finish()
-    };
-    format!("{:016x}{:016x}", part(), part())
+    format!("{:032x}", u128::from_le_bytes(vwf_nat::random_bytes()))
 }
 
 fn is_addr_in_use(e: &anyhow::Error) -> bool {
@@ -246,4 +280,27 @@ fn is_addr_in_use(e: &anyhow::Error) -> bool {
             .downcast_ref::<std::io::Error>()
             .is_some_and(|io| io.kind() == std::io::ErrorKind::AddrInUse)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reopen_waits_for_previous_room_close() {
+        let mailbox = Mailbox::loopback_for_tests();
+        // На wildcard-сокете тестовый транспорт пропускает STUN и внешние публикации.
+        let socket = NatSocket::bind(([0, 0, 0, 0], 0).into()).unwrap();
+        let invite = Invite::new([1; 16], "");
+        let topic = invite.topic();
+        let access = InternetAccess::new(socket, invite);
+        assert!(access.change(Some(mailbox.clone())).unwrap().await.unwrap().enabled);
+        let closing = access.change(None).unwrap();
+        let reopened = access.change(Some(mailbox.clone())).unwrap();
+        assert!(reopened.await.unwrap().enabled);
+        assert!(!closing.await.unwrap().enabled);
+        let messages = mailbox.recent(&topic, Duration::from_secs(10)).await.unwrap();
+        assert_eq!(messages, [r#"{"t":"closed"}"#]);
+        assert!(!access.change(None).unwrap().await.unwrap().enabled);
+    }
 }

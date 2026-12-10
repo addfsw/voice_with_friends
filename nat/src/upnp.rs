@@ -45,12 +45,7 @@ impl PortMapping {
         options.single_search_timeout = Some(SEARCH_WAIT);
         options.gateway_ip_version = GatewayIpVersion::V4;
         let gateway = search_gateway(options).await.context("роутер не отвечает по UPnP")?;
-        let IpAddr::V4(external) = gateway.get_external_ip().await? else {
-            bail!("роутер назвал адрес IPv6");
-        };
-        if !is_public(external) {
-            bail!("у роутера нет своего внешнего адреса ({external}): он сам за NAT провайдера");
-        }
+        let external = public_ip(&gateway).await?;
         let local = SocketAddr::new(local_ip_towards(gateway.addr)?, local_port);
         let secs = lease.as_secs() as u32;
         // Тот же внешний порт, что и у нас, если он свободен: так понятнее в настройках роутера.
@@ -67,13 +62,27 @@ impl PortMapping {
     }
 
     /// Продлевает проброс ещё на `lease`.
-    pub async fn renew(&self, lease: Duration) -> anyhow::Result<()> {
+    pub async fn renew(&mut self, lease: Duration) -> anyhow::Result<()> {
         let secs = lease.as_secs() as u32;
+        let external = public_ip(&self.gateway).await?;
         self.gateway
             .add_port(PortMappingProtocol::UDP, self.public.port(), self.local, secs, DESCRIPTION)
             .await?;
+        self.public.set_ip(IpAddr::V4(external));
         Ok(())
     }
+}
+
+/// Адрес роутера у провайдера может измениться во время аренды порта.
+async fn public_ip(gateway: &Gateway<Tokio>) -> anyhow::Result<Ipv4Addr> {
+    let IpAddr::V4(external) = gateway.get_external_ip().await? else {
+        bail!("роутер назвал адрес IPv6");
+    };
+    anyhow::ensure!(
+        is_public(external),
+        "у роутера нет своего внешнего адреса ({external}): он сам за NAT провайдера"
+    );
+    Ok(external)
 }
 
 /// Наш адрес в той сети, где роутер: система сама выберет нужный адаптер.
@@ -85,8 +94,8 @@ fn local_ip_towards(gateway: SocketAddr) -> anyhow::Result<IpAddr> {
 
 /// Адрес, до которого можно достучаться из интернета: не локальный и не
 /// «серый» адрес провайдера (100.64.0.0/10).
-fn is_public(ip: Ipv4Addr) -> bool {
-    let [a, b, ..] = ip.octets();
+pub(crate) fn is_public(ip: Ipv4Addr) -> bool {
+    let [a, b, c, d] = ip.octets();
     !(ip.is_private()
         || ip.is_loopback()
         || ip.is_link_local()
@@ -94,7 +103,12 @@ fn is_public(ip: Ipv4Addr) -> bool {
         || ip.is_broadcast()
         || ip.is_documentation()
         || ip.is_multicast()
-        || (a == 100 && (b & 0xC0) == 64))
+        || a == 0
+        || a >= 240
+        || (a == 100 && (b & 0xC0) == 64)
+        || (a == 198 && matches!(b, 18 | 19))
+        || ([a, b, c] == [192, 0, 0] && !matches!(d, 9 | 10))
+        || [a, b, c] == [192, 88, 99])
 }
 
 #[cfg(test)]
@@ -103,8 +117,21 @@ mod tests {
 
     #[test]
     fn only_global_addresses_are_public() {
-        for ip in ["192.168.1.1", "10.0.0.5", "172.20.1.1", "100.72.3.4", "0.0.0.0", "169.254.1.1"]
-        {
+        for ip in [
+            "192.168.1.1",
+            "10.0.0.5",
+            "172.20.1.1",
+            "100.72.3.4",
+            "0.0.0.0",
+            "169.254.1.1",
+            "0.0.0.8",
+            "240.0.0.1",
+            "127.0.0.1",
+            "224.1.2.3",
+            "255.255.255.255",
+            "198.19.0.4",
+            "203.0.113.12",
+        ] {
             assert!(!is_public(ip.parse().unwrap()), "{ip}");
         }
         for ip in ["92.55.5.211", "8.8.8.8", "100.128.0.1"] {
