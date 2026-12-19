@@ -400,11 +400,14 @@ async fn send_video(
     while let Some(queued) = queue.recv().await {
         let Ok(mut stream) = conn.open_uni().await else { break };
         let _ = stream.set_priority(priority);
-        bufs.clear();
         bufs.reserve(1 + queued.packet.chunks.len());
         bufs.push(queued.packet.prefix.clone());
         bufs.extend(queued.packet.chunks.iter().cloned());
-        match stream.write_all_chunks(&mut bufs).await {
+        let result = stream.write_all_chunks(&mut bufs).await;
+        // Освобождаем ссылки на чанки сразу, даже при ошибке записи потока,
+        // иначе они останутся в памяти до следующего кадра.
+        bufs.clear();
+        match result {
             Ok(()) => {}
             Err(quinn::WriteError::ConnectionLost(_)) => break,
             Err(_) => continue, // Закрыт только поток этого кадра.
