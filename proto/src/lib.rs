@@ -167,9 +167,8 @@ pub struct Announcement {
 }
 
 pub fn encode_announcement(announcement: &Announcement) -> Vec<u8> {
-    let mut buf = DISCOVERY_REPLY_MAGIC.to_vec();
-    buf.extend(postcard::to_allocvec(announcement).expect("сериализация в память не падает"));
-    buf
+    postcard::to_extend(announcement, DISCOVERY_REPLY_MAGIC.to_vec())
+        .expect("сериализация в память не падает")
 }
 
 pub fn decode_announcement(data: &[u8]) -> Option<Announcement> {
@@ -319,10 +318,11 @@ where
     W: AsyncWrite + Unpin,
     M: Serialize,
 {
-    let body = postcard::to_allocvec(msg)?;
-    anyhow::ensure!(body.len() <= MAX_CONTROL_MSG, "управляющее сообщение слишком большое");
-    w.write_all(&(body.len() as u32).to_le_bytes()).await?;
-    w.write_all(&body).await?;
+    let mut buf = postcard::to_extend(msg, vec![0u8; 4])?;
+    let body_len = buf.len() - 4;
+    anyhow::ensure!(body_len <= MAX_CONTROL_MSG, "управляющее сообщение слишком большое");
+    buf[..4].copy_from_slice(&(body_len as u32).to_le_bytes());
+    w.write_all(&buf).await?;
     Ok(())
 }
 

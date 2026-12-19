@@ -79,6 +79,16 @@ impl Mailbox {
         matches!(self, Self::Memory { loopback_only: true, .. })
     }
 
+    #[cfg(test)]
+    pub(crate) fn memory_receiver_count(&self, topic: &str) -> usize {
+        match self {
+            Mailbox::Memory { topics, .. } => {
+                topics.lock().unwrap().get(topic).map_or(0, |t| t.tx.receiver_count())
+            }
+            Mailbox::Ntfy { .. } => 0,
+        }
+    }
+
     pub async fn publish(&self, topic: &str, text: &str) -> anyhow::Result<()> {
         match self {
             Mailbox::Ntfy { client, base } => {
@@ -245,7 +255,8 @@ async fn ntfy_subscription(
                 continue;
             }
         };
-        backoff = Duration::from_secs(1);
+        let connected_at = Instant::now();
+        let mut healthy = false;
 
         let mut pending = Vec::new();
         let mut discard = false;
@@ -278,8 +289,12 @@ async fn ntfy_subscription(
                 pending.clear();
                 let Ok(line) = line else { continue };
                 let event = match line.event.as_str() {
-                    "open" => MailboxEvent::Open,
+                    "open" => {
+                        healthy = true;
+                        MailboxEvent::Open
+                    }
                     "message" => {
+                        healthy = true;
                         if line.id.is_some() {
                             last_id.clone_from(&line.id);
                         }
@@ -292,5 +307,50 @@ async fn ntfy_subscription(
                 }
             }
         }
+        if healthy && connected_at.elapsed() >= Duration::from_secs(5) {
+            backoff = Duration::from_secs(1);
+        }
+        tokio::select! {
+            () = tx.closed() => return,
+            () = tokio::time::sleep(backoff) => {}
+        }
+        if !healthy || connected_at.elapsed() < Duration::from_secs(5) {
+            backoff = (backoff * 2).min(Duration::from_secs(30));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn ntfy_200_eof_applies_backoff() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+                let _ = stream.flush().await;
+            }
+        });
+
+        let mailbox =
+            Mailbox::Ntfy { client: crate::http_client().unwrap(), base: format!("http://{addr}") };
+        let sub = mailbox.subscribe("test-topic");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        drop(sub);
+        server.abort();
+
+        let count = hits.load(Ordering::SeqCst);
+        assert!((1..=2).contains(&count), "ожидалось 1..=2 запросов за 400 мс, получено {count}");
     }
 }
