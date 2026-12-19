@@ -310,6 +310,11 @@
     const input = $("ch-input");
     if (input) input.value = chState.drafts.get(channelId) || "";
 
+    if (chState.messages.has(channelId)) {
+      renderChannelMessages(true);
+    }
+    showView("channel");
+
     if (chState.activeCall) {
       if (chState.activeCall.channelId !== channelId) {
         chState.activeCall.minimized = true;
@@ -320,11 +325,6 @@
       renderCallUi();
     }
     updateChannelHeaderCallBanner();
-
-    if (chState.messages.has(channelId)) {
-      renderChannelMessages(true);
-    }
-    showView("channel");
 
     try {
       const msgs = await invoke("get_channel_messages", { channelId });
@@ -978,10 +978,12 @@
     };
 
     if (chState.activeChannelId !== started.channelId || $("channel-view").hidden) {
-      // Открываем экран чата сразу, не задерживая запуск звонка ожиданием get_channel_messages.
+      // Открываем экран чата сразу, не задерживая запуск звонка ожиданием refreshChannels/get_channel_messages.
       openChannel(started.channelId, { expandCall: !minimized });
     }
     if (chState.callGen !== expectedGen || chState.activeCall?.callId !== started.callId) return;
+    chState.activeChannelId = started.channelId;
+    showView("channel");
     renderCallUi();
     startCallTimer();
     renderChannelsList();

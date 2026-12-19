@@ -980,3 +980,62 @@ test("ошибка DirectCallHost.start и channel-call-ended во время з
   assert.equal(callsB, 2, "после channel-call-ended во время запуска следующий звонок должен стартовать");
   assert.equal(h2.getEl("ch-call-stage").hidden, false);
 });
+
+test("ответ на звонок в ещё не закэшированном чате сразу и после refreshChannels показывает #ch-call-stage", async () => {
+  let listCalls = 0;
+  let resolveSecondList;
+  const h = createHarness({
+    onInvoke: async (cmd, args) => {
+      if (cmd === "get_profile") {
+        return { userId: "u-ivan", deviceId: "d-pc", name: "Иван", simpleMode: false, backgroundEnabled: true };
+      }
+      if (cmd === "list_channels") {
+        listCalls++;
+        if (listCalls === 1) return [];
+        return new Promise((resolve) => {
+          resolveSecondList = resolve;
+        });
+      }
+      if (cmd === "get_channel_messages") return [];
+      if (cmd === "channels_presence_config") return "{}";
+      if (cmd === "answer_channel_call") {
+        return {
+          callId: args.callId,
+          channelId: args.channelId,
+          channelName: "Бабушка",
+          video: Boolean(args.video),
+          hosting: false,
+          joined: {
+            me: { id: 1, name: "Иван", muted: false, deafened: false, camera: Boolean(args.video) },
+            peers: [{ id: 2, name: "Бабушка", muted: false, deafened: false, camera: false }],
+            eventToken: 1,
+          },
+        };
+      }
+      return undefined;
+    },
+  });
+  await h.flush();
+
+  // Отвечаем через Android action на звонок в канале "ch-new", которого ещё нет в chState.channels.
+  await h.win.onAndroidChannelAction({
+    kind: "answer_call",
+    channelId: "ch-new",
+    callId: 404,
+    video: false,
+  });
+  await h.flush();
+
+  assert.equal(h.getEl("channel-view").hidden, false, "#channel-view должен открыться сразу");
+  assert.equal(h.getEl("ch-call-stage").hidden, false, "#ch-call-stage должен быть виден ещё до завершения refreshChannels");
+  assert.equal(typeof resolveSecondList, "function", "openChannel должен ждать refreshChannels для некэшированного чата");
+
+  resolveSecondList([
+    { id: "ch-new", name: "Бабушка", unread: 0, lastText: null, lastTimeMs: null, activeCall: null },
+  ]);
+  await h.flush();
+
+  assert.equal(h.getEl("channel-view").hidden, false);
+  assert.equal(h.getEl("ch-call-stage").hidden, false, "#ch-call-stage должен оставаться видимым после refreshChannels");
+  assert.equal(h.getEl("ch-head-title").textContent, "Бабушка");
+});
