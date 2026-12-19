@@ -152,6 +152,7 @@ struct ScaleJob {
     src_len: usize,
     dst: *mut u8,
     dst_len: usize,
+    base_row: usize,
     cols: *const (usize, usize, u32),
     cols_len: usize,
     sw: usize,
@@ -162,9 +163,9 @@ struct ScaleJob {
     y_step: u64,
 }
 
-// SAFETY: вызывающий поток удерживает `&src`, `&mut dst` и `&cols` до
-// завершения всех рабочих потоков (гарантировано `WaitGuard`), а каждый
-// поток записывает только свой непересекающийся диапазон строк `dst`.
+// SAFETY: вызывающий поток удерживает `&src`, `&cols` и disjoint-часть `rest`
+// (после `split_at_mut`) до завершения всех рабочих потоков (гарантировано
+// `WaitGuard`), а каждый поток записывает только свой непересекающийся диапазон строк.
 unsafe impl Send for ScaleJob {}
 
 #[derive(Default)]
@@ -254,13 +255,16 @@ impl WorkerPool {
                             let res =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     let row_bytes = job.dw * 4;
-                                    // SAFETY: `WaitGuard` удерживает все буферы живыми до `remaining == 0`,
-                                    // а диапазон строк `[y_start..y_end)` не пересекается с другими потоками.
+                                    // SAFETY: `WaitGuard` удерживает все буферы живыми до `remaining == 0`.
+                                    // `job.dst` указывает только на хвост `rest` после `split_at_mut`,
+                                    // поэтому полоса главного потока и диапазоны `[y_start..y_end)`
+                                    // рабочих потоков полностью не пересекаются.
                                     unsafe {
                                         let src = std::slice::from_raw_parts(job.src, job.src_len);
                                         let cols =
                                             std::slice::from_raw_parts(job.cols, job.cols_len);
-                                        let dst_offset = y_start * row_bytes;
+                                        debug_assert!(y_start >= job.base_row);
+                                        let dst_offset = (y_start - job.base_row) * row_bytes;
                                         let dst_len = (y_end - y_start) * row_bytes;
                                         debug_assert!(dst_offset + dst_len <= job.dst_len);
                                         let dst = std::slice::from_raw_parts_mut(
@@ -300,11 +304,14 @@ impl WorkerPool {
     ) {
         let total_threads = self.workers.len() + 1;
         let rows_per_thread = dh.div_ceil(total_threads);
+        let y_end = rows_per_thread.min(dh);
+        let (dst_band, rest) = dst.split_at_mut(y_end * dw * 4);
         let job = ScaleJob {
             src: src.as_ptr(),
             src_len: src.len(),
-            dst: dst.as_mut_ptr(),
-            dst_len: dst.len(),
+            dst: rest.as_mut_ptr(),
+            dst_len: rest.len(),
+            base_row: y_end,
             cols: cols.as_ptr(),
             cols_len: cols.len(),
             sw,
@@ -321,10 +328,8 @@ impl WorkerPool {
             inner.panicked = false;
             inner.generation = inner.generation.wrapping_add(1);
         }
-        self.state.work_cv.notify_all();
         let wait = WaitGuard(&self.state);
-        let y_end = rows_per_thread.min(dh);
-        let dst_band = &mut dst[..y_end * dw * 4];
+        self.state.work_cv.notify_all();
         scale_rows(src, sw, sh, dst_band, dw, cols, 0, y_end, y_step);
         drop(wait);
         let panicked = self.state.inner.lock().unwrap_or_else(|e| e.into_inner()).panicked;
@@ -540,14 +545,19 @@ impl<T: YUVSource> jpeg_encoder::ImageBuffer for YuvImage<'_, T> {
         buffers[0].extend(y_src.iter().map(|&v| LUMA_LUT[usize::from(v)]));
 
         let cw = w / 2;
-        if self.0.u().is_empty() || self.0.v().is_empty() {
+        let uv_row = row / 2;
+        let u_src = uv_row.checked_mul(su).and_then(|start| self.0.u().get(start..));
+        let v_src = uv_row.checked_mul(sv).and_then(|start| self.0.v().get(start..));
+        let (Some(u_src), Some(v_src)) = (u_src, v_src) else {
+            buffers[1].resize(buffers[1].len() + w, 128);
+            buffers[2].resize(buffers[2].len() + w, 128);
+            return;
+        };
+        if u_src.len() < cw || v_src.len() < cw {
             buffers[1].resize(buffers[1].len() + w, 128);
             buffers[2].resize(buffers[2].len() + w, 128);
             return;
         }
-        let uv_row = row / 2;
-        let u_src = &self.0.u()[uv_row * su..];
-        let v_src = &self.0.v()[uv_row * sv..];
         for &u in &u_src[..cw] {
             let c = CHROMA_LUT[usize::from(u)];
             buffers[1].push(c);
@@ -567,6 +577,27 @@ impl<T: YUVSource> jpeg_encoder::ImageBuffer for YuvImage<'_, T> {
     }
 }
 
+fn validate_yuv_planes(yuv: &impl YUVSource) -> anyhow::Result<(usize, usize)> {
+    let (w, h) = yuv.dimensions();
+    anyhow::ensure!(
+        (1..=4096).contains(&w) && (1..=4096).contains(&h),
+        "недопустимый размер видеокадра: {w}×{h}"
+    );
+    let (sy, su, sv) = yuv.strides();
+    let (cw, ch) = (w / 2, h.div_ceil(2));
+    let y_need = (h - 1).checked_mul(sy).and_then(|o| o.checked_add(w));
+    let u_need = (ch - 1).checked_mul(su).and_then(|o| o.checked_add(cw));
+    let v_need = (ch - 1).checked_mul(sv).and_then(|o| o.checked_add(cw));
+    anyhow::ensure!(
+        y_need.is_some_and(|n| n <= yuv.y().len())
+            && (cw == 0
+                || (u_need.is_some_and(|n| n <= yuv.u().len())
+                    && v_need.is_some_and(|n| n <= yuv.v().len()))),
+        "неверный размер плоскостей декодированного кадра"
+    );
+    Ok((w, h))
+}
+
 impl H264Decoder {
     pub fn new() -> anyhow::Result<Self> {
         Ok(Self {
@@ -581,24 +612,7 @@ impl H264Decoder {
         else {
             return Ok(None);
         };
-        let (w, h) = yuv.dimensions();
-        anyhow::ensure!(
-            (1..=4096).contains(&w) && (1..=4096).contains(&h),
-            "недопустимый размер видеокадра: {w}×{h}"
-        );
-        let (sy, su, sv) = yuv.strides();
-        let (cw, ch) = (w / 2, h / 2);
-        let y_need = (h - 1).checked_mul(sy).and_then(|o| o.checked_add(w));
-        let u_need =
-            ch.checked_sub(1).and_then(|r| r.checked_mul(su)).and_then(|o| o.checked_add(cw));
-        let v_need =
-            ch.checked_sub(1).and_then(|r| r.checked_mul(sv)).and_then(|o| o.checked_add(cw));
-        anyhow::ensure!(
-            y_need.is_some_and(|n| n <= yuv.y().len())
-                && (ch == 0 || u_need.is_some_and(|n| n <= yuv.u().len()))
-                && (ch == 0 || v_need.is_some_and(|n| n <= yuv.v().len())),
-            "неверный размер плоскостей декодированного кадра"
-        );
+        let (w, h) = validate_yuv_planes(&yuv)?;
         let mut jpeg = Vec::with_capacity(w * h / 4);
         jpeg_encoder::Encoder::new(&mut jpeg, JPEG_QUALITY)
             .encode_image(YuvImage(&yuv, w as u16, h as u16))
@@ -662,26 +676,111 @@ mod tests {
     #[test]
     fn scaler_reuses_buffer_and_persistent_pool() {
         let (sw, sh, dw, dh) = (960u32, 540u32, 800u32, 450u32);
-        let src = Image {
-            width: sw,
-            height: sh,
-            format: PixelFormat::Bgra,
-            rgba: [40, 80, 120, 123].repeat((sw * sh) as usize),
-        };
+        let mut rgba = Vec::with_capacity((sw * sh * 4) as usize);
+        for y in 0..sh {
+            for x in 0..sw {
+                rgba.extend_from_slice(&[
+                    (x * 255 / sw) as u8,
+                    (y * 255 / sh) as u8,
+                    ((x ^ y) % 256) as u8,
+                    123,
+                ]);
+            }
+        }
+        let src = Image { width: sw, height: sh, format: PixelFormat::Bgra, rgba };
+
+        // Эталонный однопоточный расчёт по всем строкам.
+        let x_step = ((sw as u64) << 16) / dw as u64;
+        let y_step = ((sh as u64) << 16) / dh as u64;
+        let cols: Vec<(usize, usize, u32)> = (0..dw as usize)
+            .map(|x| {
+                let fx = x as u64 * x_step;
+                let x0 = ((fx >> 16) as usize).min(sw as usize - 1);
+                (x0, (x0 + 1).min(sw as usize - 1), ((fx & 0xffff) >> 8) as u32)
+            })
+            .collect();
+        let mut expected = vec![0u8; (dw * dh * 4) as usize];
+        scale_rows(
+            &src.rgba,
+            sw as usize,
+            sh as usize,
+            &mut expected,
+            dw as usize,
+            &cols,
+            0,
+            dh as usize,
+            y_step,
+        );
+
         let mut scaler = Scaler::new();
         let ptr1 = {
             let out = scaler.scale(&src, dw, dh);
             assert_eq!((out.width, out.height, out.format), (dw, dh, PixelFormat::Bgra));
-            assert_eq!(&out.rgba[..4], &[40, 80, 120, 255]);
-            assert_eq!(&out.rgba[out.rgba.len() - 4..], &[40, 80, 120, 255]);
+            assert_eq!(out.rgba, expected, "полосы рабочих потоков не совпали с эталоном");
             out.rgba.as_ptr()
         };
         let ptr2 = {
             let out = scaler.scale(&src, dw, dh);
-            assert_eq!(&out.rgba[..4], &[40, 80, 120, 255]);
+            assert_eq!(out.rgba, expected, "повторный запуск пула дал другой результат");
             out.rgba.as_ptr()
         };
         assert_eq!(ptr1, ptr2, "буфер должен переиспользоваться без переаллокации");
+    }
+
+    #[test]
+    fn yuv_bounds_reject_odd_height_and_short_chroma_planes() {
+        use jpeg_encoder::ImageBuffer;
+
+        struct RawYuv<'a> {
+            dims: (usize, usize),
+            strides: (usize, usize, usize),
+            y: &'a [u8],
+            u: &'a [u8],
+            v: &'a [u8],
+        }
+        impl YUVSource for RawYuv<'_> {
+            fn dimensions(&self) -> (usize, usize) {
+                self.dims
+            }
+            fn strides(&self) -> (usize, usize, usize) {
+                self.strides
+            }
+            fn y(&self) -> &[u8] {
+                self.y
+            }
+            fn u(&self) -> &[u8] {
+                self.u
+            }
+            fn v(&self) -> &[u8] {
+                self.v
+            }
+        }
+
+        // h=3 требует h.div_ceil(2) = 2 строки цветности; 1 строка отклоняется.
+        let short_odd =
+            RawYuv { dims: (4, 3), strides: (4, 2, 2), y: &[120; 12], u: &[128; 2], v: &[128; 2] };
+        assert!(validate_yuv_planes(&short_odd).is_err());
+
+        // Защитная ветка fill_buffers не должна паниковать даже при обходе validate_yuv_planes.
+        let mut buffers = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        YuvImage(&short_odd, 4, 3).fill_buffers(2, &mut buffers);
+        assert_eq!(buffers[1], vec![128; 4]);
+        assert_eq!(buffers[2], vec![128; 4]);
+
+        let valid_odd =
+            RawYuv { dims: (4, 3), strides: (4, 2, 2), y: &[120; 12], u: &[128; 4], v: &[128; 4] };
+        assert_eq!(validate_yuv_planes(&valid_odd).unwrap(), (4, 3));
+
+        // h=1, w=2: пустая или усечённая плоскость U/V отклоняется.
+        let empty_uv = RawYuv { dims: (2, 1), strides: (2, 1, 1), y: &[16; 2], u: &[], v: &[] };
+        assert!(validate_yuv_planes(&empty_uv).is_err());
+        let short_v = RawYuv { dims: (2, 1), strides: (2, 1, 1), y: &[16; 2], u: &[128], v: &[] };
+        assert!(validate_yuv_planes(&short_v).is_err());
+        let valid_1row =
+            RawYuv { dims: (2, 1), strides: (2, 1, 1), y: &[16; 2], u: &[128], v: &[128] };
+        assert_eq!(validate_yuv_planes(&valid_1row).unwrap(), (2, 1));
+        let unit = RawYuv { dims: (1, 1), strides: (1, 0, 0), y: &[16], u: &[], v: &[] };
+        assert_eq!(validate_yuv_planes(&unit).unwrap(), (1, 1));
     }
 
     #[test]

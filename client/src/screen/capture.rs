@@ -155,7 +155,7 @@ mod platform {
                 .into_iter()
                 .find(|w| w.id().ok() == Some(id))
                 .context("окно не найдено — возможно, его закрыли")?;
-            return Ok(Box::new(WindowGdi { window, previous: Vec::new(), prev_size: (0, 0) }));
+            return Ok(Box::new(WindowGdi { window, dedup: FrameDedup::default() }));
         }
         anyhow::bail!("неизвестный источник {id}")
     }
@@ -223,10 +223,34 @@ mod platform {
         }
     }
 
-    struct WindowGdi {
-        window: Window,
+    #[derive(Default)]
+    struct FrameDedup {
         previous: Vec<u8>,
         prev_size: (u32, u32),
+    }
+
+    impl FrameDedup {
+        fn accept(&mut self, frame: Image) -> Option<Image> {
+            if !frame.is_valid() {
+                return None;
+            }
+            if self.prev_size == (frame.width, frame.height) && self.previous == frame.rgba {
+                return None;
+            }
+            self.prev_size = (frame.width, frame.height);
+            self.previous.clone_from(&frame.rgba);
+            Some(frame)
+        }
+
+        fn clear(&mut self) {
+            self.previous.clear();
+            self.prev_size = (0, 0);
+        }
+    }
+
+    struct WindowGdi {
+        window: Window,
+        dedup: FrameDedup,
     }
 
     impl FrameSource for WindowGdi {
@@ -247,15 +271,28 @@ mod platform {
             };
             let (width, height) = image.dimensions();
             let frame = Image { width, height, format: PixelFormat::Rgba, rgba: image.into_raw() };
-            if !frame.is_valid() {
-                return Ok(None);
-            }
-            if self.prev_size == (width, height) && self.previous == frame.rgba {
-                return Ok(None);
-            }
-            self.prev_size = (width, height);
-            self.previous.clone_from(&frame.rgba);
-            Ok(Some(frame))
+            Ok(self.dedup.accept(frame))
+        }
+
+        fn pause(&mut self) {
+            // Sharer сбрасывает кодер на паузе, поэтому статичное окно
+            // должно отдать первый кадр вернувшемуся зрителю.
+            self.dedup.clear();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn window_gdi_pause_clears_dedup_state() {
+            let mut dedup = FrameDedup::default();
+            let frame = Image { width: 2, height: 2, format: PixelFormat::Rgba, rgba: vec![7; 16] };
+            assert!(dedup.accept(frame.clone()).is_some());
+            assert!(dedup.accept(frame.clone()).is_none());
+            dedup.clear();
+            assert!(dedup.accept(frame).is_some());
         }
     }
 }
