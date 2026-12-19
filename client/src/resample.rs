@@ -33,11 +33,17 @@ impl Biquad {
 
     #[inline]
     fn process(&mut self, sample: f32) -> f32 {
-        let x = f64::from(sample);
+        let x = if sample.is_finite() { f64::from(sample) } else { 0.0 };
         let y = self.b0 * x + self.z1;
         self.z1 = self.b1 * x - self.a1 * y + self.z2;
         self.z2 = self.b2 * x - self.a2 * y;
-        y as f32
+        let out = y as f32;
+        if !out.is_finite() || !self.z1.is_finite() || !self.z2.is_finite() {
+            self.z1 = 0.0;
+            self.z2 = 0.0;
+            return 0.0;
+        }
+        out
     }
 }
 
@@ -85,6 +91,7 @@ impl Resampler {
     /// (0, 1 или несколько раз). Не выделяет память — можно звать из аудиопотока.
     #[inline]
     pub fn push(&mut self, sample: f32, mut out: impl FnMut(f32)) {
+        let sample = if sample.is_finite() { sample } else { 0.0 };
         if self.rates.0 == 0 || self.rates.1 == 0 || self.rates.0 == self.rates.1 {
             out(sample);
             return;
@@ -93,6 +100,10 @@ impl Resampler {
             Some(filter) => filter.process(sample),
             None => sample,
         };
+        let sample = if sample.is_finite() { sample } else { 0.0 };
+        if !self.prev.is_finite() {
+            self.prev = 0.0;
+        }
         while self.pos < 1.0 {
             out(self.prev + (sample - self.prev) * self.pos as f32);
             self.pos += self.step;
@@ -188,5 +199,25 @@ mod tests {
             attenuation_db >= 15.0,
             "12 kHz attenuated only {attenuation_db:.1} dB (raw={raw_rms:.4}, filtered={filt_rms:.4})"
         );
+    }
+
+    #[test]
+    fn non_finite_sample_does_not_latch_downsampling_biquad() {
+        let mut r = Resampler::new(96_000, 48_000);
+        let mut out = Vec::new();
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+            r.push(bad, |s| out.push(s));
+        }
+        assert!(out.iter().all(|s| s.is_finite()), "non-finite output on bad inputs: {out:?}");
+
+        out.clear();
+        for i in 0..960 {
+            let s = 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / 96_000.0).sin();
+            r.push(s, |y| out.push(y));
+        }
+        assert!(!out.is_empty());
+        assert!(out.iter().all(|s| s.is_finite()), "biquad latched non-finite state");
+        let peak = out[100..].iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak > 0.2, "signal did not recover after non-finite sample: peak={peak}");
     }
 }
