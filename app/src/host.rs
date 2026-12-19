@@ -313,14 +313,12 @@ impl HostedServer {
         }
     }
 
-    #[allow(dead_code)]
     pub fn subscribe_internet(&self) -> Option<tokio::sync::watch::Receiver<()>> {
         let internet = self.internet.as_ref()?;
         internet.active.lock().unwrap().as_ref().map(HostRendezvous::subscribe_changes)
     }
 
     /// Ждёт, пока STUN или UPnP определят внешний адрес (или истечёт `timeout`).
-    #[allow(dead_code)]
     pub async fn wait_internet_ready(&self, timeout: Duration) -> InternetStatus {
         let mut rx = self.subscribe_internet();
         let deadline = tokio::time::Instant::now() + timeout;

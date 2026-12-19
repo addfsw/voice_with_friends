@@ -1,14 +1,12 @@
-//! Приватные каналы (чаты и видеозвонки) без отдельных серверов.
+//! Приватные личные чаты (1-на-1) и видеозвонки без отдельных серверов.
 //!
-//! У каждого канала есть локальная история переписки (`channels/<id>.jsonl`),
+//! У каждого чата есть локальная история переписки (`channels/<id>.jsonl`),
 //! общий 32-байтный секрет и зашифрованный обмен через `vwf_nat::channel`.
 //! Доставка квитанций (`Ack`) группируется раз в 3 секунды, чтобы не тратить
 //! дневной лимит `ntfy.sh`.
 
-use std::collections::{HashMap, HashSet};
-use std::fs::OpenOptions;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -29,11 +27,14 @@ use crate::profile::{Profile, ProfileStore};
 use crate::{AppState, CallParams, CmdResult, Joined, err};
 
 const MAX_MEMORY_MESSAGES: usize = 500;
+const MAX_SEEN_IDS: usize = MAX_MEMORY_MESSAGES * 2;
 const RECENT_WINDOW: Duration = Duration::from_secs(12 * 3600);
 const ACK_FLUSH_INTERVAL: Duration = Duration::from_secs(3);
 const SYNC_REPLY_COOLDOWN: Duration = Duration::from_secs(15);
 const OFFER_TTL_MS: u64 = 90_000;
+const ACTIVE_CALL_TTL_MS: u64 = 120_000;
 const MAX_SYNC_REPLY_MESSAGES: usize = 60;
+const BEST_EFFORT_PUBLISH_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,11 +43,11 @@ pub struct StoredChannel {
     pub name: String,
     pub secret: ChannelSecret,
     #[serde(default)]
-    pub group: bool,
-    #[serde(default)]
     pub unread: u32,
     #[serde(default)]
     pub last_sync_ms: u64,
+    #[serde(default)]
+    pub needs_sync: bool,
     #[serde(default)]
     pub created_ms: u64,
 }
@@ -87,7 +88,6 @@ pub struct ActiveChannelCall {
 pub struct ChannelSummary {
     pub id: String,
     pub name: String,
-    pub group: bool,
     pub unread: u32,
     pub last_text: Option<String>,
     pub last_time_ms: Option<u64>,
@@ -107,7 +107,7 @@ pub struct ChannelInvitePayload {
 #[serde(rename_all = "camelCase")]
 pub struct DeviceSyncPayload {
     pub code: String,
-    pub qr_svg: String,
+    pub qr_svg: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -138,38 +138,52 @@ pub struct ChannelCallStarted {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct AckEvent {
-    channel_id: String,
-    ids: Vec<u64>,
+pub struct AckEvent {
+    pub channel_id: String,
+    pub ids: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SyncedEvent {
-    channel_id: String,
-    added: usize,
+pub struct SyncedEvent {
+    pub channel_id: String,
+    pub added: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct HostSwitchEvent {
-    channel_id: String,
-    call_id: u64,
-    host_invite: String,
+pub struct HostSwitchEvent {
+    pub channel_id: String,
+    pub call_id: u64,
+    pub host_invite: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct CallEndedEvent {
-    channel_id: String,
-    call_id: u64,
-    reason: String,
+pub struct CallEndedEvent {
+    pub channel_id: String,
+    pub call_id: u64,
+    pub reason: String,
+}
+
+/// Типизированные события каналов для прямой отправки в Tauri IPC без двойной сериализации JSON.
+#[derive(Debug, Clone)]
+pub enum ChannelEventMsg {
+    Message(StoredMessage),
+    Ack(AckEvent),
+    Synced(SyncedEvent),
+    CallIncoming(ActiveChannelCall),
+    CallHostSwitch(HostSwitchEvent),
+    CallGlareJoin(ActiveChannelCall),
+    CallAnsweredElsewhere(CallEndedEvent),
+    CallEnded(CallEndedEvent),
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PresenceConfig<'a> {
     user_id: &'a str,
+    device_id: &'a str,
     signal_url: String,
     channels: Vec<PresenceChannel<'a>>,
 }
@@ -212,7 +226,7 @@ impl BgTask {
     }
 }
 
-type EventSink = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
+type EventSink = Arc<dyn Fn(ChannelEventMsg) + Send + Sync>;
 type IncomingCallHook = Arc<dyn Fn() + Send + Sync>;
 
 struct InnerState {
@@ -221,8 +235,10 @@ struct InnerState {
     channels: Vec<StoredChannel>,
     messages: HashMap<String, Vec<StoredMessage>>,
     seen_ids: HashMap<String, HashSet<u64>>,
+    seen_order: HashMap<String, VecDeque<u64>>,
     pending_acks: HashMap<String, Vec<u64>>,
     active_calls: HashMap<String, ActiveChannelCall>,
+    outgoing_call: Option<(String, u64)>,
     last_sync_reply: HashMap<String, Instant>,
     running: bool,
     tasks: HashMap<String, BgTask>,
@@ -243,11 +259,19 @@ impl ChannelManager {
         let channels = load_channels(&data_dir);
         let mut messages = HashMap::new();
         let mut seen_ids = HashMap::new();
+        let mut seen_order = HashMap::new();
         for ch in &channels {
             let msgs = load_messages(&data_dir, &ch.id);
-            let ids = msgs.iter().map(|m| m.id).collect();
+            let mut ids = HashSet::with_capacity(msgs.len());
+            let mut order = VecDeque::with_capacity(msgs.len());
+            for m in &msgs {
+                if ids.insert(m.id) {
+                    order.push_back(m.id);
+                }
+            }
             messages.insert(ch.id.clone(), msgs);
             seen_ids.insert(ch.id.clone(), ids);
+            seen_order.insert(ch.id.clone(), order);
         }
         Self {
             mailbox,
@@ -259,8 +283,10 @@ impl ChannelManager {
                 channels,
                 messages,
                 seen_ids,
+                seen_order,
                 pending_acks: HashMap::new(),
                 active_calls: HashMap::new(),
+                outgoing_call: None,
                 last_sync_reply: HashMap::new(),
                 running: false,
                 tasks: HashMap::new(),
@@ -269,7 +295,7 @@ impl ChannelManager {
         }
     }
 
-    pub fn set_event_sink(&self, f: impl Fn(&str, serde_json::Value) + Send + Sync + 'static) {
+    pub fn set_event_sink(&self, f: impl Fn(ChannelEventMsg) + Send + Sync + 'static) {
         *self.event_sink.lock().unwrap() = Some(Arc::new(f));
     }
 
@@ -321,6 +347,8 @@ impl ChannelManager {
     pub async fn end_active_calls_best_effort(&self) {
         let outgoing: Vec<(ChannelSecret, ChannelEnvelope)> = {
             let mut inner = self.inner.lock().unwrap();
+            prune_expired_calls(&mut inner, now_ms());
+            inner.outgoing_call = None;
             let profile = inner.profile.get();
             let active: Vec<(String, u64)> =
                 inner.active_calls.drain().map(|(cid, call)| (cid, call.call_id)).collect();
@@ -342,7 +370,7 @@ impl ChannelManager {
         };
         for (secret, env) in outgoing {
             let _ = tokio::time::timeout(
-                Duration::from_secs(2),
+                BEST_EFFORT_PUBLISH_TIMEOUT,
                 publish_envelope(&self.mailbox, &secret, &env),
             )
             .await;
@@ -362,11 +390,10 @@ impl ChannelManager {
         inner.tasks.insert(id, handle);
     }
 
-    fn emit<S: Serialize>(&self, event: &str, payload: S) {
-        let Ok(value) = serde_json::to_value(payload) else { return };
+    fn emit(&self, event: ChannelEventMsg) {
         let sink = self.event_sink.lock().unwrap().clone();
         if let Some(sink) = sink {
-            sink(event, value);
+            sink(event);
         }
     }
 
@@ -395,7 +422,8 @@ impl ChannelManager {
     }
 
     pub fn list_summaries(&self) -> Vec<ChannelSummary> {
-        let inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
+        prune_expired_calls(&mut inner, now_ms());
         inner.channels.iter().map(|ch| summary_from(&inner, ch)).collect()
     }
 
@@ -405,12 +433,16 @@ impl ChannelManager {
 
     pub fn mark_read(&self, channel_id: &str) -> anyhow::Result<()> {
         let mut inner = self.inner.lock().unwrap();
-        let Some(ch) = inner.channels.iter_mut().find(|c| c.id == channel_id) else {
+        let Some(ch_idx) = inner.channels.iter().position(|c| c.id == channel_id) else {
             anyhow::bail!("канал не найден");
         };
-        if ch.unread != 0 {
-            ch.unread = 0;
-            save_channels(&inner.data_dir, &inner.channels)?;
+        let prev = inner.channels[ch_idx].unread;
+        if prev != 0 {
+            inner.channels[ch_idx].unread = 0;
+            if let Err(e) = save_channels(&inner.data_dir, &inner.channels) {
+                inner.channels[ch_idx].unread = prev;
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -418,7 +450,6 @@ impl ChannelManager {
     pub fn create_channel(
         self: &Arc<Self>,
         name: &str,
-        group: bool,
         simple: bool,
     ) -> anyhow::Result<ChannelInvitePayload> {
         let name = clean_channel_name(name)?;
@@ -428,24 +459,29 @@ impl ChannelManager {
             id: id.clone(),
             name: name.clone(),
             secret: secret.clone(),
-            group,
             unread: 0,
             last_sync_ms: 0,
+            needs_sync: false,
             created_ms: now_ms(),
         };
         let (summary, inviter) = {
             let mut inner = self.inner.lock().unwrap();
+            prune_expired_calls(&mut inner, now_ms());
             if !inner.channels.iter().any(|c| c.id == id) {
-                inner.channels.push(channel.clone());
+                let mut next = inner.channels.clone();
+                next.push(channel.clone());
+                save_channels(&inner.data_dir, &next)?;
+                inner.channels = next;
                 inner.messages.entry(id.clone()).or_default();
                 inner.seen_ids.entry(id.clone()).or_default();
-                save_channels(&inner.data_dir, &inner.channels)?;
+                inner.seen_order.entry(id.clone()).or_default();
             }
             (summary_from(&inner, &channel), inner.profile.get().name)
         };
         self.spawn_subscription(id, secret.clone());
 
-        let invite = ChannelInvite { v: ENVELOPE_VERSION, name, secret, simple, group, inviter };
+        let invite =
+            ChannelInvite { v: ENVELOPE_VERSION, name, secret, simple, group: false, inviter };
         let invite_code = invite.encode();
         let deep_link = invite.deep_link();
         let qr_svg = crate::qr::render_svg(&invite_code)?;
@@ -458,7 +494,8 @@ impl ChannelManager {
         simple: bool,
     ) -> anyhow::Result<ChannelInvitePayload> {
         let (summary, invite) = {
-            let inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap();
+            prune_expired_calls(&mut inner, now_ms());
             let ch =
                 inner.channels.iter().find(|c| c.id == channel_id).context("канал не найден")?;
             let invite = ChannelInvite {
@@ -466,7 +503,7 @@ impl ChannelManager {
                 name: ch.name.clone(),
                 secret: ch.secret.clone(),
                 simple,
-                group: ch.group,
+                group: false,
                 inviter: inner.profile.get().name,
             };
             (summary_from(&inner, ch), invite)
@@ -491,13 +528,13 @@ impl ChannelManager {
                     .map(|c| SyncedChannel {
                         name: c.name.clone(),
                         secret: c.secret.clone(),
-                        group: c.group,
+                        group: false,
                     })
                     .collect(),
             }
         };
         let code = invite.encode();
-        let qr_svg = crate::qr::render_svg(&code)?;
+        let qr_svg = crate::qr::render_svg_optional(&code);
         Ok(DeviceSyncPayload { code, qr_svg })
     }
 
@@ -508,21 +545,25 @@ impl ChannelManager {
 
         let (summary, simple_mode, needs_wizard, is_new) = {
             let mut inner = self.inner.lock().unwrap();
+            prune_expired_calls(&mut inner, now_ms());
             let is_new = !inner.channels.iter().any(|c| c.id == id);
             if is_new {
                 let channel = StoredChannel {
                     id: id.clone(),
                     name: display_name,
                     secret: invite.secret.clone(),
-                    group: invite.group,
                     unread: 0,
                     last_sync_ms: 0,
+                    needs_sync: true,
                     created_ms: now_ms(),
                 };
-                inner.channels.push(channel);
+                let mut next = inner.channels.clone();
+                next.push(channel);
+                save_channels(&inner.data_dir, &next)?;
+                inner.channels = next;
                 inner.messages.entry(id.clone()).or_default();
                 inner.seen_ids.entry(id.clone()).or_default();
-                save_channels(&inner.data_dir, &inner.channels)?;
+                inner.seen_order.entry(id.clone()).or_default();
             }
             let was_simple = inner.profile.get().simple_mode;
             let profile = if invite.simple && !was_simple {
@@ -547,28 +588,33 @@ impl ChannelManager {
             let profile = inner
                 .profile
                 .update(|p| p.adopt_user(invite.user_id.clone(), invite.name.clone()))?;
+            let mut next = inner.channels.clone();
             let mut added = 0usize;
             let mut to_spawn = Vec::new();
             for item in invite.channels {
                 let id = item.secret.channel_id();
-                if !inner.channels.iter().any(|c| c.id == id) {
-                    inner.channels.push(StoredChannel {
+                if !next.iter().any(|c| c.id == id) {
+                    next.push(StoredChannel {
                         id: id.clone(),
                         name: item.name,
                         secret: item.secret.clone(),
-                        group: item.group,
                         unread: 0,
                         last_sync_ms: 0,
+                        needs_sync: true,
                         created_ms: now_ms(),
                     });
-                    inner.messages.entry(id.clone()).or_default();
-                    inner.seen_ids.entry(id.clone()).or_default();
                     to_spawn.push((id, item.secret));
                     added += 1;
                 }
             }
             if added > 0 {
-                save_channels(&inner.data_dir, &inner.channels)?;
+                save_channels(&inner.data_dir, &next)?;
+                inner.channels = next;
+                for (id, _) in &to_spawn {
+                    inner.messages.entry(id.clone()).or_default();
+                    inner.seen_ids.entry(id.clone()).or_default();
+                    inner.seen_order.entry(id.clone()).or_default();
+                }
             }
             (profile, added, to_spawn)
         };
@@ -581,26 +627,34 @@ impl ChannelManager {
 
     pub fn delete_channel(&self, channel_id: &str) -> anyhow::Result<()> {
         let mut inner = self.inner.lock().unwrap();
-        let before = inner.channels.len();
-        inner.channels.retain(|c| c.id != channel_id);
-        anyhow::ensure!(inner.channels.len() < before, "канал не найден");
+        let Some(pos) = inner.channels.iter().position(|c| c.id == channel_id) else {
+            anyhow::bail!("канал не найден");
+        };
+        let mut next = inner.channels.clone();
+        next.remove(pos);
+        save_channels(&inner.data_dir, &next)?;
+        inner.channels = next;
         inner.messages.remove(channel_id);
         inner.seen_ids.remove(channel_id);
+        inner.seen_order.remove(channel_id);
         inner.pending_acks.remove(channel_id);
         inner.active_calls.remove(channel_id);
+        if inner.outgoing_call.as_ref().is_some_and(|(cid, _)| cid == channel_id) {
+            inner.outgoing_call = None;
+        }
         inner.last_sync_reply.remove(channel_id);
         if let Some(task) = inner.tasks.remove(channel_id) {
             task.abort();
         }
         let _ = std::fs::remove_file(messages_file(&inner.data_dir, channel_id));
-        save_channels(&inner.data_dir, &inner.channels)
+        Ok(())
     }
 
-    pub async fn send_message(
+    fn prepare_message(
         &self,
         channel_id: &str,
         text: &str,
-    ) -> anyhow::Result<StoredMessage> {
+    ) -> anyhow::Result<(ChannelSecret, ChannelEnvelope, StoredMessage)> {
         let text = text.trim();
         anyhow::ensure!(!text.is_empty(), "сообщение не может быть пустым");
         anyhow::ensure!(
@@ -608,43 +662,55 @@ impl ChannelManager {
             "сообщение слишком длинное (максимум {MAX_TEXT_CHARS} символов)"
         );
 
-        let (secret, env, stored) = {
-            let mut inner = self.inner.lock().unwrap();
-            let secret = inner
-                .channels
-                .iter()
-                .find(|c| c.id == channel_id)
-                .context("канал не найден")?
-                .secret
-                .clone();
-            let profile = inner.profile.get();
-            let sender_name =
-                if profile.name.is_empty() { "Я".to_string() } else { profile.name.clone() };
-            let time_ms = now_ms();
-            let env = ChannelEnvelope::new(
-                profile.user_id,
-                profile.device_id,
-                sender_name,
-                profile.device_label,
-                time_ms,
-                ChannelPayload::Text { text: text.to_string() },
-            );
-            let stored = StoredMessage {
-                id: env.id,
-                channel_id: channel_id.to_string(),
-                sender_id: env.sender_id.clone(),
-                device_id: env.device_id.clone(),
-                sender_name: env.sender_name.clone(),
-                device_label: env.device_label.clone(),
-                time_ms,
-                text: text.to_string(),
-                status: "sent".to_string(),
-            };
-            push_message_locked(&mut inner, channel_id, stored.clone(), false)?;
-            (secret, env, stored)
+        let inner = self.inner.lock().unwrap();
+        let secret = inner
+            .channels
+            .iter()
+            .find(|c| c.id == channel_id)
+            .context("канал не найден")?
+            .secret
+            .clone();
+        let profile = inner.profile.get();
+        let sender_name =
+            if profile.name.is_empty() { "Я".to_string() } else { profile.name.clone() };
+        let time_ms = now_ms();
+        let env = ChannelEnvelope::new(
+            profile.user_id,
+            profile.device_id,
+            sender_name,
+            profile.device_label,
+            time_ms,
+            ChannelPayload::Text { text: text.to_string() },
+        );
+        let stored = StoredMessage {
+            id: env.id,
+            channel_id: channel_id.to_string(),
+            sender_id: env.sender_id.clone(),
+            device_id: env.device_id.clone(),
+            sender_name: env.sender_name.clone(),
+            device_label: env.device_label.clone(),
+            time_ms,
+            text: text.to_string(),
+            status: "sent".to_string(),
         };
+        Ok((secret, env, stored))
+    }
 
+    fn commit_sent_message(&self, channel_id: &str, stored: StoredMessage) -> anyhow::Result<()> {
+        let mut inner = self.inner.lock().unwrap();
+        push_message_locked(&mut inner, channel_id, stored, false)?;
+        Ok(())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub async fn send_message(
+        &self,
+        channel_id: &str,
+        text: &str,
+    ) -> anyhow::Result<StoredMessage> {
+        let (secret, env, stored) = self.prepare_message(channel_id, text)?;
         publish_envelope(&self.mailbox, &secret, &env).await?;
+        self.commit_sent_message(channel_id, stored.clone())?;
         Ok(stored)
     }
 
@@ -658,11 +724,32 @@ impl ChannelManager {
     }
 
     pub fn active_call(&self, channel_id: &str) -> Option<ActiveChannelCall> {
-        self.inner.lock().unwrap().active_calls.get(channel_id).cloned()
+        let mut inner = self.inner.lock().unwrap();
+        prune_expired_calls(&mut inner, now_ms());
+        inner.active_calls.get(channel_id).cloned()
     }
 
     pub fn set_active_call(&self, call: ActiveChannelCall) {
-        self.inner.lock().unwrap().active_calls.insert(call.channel_id.clone(), call);
+        let mut inner = self.inner.lock().unwrap();
+        prune_expired_calls(&mut inner, now_ms());
+        inner.active_calls.insert(call.channel_id.clone(), call);
+    }
+
+    pub fn set_outgoing_call(&self, channel_id: String, call_id: u64) {
+        self.inner.lock().unwrap().outgoing_call = Some((channel_id, call_id));
+    }
+
+    pub fn mark_call_answered(&self, channel_id: &str, call_id: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(active) =
+            inner.active_calls.get_mut(channel_id).filter(|c| c.call_id == call_id)
+        {
+            active.answered = true;
+        }
+        if inner.outgoing_call.as_ref().is_some_and(|(cid, id)| cid == channel_id && *id == call_id)
+        {
+            inner.outgoing_call = None;
+        }
     }
 
     pub fn clear_active_call(&self, channel_id: &str, call_id: Option<u64>) {
@@ -674,6 +761,14 @@ impl ChannelManager {
         };
         if should_remove {
             inner.active_calls.remove(channel_id);
+        }
+        let clear_outgoing = match (inner.outgoing_call.as_ref(), call_id) {
+            (Some((cid, id)), Some(target)) => cid == channel_id && *id == target,
+            (Some((cid, _)), None) => cid == channel_id,
+            (None, _) => false,
+        };
+        if clear_outgoing {
+            inner.outgoing_call = None;
         }
     }
 
@@ -696,6 +791,7 @@ impl ChannelManager {
             .collect();
         let config = PresenceConfig {
             user_id: &profile.user_id,
+            device_id: &profile.device_id,
             signal_url: signal_url.trim_end_matches('/').to_string(),
             channels,
         };
@@ -739,7 +835,7 @@ impl ChannelManager {
                     }
                 };
                 if let Some(msg) = outcome {
-                    self.emit("channel-message", msg);
+                    self.emit(ChannelEventMsg::Message(msg));
                 }
             }
             ChannelPayload::Ack { ids } => {
@@ -748,10 +844,10 @@ impl ChannelManager {
                     mark_delivered_locked(&mut inner, channel_id, &ids)
                 };
                 if !updated_ids.is_empty() {
-                    self.emit(
-                        "channel-ack",
-                        AckEvent { channel_id: channel_id.to_string(), ids: updated_ids },
-                    );
+                    self.emit(ChannelEventMsg::Ack(AckEvent {
+                        channel_id: channel_id.to_string(),
+                        ids: updated_ids,
+                    }));
                 }
             }
             ChannelPayload::SyncReq { since_ms } => {
@@ -813,14 +909,17 @@ impl ChannelManager {
                     (secret, template, msgs)
                 };
                 let (secret, template, msgs) = plan;
-                if let Ok(batches) = pack_sync_batches(&secret, &template, &msgs) {
-                    for batch in batches {
-                        if let Err(e) = publish_envelope(&self.mailbox, &secret, &batch).await {
-                            debug!("не удалось отправить пакет синхронизации: {e:#}");
-                            break;
+                let mailbox = self.mailbox.clone();
+                tokio::spawn(async move {
+                    if let Ok(batches) = pack_sync_batches(&secret, &template, &msgs) {
+                        for batch in batches {
+                            if let Err(e) = publish_envelope(&mailbox, &secret, &batch).await {
+                                debug!("не удалось отправить пакет синхронизации: {e:#}");
+                                break;
+                            }
                         }
                     }
-                }
+                });
             }
             ChannelPayload::SyncBatch { messages } => {
                 let added = {
@@ -828,20 +927,27 @@ impl ChannelManager {
                     merge_sync_batch_locked(&mut inner, channel_id, messages)
                 };
                 if added > 0 {
-                    self.emit(
-                        "channel-synced",
-                        SyncedEvent { channel_id: channel_id.to_string(), added },
-                    );
+                    self.emit(ChannelEventMsg::Synced(SyncedEvent {
+                        channel_id: channel_id.to_string(),
+                        added,
+                    }));
                 }
             }
             ChannelPayload::CallOffer { call_id, video, host_invite, symmetric_nat, on_wifi } => {
-                if now_ms().saturating_sub(env.time_ms) > OFFER_TTL_MS {
+                let now = now_ms();
+                if now.saturating_sub(env.time_ms) > OFFER_TTL_MS {
                     return;
                 }
-                let offer = {
+                enum OfferOutcome {
+                    Ignore,
+                    Incoming(ActiveChannelCall),
+                    GlareJoin(ActiveChannelCall),
+                }
+                let outcome = {
                     let mut inner = self.inner.lock().unwrap();
+                    prune_expired_calls(&mut inner, now);
                     let profile = inner.profile.get();
-                    if env.device_id == profile.device_id {
+                    if env.device_id == profile.device_id || env.sender_id == profile.user_id {
                         return;
                     }
                     let Some(ch) = inner.channels.iter().find(|c| c.id == channel_id) else {
@@ -853,7 +959,7 @@ impl ChannelManager {
                         channel_name: ch.name.clone(),
                         video,
                         host_invite,
-                        caller_id: env.sender_id,
+                        caller_id: env.sender_id.clone(),
                         caller_name: if env.sender_name.is_empty() {
                             ch.name.clone()
                         } else {
@@ -864,21 +970,50 @@ impl ChannelManager {
                         started_ms: env.time_ms,
                         answered: false,
                     };
-                    inner.active_calls.insert(channel_id.to_string(), offer.clone());
-                    offer
-                };
-                if live {
-                    let hook = self.on_incoming_call.lock().unwrap().clone();
-                    if let Some(hook) = hook {
-                        hook();
+                    let outgoing =
+                        inner.outgoing_call.as_ref().filter(|(cid, _)| cid == channel_id).cloned();
+                    if outgoing.is_some() {
+                        if profile.user_id > env.sender_id {
+                            // Встречный звонок: сторона с большим user_id уступает и
+                            // присоединяется к предложению собеседника.
+                            inner.outgoing_call = None;
+                            inner.active_calls.insert(channel_id.to_string(), offer.clone());
+                            if live { OfferOutcome::GlareJoin(offer) } else { OfferOutcome::Ignore }
+                        } else {
+                            // Меньший user_id остаётся хостом своего вызова.
+                            OfferOutcome::Ignore
+                        }
+                    } else if !live
+                        && inner.active_calls.get(channel_id).is_some_and(|c| c.call_id == call_id)
+                    {
+                        OfferOutcome::Ignore
+                    } else {
+                        inner.active_calls.insert(channel_id.to_string(), offer.clone());
+                        if live { OfferOutcome::Incoming(offer) } else { OfferOutcome::Ignore }
                     }
-                    self.emit("channel-call-incoming", offer);
+                };
+                match outcome {
+                    OfferOutcome::Ignore => {}
+                    OfferOutcome::Incoming(offer) => {
+                        let hook = self.on_incoming_call.lock().unwrap().clone();
+                        if let Some(hook) = hook {
+                            hook();
+                        }
+                        self.emit(ChannelEventMsg::CallIncoming(offer));
+                    }
+                    OfferOutcome::GlareJoin(offer) => {
+                        self.emit(ChannelEventMsg::CallGlareJoin(offer));
+                    }
                 }
             }
             ChannelPayload::CallHostSwitch { call_id, host_invite } => {
                 let should_emit = {
                     let mut inner = self.inner.lock().unwrap();
-                    if let Some(active) =
+                    prune_expired_calls(&mut inner, now_ms());
+                    let profile = inner.profile.get();
+                    if env.device_id == profile.device_id {
+                        false
+                    } else if let Some(active) =
                         inner.active_calls.get_mut(channel_id).filter(|c| c.call_id == call_id)
                     {
                         active.host_invite = host_invite.clone();
@@ -888,93 +1023,109 @@ impl ChannelManager {
                     }
                 };
                 if should_emit {
-                    self.emit(
-                        "channel-call-host-switch",
-                        HostSwitchEvent {
-                            channel_id: channel_id.to_string(),
-                            call_id,
-                            host_invite,
-                        },
-                    );
+                    self.emit(ChannelEventMsg::CallHostSwitch(HostSwitchEvent {
+                        channel_id: channel_id.to_string(),
+                        call_id,
+                        host_invite,
+                    }));
                 }
             }
             ChannelPayload::CallAnswered { call_id } => {
                 let answered_elsewhere = {
                     let mut inner = self.inner.lock().unwrap();
+                    prune_expired_calls(&mut inner, now_ms());
                     let profile = inner.profile.get();
                     if let Some(active) =
                         inner.active_calls.get_mut(channel_id).filter(|c| c.call_id == call_id)
                     {
                         active.answered = true;
                     }
+                    if inner
+                        .outgoing_call
+                        .as_ref()
+                        .is_some_and(|(cid, id)| cid == channel_id && *id == call_id)
+                    {
+                        inner.outgoing_call = None;
+                    }
                     env.sender_id == profile.user_id && env.device_id != profile.device_id
                 };
                 if answered_elsewhere {
-                    self.emit(
-                        "channel-call-answered-elsewhere",
-                        CallEndedEvent {
-                            channel_id: channel_id.to_string(),
-                            call_id,
-                            reason: "отвечено с другого устройства".into(),
-                        },
-                    );
+                    self.emit(ChannelEventMsg::CallAnsweredElsewhere(CallEndedEvent {
+                        channel_id: channel_id.to_string(),
+                        call_id,
+                        reason: "отвечено с другого устройства".into(),
+                    }));
                 }
             }
             ChannelPayload::CallDecline { call_id } => {
                 let cleared = {
                     let mut inner = self.inner.lock().unwrap();
+                    prune_expired_calls(&mut inner, now_ms());
                     let profile = inner.profile.get();
                     if env.device_id == profile.device_id {
                         false
                     } else {
-                        let is_group = inner
-                            .channels
-                            .iter()
-                            .find(|c| c.id == channel_id)
-                            .is_some_and(|c| c.group);
-                        if !is_group
-                            && inner
-                                .active_calls
-                                .get(channel_id)
-                                .is_some_and(|c| c.call_id == call_id)
+                        let removed_active = if inner
+                            .active_calls
+                            .get(channel_id)
+                            .is_some_and(|c| c.call_id == call_id)
                         {
                             inner.active_calls.remove(channel_id);
                             true
                         } else {
                             false
-                        }
+                        };
+                        let removed_outgoing = if inner
+                            .outgoing_call
+                            .as_ref()
+                            .is_some_and(|(cid, id)| cid == channel_id && *id == call_id)
+                        {
+                            inner.outgoing_call = None;
+                            true
+                        } else {
+                            false
+                        };
+                        removed_active || removed_outgoing
                     }
                 };
                 if cleared {
-                    self.emit(
-                        "channel-call-ended",
-                        CallEndedEvent {
-                            channel_id: channel_id.to_string(),
-                            call_id,
-                            reason: "собеседник отклонил звонок".into(),
-                        },
-                    );
+                    self.emit(ChannelEventMsg::CallEnded(CallEndedEvent {
+                        channel_id: channel_id.to_string(),
+                        call_id,
+                        reason: "собеседник отклонил звонок".into(),
+                    }));
                 }
             }
             ChannelPayload::CallEnd { call_id } => {
                 let cleared = {
                     let mut inner = self.inner.lock().unwrap();
-                    if inner.active_calls.get(channel_id).is_some_and(|c| c.call_id == call_id) {
-                        inner.active_calls.remove(channel_id);
+                    prune_expired_calls(&mut inner, now_ms());
+                    let removed_active =
+                        if inner.active_calls.get(channel_id).is_some_and(|c| c.call_id == call_id)
+                        {
+                            inner.active_calls.remove(channel_id);
+                            true
+                        } else {
+                            false
+                        };
+                    let removed_outgoing = if inner
+                        .outgoing_call
+                        .as_ref()
+                        .is_some_and(|(cid, id)| cid == channel_id && *id == call_id)
+                    {
+                        inner.outgoing_call = None;
                         true
                     } else {
                         false
-                    }
+                    };
+                    removed_active || removed_outgoing
                 };
                 if cleared {
-                    self.emit(
-                        "channel-call-ended",
-                        CallEndedEvent {
-                            channel_id: channel_id.to_string(),
-                            call_id,
-                            reason: "звонок завершён".into(),
-                        },
-                    );
+                    self.emit(ChannelEventMsg::CallEnded(CallEndedEvent {
+                        channel_id: channel_id.to_string(),
+                        call_id,
+                        reason: "звонок завершён".into(),
+                    }));
                 }
             }
         }
@@ -986,17 +1137,35 @@ async fn run_channel_subscription(
     channel_id: String,
     secret: ChannelSecret,
 ) {
-    if let Ok(recent) = recent_envelopes(&mgr.mailbox, &secret, RECENT_WINDOW).await {
+    // Сначала подписываемся и ждём Open, чтобы не потерять сообщения между
+    // загрузкой истории и открытием потока (и повторять catch-up на переподключениях).
+    let mut rx = subscribe_channel(&mgr.mailbox, &secret);
+    while let Some(event) = rx.recv().await {
+        match event {
+            ChannelEvent::Open => {
+                sync_channel_catchup(&mgr, &channel_id, &secret).await;
+            }
+            ChannelEvent::Envelope(env) => {
+                mgr.apply_envelope(&channel_id, env, true).await;
+            }
+        }
+    }
+}
+
+async fn sync_channel_catchup(mgr: &Arc<ChannelManager>, channel_id: &str, secret: &ChannelSecret) {
+    if let Ok(recent) = recent_envelopes(&mgr.mailbox, secret, RECENT_WINDOW).await {
         for env in recent {
-            mgr.apply_envelope(&channel_id, env, false).await;
+            mgr.apply_envelope(channel_id, env, false).await;
         }
     }
 
     let sync_req = {
         let inner = mgr.inner.lock().unwrap();
-        let since_ms =
-            inner.channels.iter().find(|c| c.id == channel_id).map(|c| c.last_sync_ms).unwrap_or(0);
-        if since_ms > 0 {
+        let Some(ch) = inner.channels.iter().find(|c| c.id == channel_id) else {
+            return;
+        };
+        if ch.last_sync_ms > 0 || ch.needs_sync {
+            let since_ms = if ch.needs_sync { 0 } else { ch.last_sync_ms };
             let profile = inner.profile.get();
             Some(ChannelEnvelope::new(
                 profile.user_id,
@@ -1011,14 +1180,11 @@ async fn run_channel_subscription(
         }
     };
     if let Some(req) = sync_req {
-        let _ = publish_envelope(&mgr.mailbox, &secret, &req).await;
-    }
-
-    let mut rx = subscribe_channel(&mgr.mailbox, &secret);
-    while let Some(event) = rx.recv().await {
-        if let ChannelEvent::Envelope(env) = event {
-            mgr.apply_envelope(&channel_id, env, true).await;
-        }
+        let mailbox = mgr.mailbox.clone();
+        let secret = secret.clone();
+        tokio::spawn(async move {
+            let _ = publish_envelope(&mailbox, &secret, &req).await;
+        });
     }
 }
 
@@ -1028,6 +1194,7 @@ async fn ack_batch_loop(mgr: Arc<ChannelManager>) {
         tick.tick().await;
         let pending: Vec<(ChannelSecret, ChannelEnvelope)> = {
             let mut inner = mgr.inner.lock().unwrap();
+            prune_expired_calls(&mut inner, now_ms());
             let profile = inner.profile.get();
             let mut out = Vec::new();
             let drain: Vec<(String, Vec<u64>)> =
@@ -1058,16 +1225,51 @@ async fn ack_batch_loop(mgr: Arc<ChannelManager>) {
     }
 }
 
+fn prune_expired_calls(inner: &mut InnerState, now: u64) {
+    let outgoing = inner.outgoing_call.as_ref().map(|(cid, id)| (cid.as_str(), *id));
+    let mut clear_outgoing = false;
+    inner.active_calls.retain(|cid, call| {
+        let keep = call.answered || now.saturating_sub(call.started_ms) <= ACTIVE_CALL_TTL_MS;
+        if !keep && outgoing == Some((cid.as_str(), call.call_id)) {
+            clear_outgoing = true;
+        }
+        keep
+    });
+    if clear_outgoing {
+        inner.outgoing_call = None;
+    }
+}
+
 fn summary_from(inner: &InnerState, ch: &StoredChannel) -> ChannelSummary {
     let last = inner.messages.get(&ch.id).and_then(|list| list.last());
     ChannelSummary {
         id: ch.id.clone(),
         name: ch.name.clone(),
-        group: ch.group,
         unread: ch.unread,
         last_text: last.map(|m| m.text.clone()),
         last_time_ms: last.map(|m| m.time_ms),
         active_call: inner.active_calls.get(&ch.id).cloned(),
+    }
+}
+
+fn trim_seen_locked(
+    seen: &mut HashSet<u64>,
+    order: &mut VecDeque<u64>,
+    keep_list: &[StoredMessage],
+) {
+    if seen.len() <= MAX_SEEN_IDS {
+        return;
+    }
+    let mut checked = 0usize;
+    let limit = order.len();
+    while seen.len() > MAX_SEEN_IDS && checked < limit {
+        let Some(id) = order.pop_front() else { break };
+        checked += 1;
+        if keep_list.iter().any(|m| m.id == id) {
+            order.push_back(id);
+        } else {
+            seen.remove(&id);
+        }
     }
 }
 
@@ -1077,44 +1279,112 @@ fn push_message_locked(
     msg: StoredMessage,
     increment_unread: bool,
 ) -> anyhow::Result<bool> {
-    if !inner.channels.iter().any(|c| c.id == channel_id) {
+    let Some(ch_idx) = inner.channels.iter().position(|c| c.id == channel_id) else {
+        return Ok(false);
+    };
+    if inner.seen_ids.get(channel_id).is_some_and(|s| s.contains(&msg.id)) {
         return Ok(false);
     }
-    let seen = inner.seen_ids.entry(channel_id.to_string()).or_default();
-    if !seen.insert(msg.id) {
-        return Ok(false);
+
+    let existing = inner.messages.get(channel_id).map(Vec::as_slice).unwrap_or(&[]);
+    let skip = (existing.len() + 1).saturating_sub(MAX_MEMORY_MESSAGES);
+    let bytes = serialize_messages_jsonl(existing[skip..].iter().chain(std::iter::once(&msg)))?;
+    crate::storage::write_private_atomic(&messages_file(&inner.data_dir, channel_id), &bytes)?;
+
+    let prev_sync = inner.channels[ch_idx].last_sync_ms;
+    let prev_unread = inner.channels[ch_idx].unread;
+    inner.channels[ch_idx].last_sync_ms = prev_sync.max(msg.time_ms);
+    if increment_unread {
+        inner.channels[ch_idx].unread = prev_unread.saturating_add(1);
     }
+    if let Err(e) = save_channels(&inner.data_dir, &inner.channels) {
+        inner.channels[ch_idx].last_sync_ms = prev_sync;
+        inner.channels[ch_idx].unread = prev_unread;
+        return Err(e);
+    }
+
+    let msg_id = msg.id;
     let list = inner.messages.entry(channel_id.to_string()).or_default();
-    list.push(msg.clone());
+    list.push(msg);
     if list.len() > MAX_MEMORY_MESSAGES {
         let excess = list.len() - MAX_MEMORY_MESSAGES;
         list.drain(..excess);
     }
-    append_message(&inner.data_dir, channel_id, &msg)?;
-
-    if let Some(ch) = inner.channels.iter_mut().find(|c| c.id == channel_id) {
-        ch.last_sync_ms = ch.last_sync_ms.max(msg.time_ms);
-        if increment_unread {
-            ch.unread = ch.unread.saturating_add(1);
-        }
-        save_channels(&inner.data_dir, &inner.channels)?;
+    let seen = inner.seen_ids.entry(channel_id.to_string()).or_default();
+    let order = inner.seen_order.entry(channel_id.to_string()).or_default();
+    if seen.insert(msg_id) {
+        order.push_back(msg_id);
     }
+    trim_seen_locked(seen, order, list);
     Ok(true)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeliveredMessageView<'a> {
+    id: u64,
+    channel_id: &'a str,
+    sender_id: &'a str,
+    device_id: &'a str,
+    sender_name: &'a str,
+    device_label: &'a str,
+    time_ms: u64,
+    text: &'a str,
+    status: &'static str,
 }
 
 fn mark_delivered_locked(inner: &mut InnerState, channel_id: &str, ids: &[u64]) -> Vec<u64> {
     let id_set: HashSet<u64> = ids.iter().copied().collect();
+    let Some(list) = inner.messages.get_mut(channel_id) else {
+        return Vec::new();
+    };
     let mut changed = Vec::new();
-    if let Some(list) = inner.messages.get_mut(channel_id) {
-        for msg in list.iter_mut() {
-            if id_set.contains(&msg.id) && msg.status != "delivered" {
-                msg.status = "delivered".to_string();
-                changed.push(msg.id);
-            }
+    for msg in list.iter() {
+        if id_set.contains(&msg.id) && msg.status != "delivered" {
+            changed.push(msg.id);
         }
-        if !changed.is_empty() {
-            let snapshot = list.clone();
-            let _ = rewrite_messages(&inner.data_dir, channel_id, &snapshot);
+    }
+    if changed.is_empty() {
+        return changed;
+    }
+
+    let mut bytes = Vec::with_capacity(list.len() * 160);
+    for msg in list.iter() {
+        let serialized = if id_set.contains(&msg.id) && msg.status != "delivered" {
+            serde_json::to_writer(
+                &mut bytes,
+                &DeliveredMessageView {
+                    id: msg.id,
+                    channel_id: &msg.channel_id,
+                    sender_id: &msg.sender_id,
+                    device_id: &msg.device_id,
+                    sender_name: &msg.sender_name,
+                    device_label: &msg.device_label,
+                    time_ms: msg.time_ms,
+                    text: &msg.text,
+                    status: "delivered",
+                },
+            )
+        } else {
+            serde_json::to_writer(&mut bytes, msg)
+        };
+        if let Err(e) = serialized {
+            warn!("не удалось сериализовать квитанции канала {channel_id}: {e:#}");
+            return Vec::new();
+        }
+        bytes.push(b'\n');
+    }
+
+    if let Err(e) =
+        crate::storage::write_private_atomic(&messages_file(&inner.data_dir, channel_id), &bytes)
+    {
+        warn!("не удалось сохранить квитанции канала {channel_id}: {e:#}");
+        return Vec::new();
+    }
+
+    for msg in list.iter_mut() {
+        if id_set.contains(&msg.id) && msg.status != "delivered" {
+            msg.status = "delivered".to_string();
         }
     }
     changed
@@ -1125,20 +1395,21 @@ fn merge_sync_batch_locked(
     channel_id: &str,
     messages: Vec<SyncMessage>,
 ) -> usize {
-    if !inner.channels.iter().any(|c| c.id == channel_id) {
+    let Some(ch_idx) = inner.channels.iter().position(|c| c.id == channel_id) else {
         return 0;
-    }
-    let seen = inner.seen_ids.entry(channel_id.to_string()).or_default();
-    let list = inner.messages.entry(channel_id.to_string()).or_default();
-    let mut added = 0usize;
+    };
+    let had_needs_sync = inner.channels[ch_idx].needs_sync;
+    let existing_seen = inner.seen_ids.get(channel_id);
+    let mut batch_seen = HashSet::new();
+    let mut pending = Vec::new();
     let mut max_time = 0u64;
 
     for m in messages {
-        if !seen.insert(m.id) {
+        if existing_seen.is_some_and(|s| s.contains(&m.id)) || !batch_seen.insert(m.id) {
             continue;
         }
         max_time = max_time.max(m.time_ms);
-        list.push(StoredMessage {
+        pending.push(StoredMessage {
             id: m.id,
             channel_id: channel_id.to_string(),
             sender_id: m.sender_id,
@@ -1149,22 +1420,65 @@ fn merge_sync_batch_locked(
             text: m.text,
             status: "delivered".to_string(),
         });
-        added += 1;
     }
 
-    if added > 0 {
-        list.sort_by_key(|m| (m.time_ms, m.id));
-        if list.len() > MAX_MEMORY_MESSAGES {
-            let excess = list.len() - MAX_MEMORY_MESSAGES;
-            list.drain(..excess);
+    if pending.is_empty() {
+        if had_needs_sync {
+            inner.channels[ch_idx].needs_sync = false;
+            if let Err(e) = save_channels(&inner.data_dir, &inner.channels) {
+                inner.channels[ch_idx].needs_sync = true;
+                warn!("не удалось обновить флаг синхронизации канала {channel_id}: {e:#}");
+            }
         }
-        let snapshot = list.clone();
-        let _ = rewrite_messages(&inner.data_dir, channel_id, &snapshot);
-        if let Some(ch) = inner.channels.iter_mut().find(|c| c.id == channel_id) {
-            ch.last_sync_ms = ch.last_sync_ms.max(max_time);
-            let _ = save_channels(&inner.data_dir, &inner.channels);
+        return 0;
+    }
+
+    let existing = inner.messages.get(channel_id).map(Vec::as_slice).unwrap_or(&[]);
+    let mut merged: Vec<&StoredMessage> = existing.iter().chain(pending.iter()).collect();
+    merged.sort_by_key(|m| (m.time_ms, m.id));
+    let skip = merged.len().saturating_sub(MAX_MEMORY_MESSAGES);
+    let bytes = match serialize_messages_jsonl(merged[skip..].iter().copied()) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            warn!("не удалось сериализовать синхронизацию канала {channel_id}: {e:#}");
+            return 0;
+        }
+    };
+    if let Err(e) =
+        crate::storage::write_private_atomic(&messages_file(&inner.data_dir, channel_id), &bytes)
+    {
+        warn!("не удалось сохранить синхронизацию канала {channel_id}: {e:#}");
+        return 0;
+    }
+
+    let prev_sync = inner.channels[ch_idx].last_sync_ms;
+    inner.channels[ch_idx].last_sync_ms = prev_sync.max(max_time);
+    inner.channels[ch_idx].needs_sync = false;
+    if let Err(e) = save_channels(&inner.data_dir, &inner.channels) {
+        inner.channels[ch_idx].last_sync_ms = prev_sync;
+        inner.channels[ch_idx].needs_sync = had_needs_sync;
+        warn!("не удалось сохранить список каналов при синхронизации {channel_id}: {e:#}");
+        return 0;
+    }
+
+    pending.sort_by_key(|m| (m.time_ms, m.id));
+    let added = pending.len();
+    let new_ids: Vec<u64> = pending.iter().map(|m| m.id).collect();
+    let list = inner.messages.entry(channel_id.to_string()).or_default();
+    list.extend(pending);
+    list.sort_by_key(|m| (m.time_ms, m.id));
+    if list.len() > MAX_MEMORY_MESSAGES {
+        let excess = list.len() - MAX_MEMORY_MESSAGES;
+        list.drain(..excess);
+    }
+    let seen = inner.seen_ids.entry(channel_id.to_string()).or_default();
+    let order = inner.seen_order.entry(channel_id.to_string()).or_default();
+    for id in new_ids {
+        if seen.insert(id) {
+            order.push_back(id);
         }
     }
+    trim_seen_locked(seen, order, list);
     added
 }
 
@@ -1184,9 +1498,9 @@ fn load_channels(data_dir: &Path) -> Vec<StoredChannel> {
 }
 
 fn save_channels(data_dir: &Path, channels: &[StoredChannel]) -> anyhow::Result<()> {
-    std::fs::create_dir_all(data_dir)?;
     let data = serde_json::to_vec_pretty(channels)?;
-    std::fs::write(channels_file(data_dir), data).context("не удалось сохранить список каналов")
+    crate::storage::write_private_atomic(&channels_file(data_dir), &data)
+        .context("не удалось сохранить список каналов")
 }
 
 fn load_messages(data_dir: &Path, channel_id: &str) -> Vec<StoredMessage> {
@@ -1202,33 +1516,15 @@ fn load_messages(data_dir: &Path, channel_id: &str) -> Vec<StoredMessage> {
     msgs
 }
 
-fn append_message(data_dir: &Path, channel_id: &str, msg: &StoredMessage) -> anyhow::Result<()> {
-    let path = messages_file(data_dir, channel_id);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-    let line = serde_json::to_string(msg)?;
-    writeln!(file, "{line}")?;
-    Ok(())
-}
-
-fn rewrite_messages(
-    data_dir: &Path,
-    channel_id: &str,
-    msgs: &[StoredMessage],
-) -> anyhow::Result<()> {
-    let path = messages_file(data_dir, channel_id);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut out = String::new();
+fn serialize_messages_jsonl<'a>(
+    msgs: impl Iterator<Item = &'a StoredMessage>,
+) -> anyhow::Result<Vec<u8>> {
+    let mut out = Vec::new();
     for m in msgs {
-        out.push_str(&serde_json::to_string(m)?);
-        out.push('\n');
+        serde_json::to_writer(&mut out, m)?;
+        out.push(b'\n');
     }
-    std::fs::write(path, out)?;
-    Ok(())
+    Ok(out)
 }
 
 fn clean_channel_name(name: &str) -> anyhow::Result<String> {
@@ -1250,6 +1546,38 @@ fn random_call_id() -> u64 {
     }
 }
 
+async fn run_blocking<T: Send + 'static>(
+    f: impl FnOnce() -> CmdResult<T> + Send + 'static,
+) -> CmdResult<T> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(err)?
+}
+
+async fn replace_host(state: &AppState, server: HostedServer) {
+    let mut slot = state.host.lock().await;
+    if let Some(prev) = slot.take() {
+        prev.stop().await;
+    }
+    *slot = Some(server);
+}
+
+async fn publish_call_end_best_effort(mgr: &ChannelManager, channel_id: &str, call_id: u64) {
+    let Ok((secret, _)) = mgr.channel_secret_and_name(channel_id) else { return };
+    let profile = mgr.profile();
+    let env = ChannelEnvelope::new(
+        profile.user_id,
+        profile.device_id,
+        profile.name,
+        profile.device_label,
+        now_ms(),
+        ChannelPayload::CallEnd { call_id },
+    );
+    let _ = tokio::time::timeout(
+        BEST_EFFORT_PUBLISH_TIMEOUT,
+        publish_envelope(&mgr.mailbox, &secret, &env),
+    )
+    .await;
+}
+
 // ---------------------------------------------------------------------------
 // Tauri-команды
 // ---------------------------------------------------------------------------
@@ -1260,13 +1588,15 @@ pub fn get_profile(mgr: State<'_, Arc<ChannelManager>>) -> Profile {
 }
 
 #[tauri::command]
-pub fn update_profile(
+pub async fn update_profile(
     mgr: State<'_, Arc<ChannelManager>>,
     name: Option<String>,
     simple_mode: Option<bool>,
     background_enabled: Option<bool>,
 ) -> CmdResult<Profile> {
-    mgr.update_profile(name, simple_mode, background_enabled).map_err(err)
+    let mgr = Arc::clone(&*mgr);
+    run_blocking(move || mgr.update_profile(name, simple_mode, background_enabled).map_err(err))
+        .await
 }
 
 #[tauri::command]
@@ -1283,53 +1613,68 @@ pub fn get_channel_messages(
 }
 
 #[tauri::command]
-pub fn mark_channel_read(mgr: State<'_, Arc<ChannelManager>>, channel_id: String) -> CmdResult<()> {
-    mgr.mark_read(&channel_id).map_err(err)
+pub async fn mark_channel_read(
+    mgr: State<'_, Arc<ChannelManager>>,
+    channel_id: String,
+) -> CmdResult<()> {
+    let mgr = Arc::clone(&*mgr);
+    run_blocking(move || mgr.mark_read(&channel_id).map_err(err)).await
 }
 
 #[tauri::command]
-pub fn create_channel(
+pub async fn create_channel(
     mgr: State<'_, Arc<ChannelManager>>,
     name: String,
-    group: bool,
-    simple: bool,
+    simple_mode: Option<bool>,
 ) -> CmdResult<ChannelInvitePayload> {
-    mgr.create_channel(&name, group, simple).map_err(err)
+    let mgr = Arc::clone(&*mgr);
+    let simple = simple_mode.unwrap_or(false);
+    run_blocking(move || mgr.create_channel(&name, simple).map_err(err)).await
 }
 
 #[tauri::command]
-pub fn channel_invite(
+pub async fn channel_invite(
     mgr: State<'_, Arc<ChannelManager>>,
     channel_id: String,
     simple: bool,
 ) -> CmdResult<ChannelInvitePayload> {
-    mgr.channel_invite(&channel_id, simple).map_err(err)
+    let mgr = Arc::clone(&*mgr);
+    run_blocking(move || mgr.channel_invite(&channel_id, simple).map_err(err)).await
 }
 
 #[tauri::command]
-pub fn device_sync_invite(mgr: State<'_, Arc<ChannelManager>>) -> CmdResult<DeviceSyncPayload> {
-    mgr.device_sync_invite().map_err(err)
+pub async fn device_sync_invite(
+    mgr: State<'_, Arc<ChannelManager>>,
+) -> CmdResult<DeviceSyncPayload> {
+    let mgr = Arc::clone(&*mgr);
+    run_blocking(move || mgr.device_sync_invite().map_err(err)).await
 }
 
 #[tauri::command]
-pub fn join_channel_invite(
+pub async fn join_channel_invite(
     mgr: State<'_, Arc<ChannelManager>>,
     code: String,
 ) -> CmdResult<JoinChannelResult> {
-    mgr.join_channel_invite(&code).map_err(err)
+    let mgr = Arc::clone(&*mgr);
+    run_blocking(move || mgr.join_channel_invite(&code).map_err(err)).await
 }
 
 #[tauri::command]
-pub fn apply_device_sync(
+pub async fn apply_device_sync(
     mgr: State<'_, Arc<ChannelManager>>,
     code: String,
 ) -> CmdResult<ApplySyncResult> {
-    mgr.apply_device_sync(&code).map_err(err)
+    let mgr = Arc::clone(&*mgr);
+    run_blocking(move || mgr.apply_device_sync(&code).map_err(err)).await
 }
 
 #[tauri::command]
-pub fn delete_channel(mgr: State<'_, Arc<ChannelManager>>, channel_id: String) -> CmdResult<()> {
-    mgr.delete_channel(&channel_id).map_err(err)
+pub async fn delete_channel(
+    mgr: State<'_, Arc<ChannelManager>>,
+    channel_id: String,
+) -> CmdResult<()> {
+    let mgr = Arc::clone(&*mgr);
+    run_blocking(move || mgr.delete_channel(&channel_id).map_err(err)).await
 }
 
 #[tauri::command]
@@ -1338,7 +1683,13 @@ pub async fn send_channel_message(
     channel_id: String,
     text: String,
 ) -> CmdResult<StoredMessage> {
-    mgr.send_message(&channel_id, &text).await.map_err(err)
+    let (secret, env, stored) = mgr.prepare_message(&channel_id, &text).map_err(err)?;
+    publish_envelope(&mgr.mailbox, &secret, &env).await.map_err(err)?;
+    let mgr = Arc::clone(&*mgr);
+    let stored_for_commit = stored.clone();
+    run_blocking(move || mgr.commit_sent_message(&channel_id, stored_for_commit).map_err(err))
+        .await?;
+    Ok(stored)
 }
 
 #[tauri::command]
@@ -1360,18 +1711,11 @@ pub async fn start_channel_call(
     let (server, host_invite) =
         HostedServer::start_ephemeral(channel_name.clone(), data_dir).await.map_err(err)?;
 
-    // Даём до 1.8 с на определение внешнего адреса/типа NAT (STUN/UPnP).
-    let mut internet = server.internet_status();
-    for _ in 0..18 {
-        if internet.public.is_some() || internet.mapped.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        internet = server.internet_status();
-    }
-
+    // Ждём до 1.8 с определения внешнего адреса/типа NAT (STUN/UPnP) по watch-каналу.
+    let internet = server.wait_internet_ready(Duration::from_millis(1800)).await;
     let local_addr = server.local_address();
-    *state.host.lock().await = Some(server);
+    replace_host(&state, server).await;
+    state.begin_direct_tx_override();
 
     let call_id = random_call_id();
     let profile = mgr.profile();
@@ -1380,38 +1724,40 @@ pub async fn start_channel_call(
     let on_wifi = on_wifi.unwrap_or(!cfg!(mobile));
     let started_ms = now_ms();
 
-    let offer = ChannelEnvelope::new(
-        profile.user_id.clone(),
-        profile.device_id.clone(),
-        caller_name.clone(),
-        profile.device_label.clone(),
-        started_ms,
-        ChannelPayload::CallOffer {
-            call_id,
-            video,
-            host_invite: host_invite.clone(),
-            symmetric_nat: internet.symmetric,
-            on_wifi,
-        },
-    );
-    if let Err(e) = publish_envelope(&mgr.mailbox, &secret, &offer).await {
-        crate::shutdown(&app).await;
-        return Err(err(e));
-    }
-
     mgr.set_active_call(ActiveChannelCall {
         call_id,
         channel_id: channel_id.clone(),
         channel_name: channel_name.clone(),
         video,
-        host_invite,
-        caller_id: profile.user_id,
+        host_invite: host_invite.clone(),
+        caller_id: profile.user_id.clone(),
         caller_name: caller_name.clone(),
         symmetric_nat: internet.symmetric,
         on_wifi,
         started_ms,
-        answered: true,
+        answered: false,
     });
+    mgr.set_outgoing_call(channel_id.clone(), call_id);
+
+    let offer = ChannelEnvelope::new(
+        profile.user_id,
+        profile.device_id,
+        caller_name.clone(),
+        profile.device_label,
+        started_ms,
+        ChannelPayload::CallOffer {
+            call_id,
+            video,
+            host_invite,
+            symmetric_nat: internet.symmetric,
+            on_wifi,
+        },
+    );
+    if let Err(e) = publish_envelope(&mgr.mailbox, &secret, &offer).await {
+        mgr.clear_active_call(&channel_id, Some(call_id));
+        crate::shutdown(&app).await;
+        return Err(err(e));
+    }
 
     match connect_call_params(&app, &state, local_addr, caller_name, input, output).await {
         Ok(joined) => Ok(ChannelCallStarted {
@@ -1423,6 +1769,7 @@ pub async fn start_channel_call(
             joined,
         }),
         Err(msg) => {
+            publish_call_end_best_effort(&mgr, &channel_id, call_id).await;
             mgr.clear_active_call(&channel_id, Some(call_id));
             crate::shutdown(&app).await;
             Err(msg)
@@ -1444,12 +1791,21 @@ pub async fn answer_channel_call(
     output: Option<String>,
 ) -> CmdResult<ChannelCallStarted> {
     let (secret, channel_name) = mgr.channel_secret_and_name(&channel_id).map_err(err)?;
-    let offer = mgr
-        .active_call(&channel_id)
-        .filter(|c| c.call_id == call_id)
-        .ok_or_else(|| "звонок уже завершён".to_string())?;
+    let mut offer = mgr.active_call(&channel_id).filter(|c| c.call_id == call_id);
+    // При холодном старте с уведомления подписка могла ещё не загрузить историю.
+    if offer.is_none() {
+        if let Ok(recent) = recent_envelopes(&mgr.mailbox, &secret, RECENT_WINDOW).await {
+            for env in recent {
+                mgr.apply_envelope(&channel_id, env, false).await;
+            }
+        }
+        offer = mgr.active_call(&channel_id).filter(|c| c.call_id == call_id);
+    }
+    let offer = offer.ok_or_else(|| "звонок уже завершён".to_string())?;
 
     crate::shutdown(&app).await;
+    state.begin_direct_tx_override();
+    mgr.mark_call_answered(&channel_id, call_id);
 
     let profile = mgr.profile();
     let my_name =
@@ -1469,11 +1825,27 @@ pub async fn answer_channel_call(
     let video = video.unwrap_or(offer.video);
 
     if take_host {
-        let data_dir = tauri::Manager::path(&app).app_data_dir().map_err(err)?;
+        let data_dir = match tauri::Manager::path(&app).app_data_dir() {
+            Ok(dir) => dir,
+            Err(e) => {
+                publish_call_end_best_effort(&mgr, &channel_id, call_id).await;
+                mgr.clear_active_call(&channel_id, Some(call_id));
+                crate::shutdown(&app).await;
+                return Err(err(e));
+            }
+        };
         let (server, new_invite) =
-            HostedServer::start_ephemeral(channel_name.clone(), data_dir).await.map_err(err)?;
+            match HostedServer::start_ephemeral(channel_name.clone(), data_dir).await {
+                Ok(started) => started,
+                Err(e) => {
+                    publish_call_end_best_effort(&mgr, &channel_id, call_id).await;
+                    mgr.clear_active_call(&channel_id, Some(call_id));
+                    crate::shutdown(&app).await;
+                    return Err(err(e));
+                }
+            };
         let local_addr = server.local_address();
-        *state.host.lock().await = Some(server);
+        replace_host(&state, server).await;
 
         let switch_env = ChannelEnvelope::new(
             profile.user_id,
@@ -1484,16 +1856,45 @@ pub async fn answer_channel_call(
             ChannelPayload::CallHostSwitch { call_id, host_invite: new_invite },
         );
         if let Err(e) = publish_envelope(&mgr.mailbox, &secret, &switch_env).await {
+            publish_call_end_best_effort(&mgr, &channel_id, call_id).await;
+            mgr.clear_active_call(&channel_id, Some(call_id));
             crate::shutdown(&app).await;
             return Err(err(e));
         }
 
-        let joined = connect_call_params(&app, &state, local_addr, my_name, input, output).await?;
-        Ok(ChannelCallStarted { call_id, channel_id, channel_name, video, hosting: true, joined })
+        match connect_call_params(&app, &state, local_addr, my_name, input, output).await {
+            Ok(joined) => Ok(ChannelCallStarted {
+                call_id,
+                channel_id,
+                channel_name,
+                video,
+                hosting: true,
+                joined,
+            }),
+            Err(msg) => {
+                publish_call_end_best_effort(&mgr, &channel_id, call_id).await;
+                mgr.clear_active_call(&channel_id, Some(call_id));
+                crate::shutdown(&app).await;
+                Err(msg)
+            }
+        }
     } else {
-        let joined =
-            connect_call_params(&app, &state, offer.host_invite, my_name, input, output).await?;
-        Ok(ChannelCallStarted { call_id, channel_id, channel_name, video, hosting: false, joined })
+        match connect_call_params(&app, &state, offer.host_invite, my_name, input, output).await {
+            Ok(joined) => Ok(ChannelCallStarted {
+                call_id,
+                channel_id,
+                channel_name,
+                video,
+                hosting: false,
+                joined,
+            }),
+            Err(msg) => {
+                publish_call_end_best_effort(&mgr, &channel_id, call_id).await;
+                mgr.clear_active_call(&channel_id, Some(call_id));
+                crate::shutdown(&app).await;
+                Err(msg)
+            }
+        }
     }
 }
 
@@ -1514,10 +1915,19 @@ pub async fn switch_channel_call_host(
         return Err("звонок уже завершён".into());
     }
     crate::shutdown(&app).await;
+    state.begin_direct_tx_override();
     let profile = mgr.profile();
     let my_name =
         if profile.name.is_empty() { "Участник".to_string() } else { profile.name };
-    connect_call_params(&app, &state, host_invite, my_name, input, output).await
+    match connect_call_params(&app, &state, host_invite, my_name, input, output).await {
+        Ok(joined) => Ok(joined),
+        Err(msg) => {
+            publish_call_end_best_effort(&mgr, &channel_id, call_id).await;
+            mgr.clear_active_call(&channel_id, Some(call_id));
+            crate::shutdown(&app).await;
+            Err(msg)
+        }
+    }
 }
 
 #[tauri::command]
@@ -1547,18 +1957,7 @@ pub async fn end_channel_call(
     channel_id: String,
     call_id: u64,
 ) -> CmdResult<()> {
-    if let Ok((secret, _)) = mgr.channel_secret_and_name(&channel_id) {
-        let profile = mgr.profile();
-        let env = ChannelEnvelope::new(
-            profile.user_id,
-            profile.device_id,
-            profile.name,
-            profile.device_label,
-            now_ms(),
-            ChannelPayload::CallEnd { call_id },
-        );
-        let _ = publish_envelope(&mgr.mailbox, &secret, &env).await;
-    }
+    publish_call_end_best_effort(&mgr, &channel_id, call_id).await;
     mgr.clear_active_call(&channel_id, Some(call_id));
     crate::shutdown(&app).await;
     Ok(())
@@ -1588,7 +1987,9 @@ async fn connect_call_params(
     let generation = state.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     *state.params.lock().unwrap() = Some(params.clone());
     let test = state.mic_test.lock().unwrap().take();
-    drop(test);
+    if let Some(test) = test {
+        let _ = tauri::async_runtime::spawn_blocking(move || drop(test)).await;
+    }
 
     crate::start_call(app, state, &params, generation).await.map_err(|e| match e {
         crate::ConnectError::Message { message } => message,
@@ -1612,6 +2013,34 @@ mod tests {
         dir
     }
 
+    async fn failing_http_mailbox() -> Mailbox {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                let resp = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, resp).await;
+            }
+        });
+        Mailbox::Ntfy { client: vwf_nat::http_client().unwrap(), base: format!("http://{addr}") }
+    }
+
+    fn write_profile(dir: &Path, user_id: &str, device_id: &str, name: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        let profile = Profile {
+            user_id: user_id.into(),
+            device_id: device_id.into(),
+            name: name.into(),
+            simple_mode: false,
+            background_enabled: true,
+            device_label: "тест".into(),
+        };
+        std::fs::write(dir.join("profile.json"), serde_json::to_vec_pretty(&profile).unwrap())
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn two_managers_exchange_messages_acks_sync_and_call_signals() {
         let mailbox = Mailbox::memory();
@@ -1627,9 +2056,12 @@ mod tests {
         ivan.start_all();
         mom.start_all();
 
-        // Иван создаёт канал с включённым простым режимом, мама входит по приглашению.
-        let created = ivan.create_channel("Мама", false, true).unwrap();
+        // Иван создаёт чат с включённым простым режимом, мама входит по приглашению.
+        let created = ivan.create_channel("Мама", true).unwrap();
         assert!(created.qr_svg.starts_with("<svg "));
+        let presence: serde_json::Value =
+            serde_json::from_str(&ivan.presence_config_json().unwrap()).unwrap();
+        assert_eq!(presence["deviceId"], ivan.profile().device_id);
         let joined = mom.join_channel_invite(&created.invite_code).unwrap();
         assert_eq!(joined.channel.name, "Иван");
         assert!(joined.simple_mode);
@@ -1723,5 +2155,266 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_ivan);
         let _ = std::fs::remove_dir_all(&dir_mom);
         let _ = std::fs::remove_dir_all(&dir_ivan_phone);
+    }
+
+    #[tokio::test]
+    async fn call_host_switch_ignores_own_device_echo() {
+        let dir = temp_dir("host-switch-echo");
+        let mgr = Arc::new(ChannelManager::new(dir.clone(), Mailbox::memory()));
+        let events = Arc::new(Mutex::new(Vec::<ChannelEventMsg>::new()));
+        let sink_events = Arc::clone(&events);
+        mgr.set_event_sink(move |event| {
+            sink_events.lock().unwrap().push(event);
+        });
+
+        let created = mgr.create_channel("Мама", false).unwrap();
+        let ch_id = created.channel.id;
+        let profile = mgr.profile();
+        mgr.set_active_call(ActiveChannelCall {
+            call_id: 77,
+            channel_id: ch_id.clone(),
+            channel_name: "Мама".into(),
+            video: false,
+            host_invite: "poi-original".into(),
+            caller_id: "u-remote".into(),
+            caller_name: "Мама".into(),
+            symmetric_nat: true,
+            on_wifi: false,
+            started_ms: now_ms(),
+            answered: true,
+        });
+
+        let env = ChannelEnvelope::new(
+            profile.user_id,
+            profile.device_id,
+            "Иван",
+            "с ПК",
+            now_ms(),
+            ChannelPayload::CallHostSwitch { call_id: 77, host_invite: "poi-self-echo".into() },
+        );
+        mgr.apply_envelope(&ch_id, env, true).await;
+
+        assert!(
+            !events.lock().unwrap().iter().any(|e| matches!(e, ChannelEventMsg::CallHostSwitch(_))),
+            "CallHostSwitch от собственного устройства не должен вызывать событие переключения"
+        );
+        assert_eq!(mgr.active_call(&ch_id).unwrap().host_invite, "poi-original");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn own_user_call_offer_does_not_ring_second_device() {
+        let dir = temp_dir("own-user-offer");
+        let mgr = Arc::new(ChannelManager::new(dir.clone(), Mailbox::memory()));
+        let events = Arc::new(Mutex::new(Vec::<ChannelEventMsg>::new()));
+        let sink_events = Arc::clone(&events);
+        mgr.set_event_sink(move |event| {
+            sink_events.lock().unwrap().push(event);
+        });
+
+        let created = mgr.create_channel("Мама", false).unwrap();
+        let ch_id = created.channel.id;
+        let profile = mgr.profile();
+
+        let env = ChannelEnvelope::new(
+            profile.user_id,
+            "d-other-device",
+            "Иван",
+            "с телефона",
+            now_ms(),
+            ChannelPayload::CallOffer {
+                call_id: 88,
+                video: true,
+                host_invite: "poi-other".into(),
+                symmetric_nat: false,
+                on_wifi: true,
+            },
+        );
+        mgr.apply_envelope(&ch_id, env, true).await;
+
+        assert!(
+            !events.lock().unwrap().iter().any(|e| matches!(e, ChannelEventMsg::CallIncoming(_))),
+            "CallOffer от того же user_id с другого устройства не должен звонить"
+        );
+        assert!(mgr.active_call(&ch_id).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn send_message_failure_does_not_persist_or_advance_last_sync() {
+        let dir = temp_dir("send-fail");
+        let mailbox = failing_http_mailbox().await;
+        let mgr = Arc::new(ChannelManager::new(dir.clone(), mailbox));
+        let created = mgr.create_channel("Мама", false).unwrap();
+        let ch_id = created.channel.id;
+
+        let res = mgr.send_message(&ch_id, "Не должно сохраниться").await;
+        assert!(res.is_err(), "ожидалась ошибка публикации");
+        assert!(mgr.messages(&ch_id).is_empty(), "история в памяти должна остаться пустой");
+
+        let stored = load_channels(&dir);
+        let ch = stored.iter().find(|c| c.id == ch_id).unwrap();
+        assert_eq!(ch.last_sync_ms, 0, "last_sync_ms не должен сдвигаться при ошибке отправки");
+        assert!(load_messages(&dir, &ch_id).is_empty(), "сообщение не должно попасть на диск");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_group_channel_loads_cleanly_as_direct() {
+        let dir = temp_dir("legacy-group");
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = ChannelSecret::generate();
+        let id = secret.channel_id();
+        let legacy_json = serde_json::json!([{
+            "id": id,
+            "name": "Семейная группа",
+            "secret": secret,
+            "group": true,
+            "unread": 2,
+            "lastSyncMs": 12345,
+            "createdMs": 12300
+        }]);
+        std::fs::write(channels_file(&dir), serde_json::to_vec_pretty(&legacy_json).unwrap())
+            .unwrap();
+
+        let mgr = ChannelManager::new(dir.clone(), Mailbox::memory());
+        let list = mgr.list_summaries();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, id);
+        assert_eq!(list[0].name, "Семейная группа");
+        assert_eq!(list[0].unread, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn glare_tie_breaker_emits_glare_join_only_for_higher_user_id() {
+        let mailbox = Mailbox::memory();
+        let dir_low = temp_dir("glare-low");
+        let dir_high = temp_dir("glare-high");
+        write_profile(&dir_low, "u-aaa", "d-low", "Алексей");
+        write_profile(&dir_high, "u-bbb", "d-high", "Борис");
+
+        let low = Arc::new(ChannelManager::new(dir_low.clone(), mailbox.clone()));
+        let high = Arc::new(ChannelManager::new(dir_high.clone(), mailbox));
+
+        let low_events = Arc::new(Mutex::new(Vec::<ChannelEventMsg>::new()));
+        let high_events = Arc::new(Mutex::new(Vec::<ChannelEventMsg>::new()));
+        let low_sink = Arc::clone(&low_events);
+        let high_sink = Arc::clone(&high_events);
+        low.set_event_sink(move |e| low_sink.lock().unwrap().push(e));
+        high.set_event_sink(move |e| high_sink.lock().unwrap().push(e));
+
+        let created = low.create_channel("Борис", false).unwrap();
+        let ch_id = created.channel.id;
+        high.join_channel_invite(&created.invite_code).unwrap();
+
+        let now = now_ms();
+        low.set_active_call(ActiveChannelCall {
+            call_id: 101,
+            channel_id: ch_id.clone(),
+            channel_name: "Борис".into(),
+            video: false,
+            host_invite: "poi-low".into(),
+            caller_id: "u-aaa".into(),
+            caller_name: "Алексей".into(),
+            symmetric_nat: false,
+            on_wifi: true,
+            started_ms: now,
+            answered: false,
+        });
+        low.set_outgoing_call(ch_id.clone(), 101);
+
+        high.set_active_call(ActiveChannelCall {
+            call_id: 202,
+            channel_id: ch_id.clone(),
+            channel_name: "Алексей".into(),
+            video: true,
+            host_invite: "poi-high".into(),
+            caller_id: "u-bbb".into(),
+            caller_name: "Борис".into(),
+            symmetric_nat: false,
+            on_wifi: true,
+            started_ms: now,
+            answered: false,
+        });
+        high.set_outgoing_call(ch_id.clone(), 202);
+
+        let low_offer = ChannelEnvelope::new(
+            "u-aaa",
+            "d-low",
+            "Алексей",
+            "тест",
+            now,
+            ChannelPayload::CallOffer {
+                call_id: 101,
+                video: false,
+                host_invite: "poi-low".into(),
+                symmetric_nat: false,
+                on_wifi: true,
+            },
+        );
+        let high_offer = ChannelEnvelope::new(
+            "u-bbb",
+            "d-high",
+            "Борис",
+            "тест",
+            now,
+            ChannelPayload::CallOffer {
+                call_id: 202,
+                video: true,
+                host_invite: "poi-high".into(),
+                symmetric_nat: false,
+                on_wifi: true,
+            },
+        );
+
+        low.apply_envelope(&ch_id, high_offer, true).await;
+        high.apply_envelope(&ch_id, low_offer, true).await;
+
+        assert!(low_events.lock().unwrap().is_empty(), "меньший user_id должен остаться хостом");
+        assert_eq!(low.active_call(&ch_id).unwrap().call_id, 101);
+
+        let high_ev = high_events.lock().unwrap();
+        assert_eq!(high_ev.len(), 1);
+        match &high_ev[0] {
+            ChannelEventMsg::CallGlareJoin(offer) => {
+                assert_eq!(offer.call_id, 101);
+                assert_eq!(offer.caller_id, "u-aaa");
+                assert_eq!(offer.host_invite, "poi-low");
+            }
+            other => panic!("ожидалось CallGlareJoin, получено {other:?}"),
+        }
+        assert_eq!(high.active_call(&ch_id).unwrap().call_id, 101);
+
+        let _ = std::fs::remove_dir_all(&dir_low);
+        let _ = std::fs::remove_dir_all(&dir_high);
+    }
+
+    #[test]
+    fn active_call_expires_after_ttl() {
+        let dir = temp_dir("call-ttl");
+        let mgr = Arc::new(ChannelManager::new(dir.clone(), Mailbox::memory()));
+        let created = mgr.create_channel("Мама", false).unwrap();
+        let ch_id = created.channel.id;
+        mgr.set_active_call(ActiveChannelCall {
+            call_id: 999,
+            channel_id: ch_id.clone(),
+            channel_name: "Мама".into(),
+            video: false,
+            host_invite: "poi-stale".into(),
+            caller_id: "u-mom".into(),
+            caller_name: "Мама".into(),
+            symmetric_nat: false,
+            on_wifi: true,
+            started_ms: now_ms().saturating_sub(ACTIVE_CALL_TTL_MS + 5_000),
+            answered: false,
+        });
+
+        assert!(
+            mgr.active_call(&ch_id).is_none(),
+            "устаревший неотвеченный звонок должен удаляться по TTL"
+        );
+        assert!(mgr.list_summaries()[0].active_call.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

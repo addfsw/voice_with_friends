@@ -91,7 +91,6 @@ pub(crate) struct AppState {
 
 impl AppState {
     /// Для 1-на-1 звонка временно переключает режим рации на активацию голосом.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn begin_direct_tx_override(&self) {
         let mut saved = self.saved_ptt_mode.lock().unwrap();
         if saved.is_none() && self.tx.mode() == TxMode::PushToTalk {
@@ -102,7 +101,6 @@ impl AppState {
     }
 
     /// Возвращает режим рации после завершения 1-на-1 звонка.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn restore_direct_tx_override(&self) {
         let previous = self.saved_ptt_mode.lock().unwrap().take();
         if let Some(mode) = previous {
@@ -955,6 +953,7 @@ pub(crate) async fn shutdown(app: &AppHandle) {
     let mic_test = state.mic_test.lock().unwrap().take();
     let call = state.call.lock().await.take();
     let server = state.host.lock().await.take();
+    state.restore_direct_tx_override();
     screen::close_all_viewers(app);
     camera::forget(app, None);
     let mic_test_guard = mic_test.map(|test| tokio::task::spawn_blocking(move || drop(test)));
@@ -1482,8 +1481,27 @@ pub fn run() {
             });
             let channel_mgr = Arc::new(channels::ChannelManager::new(data_dir.clone(), mailbox));
             let emit_app = app.handle().clone();
-            channel_mgr.set_event_sink(move |event, payload| {
-                let _ = emit_app.emit(event, payload);
+            channel_mgr.set_event_sink(move |event| {
+                let _ = match event {
+                    channels::ChannelEventMsg::Message(p) => emit_app.emit("channel-message", p),
+                    channels::ChannelEventMsg::Ack(p) => emit_app.emit("channel-ack", p),
+                    channels::ChannelEventMsg::Synced(p) => emit_app.emit("channel-synced", p),
+                    channels::ChannelEventMsg::CallIncoming(p) => {
+                        emit_app.emit("channel-call-incoming", p)
+                    }
+                    channels::ChannelEventMsg::CallHostSwitch(p) => {
+                        emit_app.emit("channel-call-host-switch", p)
+                    }
+                    channels::ChannelEventMsg::CallGlareJoin(p) => {
+                        emit_app.emit("channel-call-glare-join", p)
+                    }
+                    channels::ChannelEventMsg::CallAnsweredElsewhere(p) => {
+                        emit_app.emit("channel-call-answered-elsewhere", p)
+                    }
+                    channels::ChannelEventMsg::CallEnded(p) => {
+                        emit_app.emit("channel-call-ended", p)
+                    }
+                };
             });
             #[cfg(desktop)]
             {
