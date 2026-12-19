@@ -463,9 +463,14 @@ pub extern "system" fn Java_io_github_addfsw_poigrulkiny_PresenceService_nativeD
         };
         let url = format!("{}/{}", config.signal_url, ch.cipher.topic());
         rt.block_on(async move {
-            let client = vwf_nat::http_client()?;
-            let response =
-                client.post(url).body(wire).timeout(Duration::from_secs(10)).send().await?;
+            let client = vwf_nat::http_client_ephemeral()?;
+            let response = client
+                .post(url)
+                .header(reqwest::header::CONNECTION, "close")
+                .body(wire)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await?;
             anyhow::ensure!(response.status().is_success(), "HTTP {}", response.status());
             Ok::<(), anyhow::Error>(())
         })

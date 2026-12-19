@@ -70,6 +70,7 @@ pub fn on_packet(app: &AppHandle, from: PeerId, header: VideoHeader, data: Vec<u
     if app.state::<AppState>().main_hidden.load(Ordering::Relaxed) {
         return;
     }
+    let call_generation = app.state::<AppState>().generation.load(Ordering::SeqCst);
     let cameras = app.state::<Cameras>();
     let channel = cameras.sinks.lock().unwrap().get(&from).cloned();
     let Some((tok, channel)) = channel else { return };
@@ -81,7 +82,8 @@ pub fn on_packet(app: &AppHandle, from: PeerId, header: VideoHeader, data: Vec<u
         tauri::async_runtime::spawn(async move {
             let state = app.state::<AppState>();
             let call = state.call.lock().await;
-            if !app.state::<Cameras>().has_sink(from)
+            if state.generation.load(Ordering::SeqCst) == call_generation
+                && !app.state::<Cameras>().has_sink(from)
                 && let Some(call) = call.as_ref()
             {
                 call.watch_camera(from, None);

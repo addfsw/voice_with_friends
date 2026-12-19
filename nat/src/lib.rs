@@ -43,9 +43,10 @@ pub fn install_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-fn build_http_client(https_only: bool) -> anyhow::Result<reqwest::Client> {
+fn build_http_client(https_only: bool, pooled: bool) -> anyhow::Result<reqwest::Client> {
     install_crypto_provider();
     let builder = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10));
+    let builder = if pooled { builder } else { builder.pool_max_idle_per_host(0) };
     let builder = if https_only {
         builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.url().scheme() != "https" {
@@ -78,7 +79,7 @@ pub fn http_client() -> anyhow::Result<reqwest::Client> {
     if let Some(client) = CLIENT.get() {
         return Ok(client.clone());
     }
-    let client = build_http_client(false)?;
+    let client = build_http_client(false, true)?;
     Ok(CLIENT.get_or_init(|| client).clone())
 }
 
@@ -88,8 +89,14 @@ pub fn http_client_https_only() -> anyhow::Result<reqwest::Client> {
     if let Some(client) = CLIENT.get() {
         return Ok(client.clone());
     }
-    let client = build_http_client(true)?;
+    let client = build_http_client(true, true)?;
     Ok(CLIENT.get_or_init(|| client).clone())
+}
+
+/// Непулируемый HTTPS-клиент для разовых вызовов на временном Tokio-рантайме,
+/// чтобы не оставлять мёртвые соединения в общем пуле `http_client()`.
+pub fn http_client_ephemeral() -> anyhow::Result<reqwest::Client> {
+    build_http_client(false, false)
 }
 
 /// Новый случайный идентификатор комнаты для кода приглашения.

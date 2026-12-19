@@ -564,15 +564,7 @@ pub(crate) async fn start_call(
                     let cleanup_app = events.clone();
                     tauri::async_runtime::spawn(async move {
                         let state = cleanup_app.state::<AppState>();
-                        let (emit, call) = {
-                            let mut slot = state.call.lock().await;
-                            if current(&state) {
-                                *state.params.lock().unwrap() = None;
-                                (true, slot.take())
-                            } else {
-                                (false, None)
-                            }
-                        };
+                        let (emit, call) = finish_ended_call(&state, generation, event_token).await;
                         if emit {
                             let _ = cleanup_app.emit("call-ended", CallEnded { reason });
                         }
@@ -617,6 +609,25 @@ pub(crate) async fn start_call(
     camera::set_requester(app, call.keyframe_requester());
     *slot = Some(call);
     Ok(joined)
+}
+
+/// Завершает звонок `(generation, event_token)` под замком `state.call` и
+/// инвалидирует поколение, чтобы `start_call` не смог записать уже умерший `Call`.
+async fn finish_ended_call(
+    state: &AppState,
+    generation: u64,
+    event_token: u64,
+) -> (bool, Option<Call>) {
+    let mut slot = state.call.lock().await;
+    if state.generation.load(Ordering::SeqCst) == generation
+        && state.event_token.load(Ordering::SeqCst) == event_token
+    {
+        state.generation.fetch_add(1, Ordering::SeqCst);
+        *state.params.lock().unwrap() = None;
+        (true, slot.take())
+    } else {
+        (false, None)
+    }
 }
 
 /// Первый снимок уже применён в WebView; теперь можно передавать живые события и аватарки.
@@ -1693,5 +1704,28 @@ mod tests {
         assert_eq!(state.tx.mode(), TxMode::Always);
         state.restore_direct_tx_override();
         assert_eq!(state.tx.mode(), TxMode::Always);
+    }
+
+    #[tokio::test]
+    async fn finish_ended_call_invalidates_generation_before_start_call_installs() {
+        let state = test_state();
+        state.generation.store(3, Ordering::SeqCst);
+        state.event_token.store(7, Ordering::SeqCst);
+        *state.params.lock().unwrap() = Some(CallParams {
+            server: "127.0.0.1:47777".into(),
+            name: "Тест".into(),
+            input: None,
+            output: None,
+            password: None,
+        });
+
+        let (emit, call) = finish_ended_call(&state, 3, 7).await;
+        assert!(emit);
+        assert!(call.is_none());
+        assert_ne!(state.generation.load(Ordering::SeqCst), 3);
+        assert!(state.params.lock().unwrap().is_none());
+
+        let (emit_again, _) = finish_ended_call(&state, 3, 7).await;
+        assert!(!emit_again);
     }
 }

@@ -189,6 +189,36 @@ impl Screens {
         drop_viewer_in_background(decoder);
     }
 
+    fn push_jpeg_if_subscribed(
+        &self,
+        generation: u64,
+        from: PeerId,
+        header: VideoHeader,
+        data: Vec<u8>,
+        start: impl FnOnce() -> Option<Viewer>,
+    ) -> bool {
+        let mut jpeg = self.jpeg.lock().unwrap();
+        if self.generation() != generation {
+            return false;
+        }
+        // Перепроверяем подписку под замком jpeg (порядок jpeg -> sinks), чтобы
+        // не поднять осиротевший поток декодера после отписки или смены на Direct.
+        let subscribed = matches!(self.sinks.lock().unwrap().get(&from), Some((_, Sink::Jpeg)));
+        if !subscribed {
+            return false;
+        }
+        if jpeg.is_none() {
+            *jpeg = start();
+        }
+        if let Some(viewer) = jpeg.as_ref() {
+            // Не успевает — кадр выброшен; декодер заметит пропуск и попросит
+            // опорный кадр.
+            viewer.push(from, header, data);
+            return true;
+        }
+        false
+    }
+
     fn save_jpeg(&self, generation: u64, id: PeerId, jpeg: Vec<u8>) -> bool {
         let sinks = self.sinks.lock().unwrap();
         if self.generation() != generation || !matches!(sinks.get(&id), Some((_, Sink::Jpeg))) {
@@ -225,6 +255,7 @@ pub fn on_packet(app: &AppHandle, from: PeerId, header: VideoHeader, data: Vec<u
     if app.state::<AppState>().main_hidden.load(Ordering::Relaxed) {
         return;
     }
+    let call_generation = app.state::<AppState>().generation.load(Ordering::SeqCst);
     let screens = app.state::<Screens>();
     let (direct, generation) = {
         let sinks = screens.sinks.lock().unwrap();
@@ -246,7 +277,10 @@ pub fn on_packet(app: &AppHandle, from: PeerId, header: VideoHeader, data: Vec<u
             tauri::async_runtime::spawn(async move {
                 let state = app.state::<AppState>();
                 let call = state.call.lock().await;
-                if !app.state::<Screens>().has_sink(from)
+                let screens = app.state::<Screens>();
+                if state.generation.load(Ordering::SeqCst) == call_generation
+                    && screens.generation() == generation
+                    && !screens.has_sink(from)
                     && let Some(call) = call.as_ref()
                 {
                     call.watch(from, false);
@@ -255,24 +289,13 @@ pub fn on_packet(app: &AppHandle, from: PeerId, header: VideoHeader, data: Vec<u
         }
         return;
     }
-    let mut jpeg = screens.jpeg.lock().unwrap();
-    if screens.generation() != generation {
-        return;
-    }
-    if jpeg.is_none() {
-        let frames_app = app.clone();
-        *jpeg = Viewer::start(
-            move |frame| on_frame(&frames_app, generation, frame),
-            screens.jpeg_requester(generation),
-        )
-        .map_err(|e| eprintln!("{e:#}"))
-        .ok();
-    }
-    if let Some(viewer) = jpeg.as_ref() {
-        // Не успевает — кадр выброшен; декодер заметит пропуск и попросит
-        // опорный кадр.
-        viewer.push(from, header, data);
-    }
+    let frames_app = app.clone();
+    screens.push_jpeg_if_subscribed(generation, from, header, data, move || {
+        let requester = frames_app.state::<Screens>().jpeg_requester(generation);
+        Viewer::start(move |frame| on_frame(&frames_app, generation, frame), requester)
+            .map_err(|e| eprintln!("{e:#}"))
+            .ok()
+    });
 }
 
 #[derive(Serialize, Clone)]
@@ -611,5 +634,31 @@ mod tests {
         assert!(screens.has_sink(5));
         assert!(screens.unsubscribe(5, 2));
         assert!(!screens.has_sink(5));
+    }
+
+    #[test]
+    fn jpeg_push_does_not_start_decoder_without_jpeg_sink() {
+        let screens = Screens::default();
+        let header = VideoHeader {
+            frame: 1,
+            keyframe: true,
+            width: 16,
+            height: 16,
+            kind: vwf_proto::VideoKind::Screen,
+            layer: 0,
+        };
+        let mut started = false;
+        assert!(!screens.push_jpeg_if_subscribed(0, 5, header, vec![], || {
+            started = true;
+            None
+        }));
+        assert!(!started);
+
+        assert!(screens.subscribe(5, Sink::Direct(Channel::new(|_| Ok(()))), 1));
+        assert!(!screens.push_jpeg_if_subscribed(0, 5, header, vec![], || {
+            started = true;
+            None
+        }));
+        assert!(!started);
     }
 }
