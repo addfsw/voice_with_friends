@@ -360,11 +360,17 @@ html.simple-mode .channel-name {
 .channel-view {
   display: flex;
   flex-direction: column;
-  height: 100dvh;
+  height: 100%;
+  position: relative;
+  overflow: hidden;
   max-width: 720px;
   margin: 0 auto;
-  padding: 10px 14px 12px;
+  padding: 10px 14px calc(12px + env(safe-area-inset-bottom, 0px));
   gap: 10px;
+}
+
+.android .channel-view {
+  padding-top: calc(10px + env(safe-area-inset-top, 0px));
 }
 
 .channel-header {
@@ -698,4 +704,595 @@ html.simple-mode .channel-name {
   gap: 8px;
   padding-top: 8px;
   border-top: 1px solid var(--border);
+}
+
+#qr-delete-channel.armed {
+  background: var(--danger-strong);
+  color: #fff;
+  border-color: transparent;
+}
+
+.qr-fallback-hint {
+  margin: 0;
+  padding: 12px;
+  font-size: 13px;
+  line-height: 1.4;
+  text-align: center;
+  color: #15171c;
+}
+
+/* Тонкая плашка активного звонка на главном экране и свёрнутая плашка в чате */
+
+.call-pulse-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--speaking);
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--speaking) 55%, transparent);
+  animation: chDotPulse 1.8s ease-out infinite;
+  flex: none;
+}
+
+@keyframes chDotPulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--speaking) 55%, transparent); }
+  75% { box-shadow: 0 0 0 7px transparent; }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+
+.home-active-call-bar {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--speaking) 16%, var(--surface));
+  border: 1px solid var(--speaking);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.home-active-call-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ch-call-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px 6px 6px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--speaking) 16%, var(--surface));
+  border: 1px solid var(--speaking);
+  color: var(--text);
+  flex: none;
+}
+
+.ch-call-bar-expand {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 4px 6px;
+  background: transparent;
+  border: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ch-call-bar-label {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ch-call-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.ch-bar-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+
+.ch-bar-btn .icon {
+  width: 18px;
+  height: 18px;
+}
+
+.ch-bar-btn.muted {
+  background: var(--danger-soft);
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.ch-bar-btn.danger {
+  background: #e5484d;
+  border-color: transparent;
+  color: #fff;
+}
+
+/* Баннер второго входящего звонка поверх чата или видеосцены */
+
+.ch-waiting-banner {
+  position: relative;
+  z-index: 35;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--surface) 96%, #000);
+  border: 1px solid var(--speaking);
+  box-shadow: var(--shadow-pop);
+  flex: none;
+}
+
+.ch-waiting-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.ch-waiting-title {
+  font-size: 13px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ch-waiting-sub {
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.ch-waiting-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.ch-waiting-answer {
+  background: var(--speaking);
+  color: #08120c;
+  border-color: transparent;
+}
+
+/* Полноэкранная сцена 1-на-1 звонка внутри #channel-view */
+
+.ch-call-stage {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  background: radial-gradient(circle at 50% 34%, #1f2738 0%, #0b0d12 72%);
+  color: #f3f5fa;
+  overflow: hidden;
+  user-select: none;
+}
+
+.ch-call-remote {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #090b10;
+  overflow: hidden;
+}
+
+.ch-call-remote canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+}
+
+.ch-call-stage.fit-contain .ch-call-remote canvas {
+  object-fit: contain;
+}
+
+.ch-call-fallback {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 24px;
+  text-align: center;
+}
+
+.ch-call-avatar-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ch-call-pulse {
+  position: absolute;
+  width: 148px;
+  height: 148px;
+  border-radius: 50%;
+  background: rgba(61, 220, 132, 0.24);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.ch-call-avatar-wrap.ringing .ch-call-pulse,
+.ch-call-avatar-wrap.speaking .ch-call-pulse {
+  animation: chPulse 1.8s ease-out infinite;
+}
+
+.ch-call-avatar {
+  position: relative;
+  width: 112px;
+  height: 112px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 42px;
+  font-weight: 700;
+  color: #fff;
+  background: var(--accent);
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45);
+}
+
+.ch-call-remote-name {
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  max-width: 90%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ch-call-status {
+  font-size: 14px;
+  color: rgba(243, 245, 250, 0.78);
+}
+
+/* Миниатюра своей камеры (PiP) */
+
+.ch-call-self-pip {
+  position: absolute;
+  width: 102px;
+  aspect-ratio: 3 / 4;
+  padding: 0;
+  border-radius: 14px;
+  overflow: hidden;
+  background: #141821;
+  border: 1.5px solid rgba(255, 255, 255, 0.24);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.52);
+  z-index: 24;
+  cursor: pointer;
+  transition: top 200ms ease, right 200ms ease, bottom 200ms ease, left 200ms ease;
+}
+
+.ch-call-self-pip.pos-br {
+  right: 14px;
+  bottom: calc(114px + env(safe-area-inset-bottom, 0px));
+}
+
+.ch-call-self-pip.pos-bl {
+  left: 14px;
+  bottom: calc(114px + env(safe-area-inset-bottom, 0px));
+}
+
+.ch-call-self-pip.pos-tr {
+  right: 14px;
+  top: calc(74px + env(safe-area-inset-top, 0px));
+}
+
+.ch-call-self-pip.pos-tl {
+  left: 14px;
+  top: calc(74px + env(safe-area-inset-top, 0px));
+}
+
+.ch-call-stage.chrome-hidden .ch-call-self-pip.pos-br,
+.ch-call-stage.chrome-hidden .ch-call-self-pip.pos-bl {
+  bottom: calc(18px + env(safe-area-inset-bottom, 0px));
+}
+
+.ch-call-stage.chrome-hidden .ch-call-self-pip.pos-tr,
+.ch-call-stage.chrome-hidden .ch-call-self-pip.pos-tl {
+  top: calc(18px + env(safe-area-inset-top, 0px));
+}
+
+.ch-call-self-pip canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+}
+
+.ch-call-self-pip canvas.mirrored {
+  transform: scaleX(-1);
+}
+
+/* Верхняя и нижняя полупрозрачные панели звонка */
+
+.ch-call-top,
+.ch-call-controls {
+  position: relative;
+  z-index: 25;
+  transition: opacity 180ms ease;
+}
+
+.ch-call-stage.chrome-hidden .ch-call-top,
+.ch-call-stage.chrome-hidden .ch-call-controls {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.ch-call-top {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 8px;
+  padding: calc(12px + env(safe-area-inset-top, 0px)) 12px 24px;
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.68) 0%, rgba(0, 0, 0, 0) 100%);
+}
+
+.ch-call-top-btn {
+  justify-self: start;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 7px 11px 7px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.ch-call-top-btn .icon {
+  width: 18px;
+  height: 18px;
+}
+
+.ch-call-heading {
+  text-align: center;
+  min-width: 0;
+}
+
+.ch-call-title {
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: #fff;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 44vw;
+}
+
+.ch-call-meta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.78);
+}
+
+.ch-call-meta .icon {
+  width: 12px;
+  height: 12px;
+}
+
+.ch-call-top-right {
+  justify-self: end;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ch-call-icon-btn {
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #fff;
+}
+
+.ch-call-icon-btn .icon {
+  width: 20px;
+  height: 20px;
+}
+
+.ch-call-badge {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #3ddc84;
+  color: #08120c;
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ch-call-badge.on-btn {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  border: 2px solid #0b0d12;
+}
+
+/* Выпадающее меню устройств и громкости на ПК */
+
+.ch-call-opts-wrap {
+  position: relative;
+}
+
+.ch-call-opts-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  width: 256px;
+  max-width: calc(100vw / var(--zoom, 1) - 28px);
+  padding: 12px;
+  border-radius: 14px;
+  background: #181c26;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.58);
+  color: #f3f5fa;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  z-index: 30;
+}
+
+.ch-opts-title {
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: rgba(255, 255, 255, 0.65);
+}
+
+.ch-opts-field,
+.ch-opts-slider {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.85);
+}
+
+.ch-opts-field select {
+  width: 100%;
+  padding: 7px 8px;
+  border-radius: 8px;
+  background: #0f121a;
+  color: #f3f5fa;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  font-size: 12px;
+}
+
+.ch-opts-slider-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* Нижний ряд из 5 круглых кнопок в стиле Telegram */
+
+.ch-call-controls {
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 14px;
+  padding: 28px 10px calc(20px + env(safe-area-inset-bottom, 0px));
+  background: linear-gradient(0deg, rgba(0, 0, 0, 0.78) 0%, rgba(0, 0, 0, 0) 100%);
+}
+
+.ch-ctrl-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 60px;
+}
+
+.ch-ctrl-btn {
+  position: relative;
+  width: 54px;
+  height: 54px;
+  padding: 0;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #fff;
+  transition: background 140ms, transform 100ms, color 140ms;
+}
+
+.ch-ctrl-btn:active {
+  transform: scale(0.94);
+}
+
+.ch-ctrl-btn .icon {
+  width: 24px;
+  height: 24px;
+}
+
+.ch-ctrl-btn.active {
+  background: #f3f5fa;
+  color: #0b0d12;
+  border-color: transparent;
+}
+
+.ch-ctrl-btn.muted {
+  background: rgba(229, 72, 77, 0.28);
+  border-color: rgba(255, 107, 120, 0.55);
+  color: #ffd4d8;
+}
+
+.ch-ctrl-btn.danger {
+  background: #e5484d;
+  border-color: transparent;
+  color: #fff;
+}
+
+.ch-ctrl-label {
+  font-size: 11px;
+  line-height: 1.15;
+  color: rgba(255, 255, 255, 0.85);
+  text-align: center;
+  white-space: nowrap;
+}
+
+@media (max-width: 400px) {
+  .ch-call-controls {
+    gap: 8px;
+  }
+  .ch-ctrl-item {
+    width: 54px;
+  }
+  .ch-ctrl-btn {
+    width: 48px;
+    height: 48px;
+  }
 }

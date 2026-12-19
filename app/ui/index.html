@@ -24,6 +24,11 @@
         <button type="button" class="icon-btn head-btn open-settings tip-right" data-icon="gear" aria-label="Настройки" data-tip="Настройки"></button>
       </header>
 
+      <button type="button" id="home-active-call-bar" class="home-active-call-bar" hidden>
+        <span class="call-pulse-dot" aria-hidden="true"></span>
+        <span id="home-active-call-label" class="home-active-call-label">Идёт звонок · Вернуться</span>
+      </button>
+
       <div class="stack connect-form">
         <label class="who">
           <span id="who-avatar" class="avatar who-avatar" aria-hidden="true"></span>
@@ -70,7 +75,7 @@
           <ul id="channel-list" class="channel-list"></ul>
 
           <div id="chats-empty" class="chats-empty" hidden>
-            <p>Здесь будут личные и семейные чаты — без отдельных серверов, IP и паролей.</p>
+            <p>Здесь будут личные чаты 1-на-1 — без отдельных серверов, IP и паролей.</p>
             <div class="qr-actions-row" style="width:100%">
               <button type="button" id="ch-empty-new" class="primary">Создать чат</button>
               <button type="button" id="ch-empty-join">Ввести код / QR</button>
@@ -175,8 +180,30 @@
         </div>
       </header>
 
+      <div id="ch-call-bar" class="ch-call-bar" hidden>
+        <button type="button" id="ch-call-bar-expand" class="ch-call-bar-expand" aria-label="Развернуть звонок">
+          <span class="call-pulse-dot" aria-hidden="true"></span>
+          <span id="ch-call-bar-label" class="ch-call-bar-label">Звонок</span>
+        </button>
+        <div class="ch-call-bar-actions">
+          <button type="button" id="ch-call-bar-mic" class="ch-bar-btn" aria-label="Выключить микрофон" title="Микрофон"></button>
+          <button type="button" id="ch-call-bar-end" class="ch-bar-btn danger" data-icon="hangup" aria-label="Завершить звонок" title="Завершить звонок"></button>
+        </div>
+      </div>
+
+      <div id="ch-waiting-banner" class="ch-waiting-banner" role="alert" hidden>
+        <div class="ch-waiting-text">
+          <div id="ch-waiting-title" class="ch-waiting-title">Входящий звонок</div>
+          <div class="ch-waiting-sub">Завершить текущий и ответить?</div>
+        </div>
+        <div class="ch-waiting-actions">
+          <button type="button" id="ch-waiting-decline" class="btn-sm">Отклонить</button>
+          <button type="button" id="ch-waiting-answer" class="btn-sm ch-waiting-answer">Ответить</button>
+        </div>
+      </div>
+
       <div id="ch-active-call" class="channel-active-call" hidden>
-        <span>В канале идёт звонок</span>
+        <span>В чате идёт звонок</span>
         <button type="button" id="ch-join-call-btn" class="btn-sm primary">Присоединиться</button>
       </div>
 
@@ -186,6 +213,95 @@
         <textarea id="ch-input" rows="1" maxlength="1000" placeholder="Напишите сообщение…"></textarea>
         <button type="submit" id="ch-send" class="icon-btn send" data-icon="send" aria-label="Отправить"></button>
       </form>
+
+      <!-- Полноэкранная сцена 1-на-1 звонка в стиле Telegram -->
+      <section id="ch-call-stage" class="ch-call-stage" aria-label="Звонок" hidden>
+        <div id="ch-call-remote" class="ch-call-remote">
+          <canvas id="ch-call-remote-canvas" hidden></canvas>
+          <div id="ch-call-remote-fallback" class="ch-call-fallback">
+            <div id="ch-call-avatar-wrap" class="ch-call-avatar-wrap">
+              <div class="ch-call-pulse" aria-hidden="true"></div>
+              <div id="ch-call-avatar" class="ch-call-avatar"></div>
+            </div>
+            <div id="ch-call-remote-name" class="ch-call-remote-name"></div>
+            <div id="ch-call-status" class="ch-call-status">Вызов…</div>
+          </div>
+        </div>
+
+        <button type="button" id="ch-call-self-pip" class="ch-call-self-pip pos-br" aria-label="Переставить свою камеру" title="Нажмите, чтобы переставить" hidden>
+          <canvas id="ch-call-self-canvas" class="mirrored" hidden></canvas>
+        </button>
+
+        <header id="ch-call-top" class="ch-call-top">
+          <button type="button" id="ch-call-minimize" class="ch-call-top-btn" aria-label="Свернуть звонок в чат">
+            <span data-icon="chevron-left"></span>
+            <span>Чат</span>
+            <span id="ch-call-unread" class="ch-call-badge" hidden></span>
+          </button>
+
+          <div class="ch-call-heading">
+            <div id="ch-call-title" class="ch-call-title"></div>
+            <div class="ch-call-meta">
+              <span data-icon="lock"></span>
+              <span id="ch-call-timer">Вызов…</span>
+            </div>
+          </div>
+
+          <div class="ch-call-top-right">
+            <button type="button" id="ch-call-flip" class="ch-call-icon-btn android-only" data-icon="camera-flip" aria-label="Перевернуть камеру" title="Перевернуть камеру" hidden></button>
+            <div class="ch-call-opts-wrap desktop-only">
+              <button type="button" id="ch-call-opts-btn" class="ch-call-icon-btn" data-icon="more" aria-label="Настройки звонка" title="Устройства и громкость" aria-expanded="false"></button>
+              <div id="ch-call-opts-menu" class="ch-call-opts-menu" role="dialog" aria-label="Настройки звонка" hidden>
+                <div class="ch-opts-title">Устройства</div>
+                <label class="ch-opts-field">
+                  <span>Камера</span>
+                  <select id="ch-opt-camera"></select>
+                </label>
+                <label class="ch-opts-field">
+                  <span>Микрофон</span>
+                  <select id="ch-opt-input"></select>
+                </label>
+                <label class="ch-opts-field">
+                  <span>Динамики / наушники</span>
+                  <select id="ch-opt-output"></select>
+                </label>
+                <label class="ch-opts-slider">
+                  <span class="ch-opts-slider-head">
+                    <span>Громкость собеседника</span>
+                    <output id="ch-opt-volume-val">100%</output>
+                  </span>
+                  <input type="range" id="ch-opt-volume" min="0" max="200" step="5" value="100" />
+                </label>
+              </div>
+            </div>
+          </div>
+        </header>
+
+        <footer id="ch-call-controls" class="ch-call-controls">
+          <div class="ch-ctrl-item">
+            <button type="button" id="ch-call-audio-btn" class="ch-ctrl-btn" aria-label="Звук"></button>
+            <span id="ch-call-audio-label" class="ch-ctrl-label">Звук</span>
+          </div>
+          <div class="ch-ctrl-item">
+            <button type="button" id="ch-call-cam-btn" class="ch-ctrl-btn" aria-label="Камера"></button>
+            <span class="ch-ctrl-label">Камера</span>
+          </div>
+          <div class="ch-ctrl-item">
+            <button type="button" id="ch-call-mic-btn" class="ch-ctrl-btn" aria-label="Микрофон"></button>
+            <span class="ch-ctrl-label">Микрофон</span>
+          </div>
+          <div class="ch-ctrl-item">
+            <button type="button" id="ch-call-chat-btn" class="ch-ctrl-btn" data-icon="chat" aria-label="Чат">
+              <span id="ch-call-chat-unread" class="ch-call-badge on-btn" hidden></span>
+            </button>
+            <span class="ch-ctrl-label">Чат</span>
+          </div>
+          <div class="ch-ctrl-item">
+            <button type="button" id="ch-call-end-btn" class="ch-ctrl-btn danger" data-icon="hangup" aria-label="Завершить звонок"></button>
+            <span class="ch-ctrl-label">Завершить</span>
+          </div>
+        </footer>
+      </section>
     </main>
 
     <!-- Комната -->
@@ -746,10 +862,10 @@
       </section>
     </div>
 
-    <!-- Входящий звонок из канала -->
+    <!-- Входящий звонок из личного чата -->
     <div id="incoming-call-overlay" class="incoming-overlay" hidden>
       <div class="incoming-badge">
-        <span data-icon="camera"></span>
+        <span id="inc-icon" data-icon="camera"></span>
         <span id="inc-kind">Входящий видеозвонок</span>
       </div>
       <div class="incoming-center">
@@ -786,12 +902,8 @@
         <div id="qr-pane-create" class="stack">
           <form id="qr-create-form" class="stack" autocomplete="off">
             <label class="field">
-              <span>Название (например, «Мама» или «Семья»)</span>
+              <span>Имя собеседника (например, «Мама»)</span>
               <input id="qr-ch-name" maxlength="40" required placeholder="Мама" />
-            </label>
-            <label class="switch-row">
-              <span>Семейная группа (несколько человек)</span>
-              <input type="checkbox" id="qr-ch-group" class="switch" />
             </label>
             <label class="switch-row" title="После сканирования на телефоне сразу скроются игровые комнаты и откроется настройка разрешений">
               <span>Сразу включить «Простой режим»</span>
@@ -823,7 +935,7 @@
           <button type="button" id="qr-scan-camera" class="primary android-only" data-icon="qr">Сканировать QR камерой</button>
           <form id="qr-join-form" class="stack" autocomplete="off">
             <label class="field">
-              <span>Код или ссылка (`poich-…` или `poidev-…`)</span>
+              <span>Код или ссылка (<code>poich-…</code> или <code>poidev-…</code>)</span>
               <input id="qr-join-input" placeholder="Вставьте код или ссылку…" spellcheck="false" />
             </label>
             <button type="submit" class="primary">Подключить</button>

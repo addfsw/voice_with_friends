@@ -1,0 +1,762 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const { join } = require("node:path");
+const vm = require("node:vm");
+
+const channelsCode = readFileSync(join(__dirname, "../ui/channels.js"), "utf8");
+
+function makeClassList() {
+  const set = new Set();
+  return {
+    add(...names) {
+      for (const n of names) if (n) set.add(n);
+    },
+    remove(...names) {
+      for (const n of names) set.delete(n);
+    },
+    toggle(name, force) {
+      if (force === undefined) {
+        if (set.has(name)) {
+          set.delete(name);
+          return false;
+        }
+        set.add(name);
+        return true;
+      }
+      if (force) set.add(name);
+      else set.delete(name);
+      return Boolean(force);
+    },
+    contains(name) {
+      return set.has(name);
+    },
+    toArray() {
+      return [...set];
+    },
+  };
+}
+
+function makeEl(tag = "div", id = "") {
+  const listeners = new Map();
+  let _innerHTML = "";
+  const el = {
+    tagName: tag.toUpperCase(),
+    id,
+    className: "",
+    textContent: "",
+    value: "",
+    checked: false,
+    disabled: false,
+    hidden: false,
+    title: "",
+    scrollTop: 0,
+    scrollHeight: 100,
+    clientHeight: 100,
+    dataset: {},
+    style: {
+      setProperty(k, v) {
+        this[k] = v;
+      },
+    },
+    attributes: new Map(),
+    children: [],
+    parentElement: null,
+    classList: makeClassList(),
+    get innerHTML() {
+      return _innerHTML;
+    },
+    set innerHTML(val) {
+      _innerHTML = String(val);
+      if (_innerHTML === "") this.children = [];
+    },
+    append(...nodes) {
+      for (const node of nodes) {
+        if (node && typeof node === "object") node.parentElement = this;
+        this.children.push(node);
+      }
+    },
+    prepend(...nodes) {
+      for (const node of nodes) {
+        if (node && typeof node === "object") node.parentElement = this;
+      }
+      this.children.unshift(...nodes);
+    },
+    replaceChildren(...nodes) {
+      this.children = [];
+      this.append(...nodes);
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = listeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatchEvent(evt) {
+      const list = listeners.get(evt.type) || [];
+      for (const fn of [...list]) fn.call(this, evt);
+    },
+    click() {
+      this.dispatchEvent({ type: "click", target: this, preventDefault() {}, stopPropagation() {} });
+    },
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+      if (k.startsWith("data-")) {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+        this.dataset[camel] = String(v);
+      }
+    },
+    getAttribute(k) {
+      return this.attributes.has(k) ? this.attributes.get(k) : null;
+    },
+    removeAttribute(k) {
+      this.attributes.delete(k);
+    },
+    closest() {
+      return null;
+    },
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null;
+    },
+    querySelectorAll(sel) {
+      const matches = [];
+      const walk = (node) => {
+        if (!node || typeof node !== "object" || !node.children) return;
+        for (const child of node.children) {
+          if (child && typeof child === "object") {
+            if (sel.startsWith(".") && child.className?.split(/\s+/).includes(sel.slice(1))) {
+              matches.push(child);
+            } else if (sel.startsWith("#") && child.id === sel.slice(1)) {
+              matches.push(child);
+            }
+            walk(child);
+          }
+        }
+      };
+      walk(this);
+      return matches;
+    },
+    focus() {},
+    requestSubmit() {
+      this.dispatchEvent({ type: "submit", target: this, preventDefault() {}, stopPropagation() {} });
+    },
+  };
+  return el;
+}
+
+function createHarness(options = {}) {
+  const elements = new Map();
+  const getEl = (id) => {
+    if (!elements.has(id)) {
+      const el = makeEl("div", id);
+      if (
+        id === "channel-view" ||
+        id === "ch-call-stage" ||
+        id === "ch-call-bar" ||
+        id === "ch-call-self-pip" ||
+        id === "ch-call-self-canvas" ||
+        id === "ch-call-remote-canvas" ||
+        id === "ch-call-opts-menu" ||
+        id === "ch-waiting-banner" ||
+        id === "home-active-call-bar" ||
+        id === "incoming-call-overlay" ||
+        id === "gaming-call-banner" ||
+        id === "qr-sheet" ||
+        id === "wizard-sheet" ||
+        id === "ch-active-call" ||
+        id === "ch-call-unread" ||
+        id === "ch-call-chat-unread"
+      ) {
+        el.hidden = true;
+      }
+      elements.set(id, el);
+    }
+    return elements.get(id);
+  };
+
+  const homeTabChats = makeEl("button");
+  homeTabChats.dataset.homeTab = "chats";
+  const homeTabRooms = makeEl("button");
+  homeTabRooms.dataset.homeTab = "rooms";
+  const qrTabCreate = makeEl("button");
+  qrTabCreate.dataset.qrTab = "create";
+  const qrTabJoin = makeEl("button");
+  qrTabJoin.dataset.qrTab = "join";
+  const qrTabDevice = makeEl("button");
+  qrTabDevice.dataset.qrTab = "device";
+
+  const docListeners = new Map();
+  const doc = {
+    hidden: false,
+    activeElement: null,
+    documentElement: makeEl("html"),
+    getElementById: getEl,
+    createElement: (tag) => makeEl(tag),
+    createTextNode: (text) => ({ nodeType: 3, textContent: String(text) }),
+    importNode: (node) => node,
+    querySelectorAll(sel) {
+      if (sel === "#home-tabs button") return [homeTabChats, homeTabRooms];
+      if (sel === "#qr-mode-tabs button") return [qrTabCreate, qrTabJoin, qrTabDevice];
+      return [];
+    },
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null;
+    },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    dispatchEvent(evt) {
+      for (const fn of docListeners.get(evt.type) || []) fn(evt);
+    },
+  };
+
+  const listeners = new Map();
+  const invokeLog = [];
+  const viewLog = [];
+  const enterRoomCalls = [];
+  const directStartCalls = [];
+  const directFinishCalls = [];
+  const screenViews = [];
+  const toasts = [];
+  const presenceSyncs = [];
+  const storeData = new Map(Object.entries(options.store || {}));
+  let iconCounter = 0;
+
+  const win = {
+    document: doc,
+    DirectCallHost: {
+      async start(joined, opts) {
+        directStartCalls.push({ joined, opts });
+        context.call.mode = "direct";
+        context.call.me = joined.me;
+        context.call.directChannelId = opts.channelId;
+        context.call.directChannelName = opts.channelName;
+        context.call.directVideo = Boolean(opts.video);
+        context.call.hosting = opts.hosting ? { name: opts.channelName, direct: true } : null;
+        context.call.peers = new Map((joined.peers || []).map((p) => [p.id, p]));
+        if (opts.video) {
+          context.call.camera = true;
+          context.call.cameraId = "front";
+          win.onDirectCallUpdate?.({
+            type: "camera-changed",
+            camera: true,
+            cameraId: "front",
+            cameraViewers: 0,
+          });
+        }
+      },
+      finish(reason = null) {
+        directFinishCalls.push(reason);
+        const wasDirect = context.call.mode === "direct";
+        const chId = context.call.directChannelId;
+        context.call.mode = null;
+        context.call.me = null;
+        context.call.camera = false;
+        context.call.hosting = null;
+        context.call.directChannelId = null;
+        context.call.peers.clear();
+        if (wasDirect) {
+          win.onDirectCallUpdate?.({ type: "ended", reason, channelId: chId });
+        }
+      },
+      toggleMic() {},
+      toggleDeafen() {},
+      toggleCamera() {},
+      flipCamera() {},
+      setPeerVolume() {},
+      getPeer() {
+        return context.call.peers.values().next().value ?? null;
+      },
+      isActive() {
+        return context.call.mode === "direct" && Boolean(context.call.me);
+      },
+    },
+  };
+
+  const context = vm.createContext({
+    $: getEl,
+    window: win,
+    document: doc,
+    navigator: { clipboard: { writeText: async () => {} } },
+    CSS: { escape: (s) => String(s) },
+    DOMParser: class {
+      parseFromString() {
+        return { documentElement: makeEl("svg") };
+      }
+    },
+    Intl,
+    Map,
+    Set,
+    Date,
+    Object,
+    Array,
+    Math,
+    JSON,
+    Number,
+    String,
+    Boolean,
+    Promise,
+    console,
+    setTimeout: (fn) => {
+      return { fn, unref() {} };
+    },
+    clearTimeout() {},
+    setInterval: (fn) => {
+      return { fn, unref() {} };
+    },
+    clearInterval() {},
+    isAndroid: Boolean(options.isAndroid),
+    currentMode: options.currentMode || "voice",
+    androidBridge: {
+      syncPresence: (cfg, enabled) => presenceSyncs.push({ cfg, enabled }),
+      prepareCall: () => {},
+      callStarted: () => {},
+      callEnded: () => {},
+      dismissIncomingCall: () => {},
+      networkType: () => "wifi",
+      ...(options.androidBridge || {}),
+    },
+    call: {
+      mode: null,
+      me: null,
+      hosting: null,
+      camera: false,
+      cameraId: "",
+      directChannelId: null,
+      peers: new Map(),
+    },
+    store: {
+      get: (k, d) => (storeData.has(k) ? storeData.get(k) : d),
+      set: (k, v) => storeData.set(k, v),
+    },
+    icon: (name, crossed = false) => {
+      const svg = makeEl("svg");
+      svg.dataset.iconName = String(name);
+      svg.dataset.crossed = String(Boolean(crossed));
+      svg.dataset.seq = String(++iconCounter);
+      return svg;
+    },
+    paintAvatar: (el, name) => {
+      el.textContent = (name || "?")[0];
+    },
+    toast: (msg) => toasts.push(msg),
+    errorText: (e) => (e && e.message ? e.message : String(e)),
+    showView: (name) => {
+      viewLog.push(name);
+      getEl("connect-view").hidden = name !== "connect";
+      getEl("room-view").hidden = name !== "room";
+      getEl("channel-view").hidden = name !== "channel";
+    },
+    enterRoom: async (...args) => {
+      enterRoomCalls.push(args);
+    },
+    leaveRoom: () => {},
+    prepareAudio: async () => {},
+    stopMicTest: async () => {},
+    audioRoute: () => "auto",
+    setAudioRoute: () => {},
+    formValues: () => ({ name: "Иван", input: "", output: "" }),
+    renderWho: () => {},
+    closeSettings: () => {},
+    chooseDevice: async () => {},
+    startCamera: () => {},
+    createScreenView: (cfg) => {
+      const sv = {
+        cfg,
+        stopped: false,
+        stop() {
+          this.stopped = true;
+        },
+        setLayer(layer) {
+          cfg.camera.layer = layer;
+        },
+      };
+      screenViews.push(sv);
+      return sv;
+    },
+    listen: (name, fn) => {
+      listeners.set(name, fn);
+      return Promise.resolve(() => listeners.delete(name));
+    },
+    invoke: async (cmd, args = {}) => {
+      invokeLog.push({ cmd, args });
+      if (options.onInvoke) {
+        return options.onInvoke(cmd, args, invokeLog);
+      }
+      if (cmd === "get_profile") {
+        return {
+          userId: "u-ivan",
+          deviceId: "d-pc",
+          name: "Иван",
+          simpleMode: false,
+          backgroundEnabled: true,
+          deviceLabel: "с ПК",
+        };
+      }
+      if (cmd === "list_channels") {
+        return options.channels || [
+          { id: "ch-a", name: "Мама", unread: 0, lastText: "Привет", lastTimeMs: 1000, activeCall: null },
+          { id: "ch-b", name: "Брат", unread: 0, lastText: "Здорово", lastTimeMs: 2000, activeCall: null },
+        ];
+      }
+      if (cmd === "get_channel_messages") return options.messages?.[args.channelId] || [];
+      if (cmd === "channels_presence_config") return "{}";
+      if (cmd === "start_channel_call") {
+        return {
+          callId: args.channelId === "ch-a" ? 101 : 202,
+          channelId: args.channelId,
+          channelName: args.channelId === "ch-a" ? "Мама" : "Брат",
+          video: Boolean(args.video),
+          hosting: true,
+          joined: {
+            me: { id: 1, name: "Иван", muted: false, deafened: false, camera: Boolean(args.video) },
+            peers: [{ id: 2, name: "Мама", muted: false, deafened: false, camera: true }],
+            eventToken: 1,
+          },
+        };
+      }
+      if (cmd === "answer_channel_call") {
+        return {
+          callId: args.callId,
+          channelId: args.channelId,
+          channelName: args.channelId === "ch-a" ? "Мама" : "Брат",
+          video: Boolean(args.video),
+          hosting: false,
+          joined: {
+            me: { id: 1, name: "Иван", muted: false, deafened: false, camera: Boolean(args.video) },
+            peers: [{ id: 2, name: "Мама", muted: false, deafened: false, camera: Boolean(args.video) }],
+            eventToken: 2,
+          },
+        };
+      }
+      return undefined;
+    },
+  });
+
+  vm.runInContext(channelsCode, context);
+
+  return {
+    context,
+    win,
+    doc,
+    getEl,
+    listeners,
+    invokeLog,
+    viewLog,
+    enterRoomCalls,
+    directStartCalls,
+    directFinishCalls,
+    screenViews,
+    toasts,
+    presenceSyncs,
+    flush: async () => {
+      for (let i = 0; i < 30; i++) await Promise.resolve();
+    },
+    emit: async (name, payload) => {
+      const fn = listeners.get(name);
+      assert(fn, `Не зарегистрирован слушатель ${name}`);
+      await fn({ payload });
+    },
+  };
+}
+
+test("звонок 1-на-1 запускается внутри чата без перехода в room-view", async () => {
+  const h = createHarness();
+  await h.flush();
+
+  // Открываем чат ch-a и запускаем видеозвонок.
+  const firstCard = h.getEl("channel-list").children[0];
+  assert(firstCard, "ожидалась карточка чата");
+  firstCard.children[0].click();
+  await h.flush();
+
+  h.getEl("ch-video-btn").click();
+  await h.flush();
+
+  assert.equal(h.directStartCalls.length, 1, "должен вызываться DirectCallHost.start");
+  assert.equal(h.enterRoomCalls.length, 0, "enterRoom не должен вызываться для 1-на-1 звонка");
+  assert(!h.viewLog.includes("room"), "не должно быть перехода в room-view");
+  assert.equal(h.getEl("ch-call-stage").hidden, false, "#ch-call-stage должен быть показан");
+  assert.equal(h.getEl("channel-view").hidden, false, "пользователь остаётся в #channel-view");
+
+  const remoteSub = h.screenViews.find((v) => v.cfg.peer === 2);
+  assert(remoteSub, "должна создаться подписка createScreenView на видео собеседника");
+  assert.equal(remoteSub.cfg.camera.layer, 2, "видео собеседника должно запрашиваться на layer: 2");
+});
+
+test("переключение звонка дожидается завершения предыдущего end_channel_call", async () => {
+  const order = [];
+  let releaseEndA;
+  const endAPromise = new Promise((resolve) => {
+    releaseEndA = resolve;
+  });
+  const h = createHarness({
+    onInvoke: async (cmd, args) => {
+      if (cmd === "get_profile") {
+        return { userId: "u-ivan", deviceId: "d-pc", name: "Иван", simpleMode: false, backgroundEnabled: true };
+      }
+      if (cmd === "list_channels") {
+        return [
+          { id: "ch-a", name: "Мама", unread: 0, lastText: null, lastTimeMs: null, activeCall: null },
+          { id: "ch-b", name: "Брат", unread: 0, lastText: null, lastTimeMs: null, activeCall: null },
+        ];
+      }
+      if (cmd === "get_channel_messages") return [];
+      if (cmd === "channels_presence_config") return "{}";
+      if (cmd === "start_channel_call") {
+        order.push(`start:${args.channelId}`);
+        return {
+          callId: args.channelId === "ch-a" ? 111 : 222,
+          channelId: args.channelId,
+          channelName: args.channelId === "ch-a" ? "Мама" : "Брат",
+          video: Boolean(args.video),
+          hosting: true,
+          joined: { me: { id: 1, name: "Иван", muted: false, deafened: false }, peers: [], eventToken: 1 },
+        };
+      }
+      if (cmd === "end_channel_call") {
+        order.push(`end-begin:${args.channelId}`);
+        if (args.channelId === "ch-a") await endAPromise;
+        order.push(`end-done:${args.channelId}`);
+        return undefined;
+      }
+      return undefined;
+    },
+  });
+  await h.flush();
+
+  // Стартуем звонок A.
+  h.getEl("channel-list").children[0].children[0].click();
+  await h.flush();
+  h.getEl("ch-audio-btn").click();
+  await h.flush();
+  assert.deepEqual(order, ["start:ch-a"]);
+
+  // Возвращаемся в список, открываем B и звоним B пока end_channel_call для A висит.
+  h.getEl("ch-back-btn").click();
+  await h.flush();
+  h.getEl("channel-list").children[1].children[0].click();
+  await h.flush();
+  h.getEl("ch-audio-btn").click();
+  await h.flush();
+
+  assert.deepEqual(order, ["start:ch-a", "end-begin:ch-a"], "start B не должен запускаться до завершения end A");
+
+  releaseEndA();
+  await h.flush();
+  assert.deepEqual(order, ["start:ch-a", "end-begin:ch-a", "end-done:ch-a", "start:ch-b"]);
+});
+
+test("channel-call-host-switch безопасно завершает звонок при отмене или ошибке", async () => {
+  // Случай 1: отмена (hangup) во время switch_channel_call_host.
+  let resolveSwitch;
+  let disconnectCount = 0;
+  const h1 = createHarness({
+    onInvoke: async (cmd, args) => {
+      if (cmd === "get_profile") {
+        return { userId: "u-ivan", deviceId: "d-pc", name: "Иван", simpleMode: false, backgroundEnabled: true };
+      }
+      if (cmd === "list_channels") {
+        return [{ id: "ch-a", name: "Мама", unread: 0, lastText: null, lastTimeMs: null, activeCall: null }];
+      }
+      if (cmd === "get_channel_messages") return [];
+      if (cmd === "channels_presence_config") return "{}";
+      if (cmd === "start_channel_call") {
+        return {
+          callId: 301,
+          channelId: "ch-a",
+          channelName: "Мама",
+          video: false,
+          hosting: true,
+          joined: { me: { id: 1, name: "Иван", muted: false, deafened: false }, peers: [], eventToken: 1 },
+        };
+      }
+      if (cmd === "switch_channel_call_host") {
+        return new Promise((resolve) => {
+          resolveSwitch = resolve;
+        });
+      }
+      if (cmd === "disconnect") {
+        disconnectCount++;
+        return undefined;
+      }
+      return undefined;
+    },
+  });
+  await h1.flush();
+  h1.getEl("channel-list").children[0].children[0].click();
+  await h1.flush();
+  h1.getEl("ch-audio-btn").click();
+  await h1.flush();
+
+  const switching = h1.emit("channel-call-host-switch", {
+    channelId: "ch-a",
+    callId: 301,
+    hostInvite: "poi-new",
+  });
+  h1.getEl("ch-call-end-btn").click();
+  await h1.flush();
+  resolveSwitch({ me: { id: 1, name: "Иван", muted: false, deafened: false }, peers: [], eventToken: 2 });
+  await switching;
+  await h1.flush();
+  assert.equal(disconnectCount, 1, "при отмене во время переключения хоста должен вызваться disconnect без TypeError");
+  assert.equal(h1.getEl("ch-call-stage").hidden, true);
+
+  // Случай 2: ошибка switch_channel_call_host закрывает сцену звонка.
+  const h2 = createHarness({
+    onInvoke: async (cmd) => {
+      if (cmd === "get_profile") {
+        return { userId: "u-ivan", deviceId: "d-pc", name: "Иван", simpleMode: false, backgroundEnabled: true };
+      }
+      if (cmd === "list_channels") {
+        return [{ id: "ch-a", name: "Мама", unread: 0, lastText: null, lastTimeMs: null, activeCall: null }];
+      }
+      if (cmd === "get_channel_messages") return [];
+      if (cmd === "channels_presence_config") return "{}";
+      if (cmd === "start_channel_call") {
+        return {
+          callId: 302,
+          channelId: "ch-a",
+          channelName: "Мама",
+          video: true,
+          hosting: true,
+          joined: { me: { id: 1, name: "Иван", muted: false, deafened: false }, peers: [], eventToken: 1 },
+        };
+      }
+      if (cmd === "switch_channel_call_host") {
+        throw new Error("хост недоступен");
+      }
+      return undefined;
+    },
+  });
+  await h2.flush();
+  h2.getEl("channel-list").children[0].children[0].click();
+  await h2.flush();
+  h2.getEl("ch-video-btn").click();
+  await h2.flush();
+  assert.equal(h2.getEl("ch-call-stage").hidden, false);
+
+  await h2.emit("channel-call-host-switch", {
+    channelId: "ch-a",
+    callId: 302,
+    hostInvite: "poi-bad",
+  });
+  await h2.flush();
+  assert.equal(h2.getEl("ch-call-stage").hidden, true, "ошибка переключения хоста должна закрыть сцену звонка");
+  assert.equal(h2.win.DirectCallHost.isActive(), false);
+  assert(h2.toasts.some((t) => t.includes("хост недоступен")));
+});
+
+test("glare-join автоматически переключается на входящий оффер без зависания", async () => {
+  const h = createHarness();
+  await h.flush();
+
+  h.getEl("channel-list").children[0].children[0].click();
+  await h.flush();
+  h.getEl("ch-audio-btn").click();
+  await h.flush();
+
+  await h.emit("channel-call-glare-join", {
+    callId: 777,
+    channelId: "ch-a",
+    channelName: "Мама",
+    video: true,
+    hostInvite: "poi-mom",
+    callerId: "u-aaa",
+    callerName: "Мама",
+    symmetricNat: false,
+    onWifi: true,
+    startedMs: 1000,
+    answered: false,
+  });
+  await h.flush();
+
+  const answered = h.invokeLog.find((c) => c.cmd === "answer_channel_call");
+  assert(answered, "glare-join должен вызвать answer_channel_call");
+  assert.equal(answered.args.channelId, "ch-a");
+  assert.equal(answered.args.callId, 777);
+  assert.equal(h.getEl("ch-call-stage").hidden, false);
+  assert.equal(
+    h.invokeLog.some((c) => c.cmd === "end_channel_call" && c.args.callId === 777),
+    false,
+    "нельзя отправлять end_channel_call для нового входящего оффера glare",
+  );
+});
+
+test("повторное сообщение и channel-ack не дергают syncAndroidPresence и патчат галочки точечно", async () => {
+  const initialMsgs = [
+    {
+      id: 1,
+      channelId: "ch-a",
+      senderId: "u-ivan",
+      deviceId: "d-pc",
+      senderName: "Иван",
+      deviceLabel: "с ПК",
+      timeMs: 1000,
+      text: "Первое",
+      status: "sent",
+    },
+    {
+      id: 2,
+      channelId: "ch-a",
+      senderId: "u-ivan",
+      deviceId: "d-pc",
+      senderName: "Иван",
+      deviceLabel: "с ПК",
+      timeMs: 2000,
+      text: "Второе",
+      status: "sent",
+    },
+  ];
+  const h = createHarness({ messages: { "ch-a": initialMsgs } });
+  await h.flush();
+
+  const initialSyncs = h.presenceSyncs.length;
+  assert.equal(initialSyncs, 1, "syncAndroidPresence вызывается один раз при инициализации");
+
+  h.getEl("channel-list").children[0].children[0].click();
+  await h.flush();
+
+  const box = h.getEl("ch-messages");
+  assert.equal(box.children.length, 2);
+  const row1Before = box.children[0];
+  const row2Before = box.children[1];
+
+  // Приходит новое входящее сообщение — syncAndroidPresence не вызывается, старые строки сохраняются.
+  await h.emit("channel-message", {
+    id: 3,
+    channelId: "ch-a",
+    senderId: "u-mom",
+    deviceId: "d-phone",
+    senderName: "Мама",
+    deviceLabel: "",
+    timeMs: 3000,
+    text: "Привет!",
+    status: "delivered",
+  });
+  await h.flush();
+  assert.equal(h.presenceSyncs.length, initialSyncs, "channel-message не должен дёргать syncAndroidPresence");
+  assert.equal(box.children.length, 3);
+  assert.equal(box.children[0], row1Before, "старые DOM-узлы не должны пересоздаваться");
+  assert.equal(box.children[1], row2Before, "старые DOM-узлы не должны пересоздаваться");
+
+  const status1Before = row1Before.querySelector(".ch-msg-status");
+  const status2Before = row2Before.querySelector(".ch-msg-status");
+  assert(status1Before && status2Before, "у исходящих сообщений должен быть контейнер .ch-msg-status");
+  const icon2SeqBefore = status2Before.children[0].dataset.seq;
+
+  // Приходит ACK только для сообщения id=1.
+  await h.emit("channel-ack", { channelId: "ch-a", ids: [1] });
+  await h.flush();
+
+  assert.equal(h.presenceSyncs.length, initialSyncs, "channel-ack не должен дёргать syncAndroidPresence");
+  assert.equal(box.children[0], row1Before, "ACK не должен пересоздавать строку");
+  assert.equal(status1Before.children[0].dataset.iconName, "checks", "у сообщения 1 должна стать двойная галочка");
+  assert.equal(status2Before.children[0].dataset.iconName, "check", "у сообщения 2 должна остаться одна галочка");
+  assert.equal(status2Before.children[0].dataset.seq, icon2SeqBefore, "иконка сообщения 2 не должна перерисовываться");
+});
