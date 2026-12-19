@@ -4,8 +4,8 @@
 //! Media Foundation сама переводит в NV12 (в том числе из MJPEG, в котором
 //! многие камеры отдают 720p).
 
-use std::sync::{Arc, Mutex, mpsc};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
@@ -145,8 +145,10 @@ pub fn open(id: &str) -> anyhow::Result<Box<dyn CameraSource>> {
         )?;
         let (sender, samples) = mpsc::sync_channel(1);
         let format = Arc::new(Mutex::new(None));
+        let flushed = Arc::new((Mutex::new(false), Condvar::new()));
         let callback: IMFSourceReaderCallback =
-            SampleCallback { sender, format: Arc::clone(&format) }.into();
+            SampleCallback { sender, format: Arc::clone(&format), flushed: Arc::clone(&flushed) }
+                .into();
         let mut reader_attributes = None;
         MFCreateAttributes(&mut reader_attributes, 2)?;
         let reader_attributes = reader_attributes.context("пустые атрибуты")?;
@@ -162,56 +164,58 @@ pub fn open(id: &str) -> anyhow::Result<Box<dyn CameraSource>> {
             })
             .context("не удалось читать кадры камеры")?;
 
-        let native = choose_mode(&reader)?;
-        let output = MFCreateMediaType()?;
-        output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-        output.SetUINT64(&MF_MT_FRAME_SIZE, native.GetUINT64(&MF_MT_FRAME_SIZE)?)?;
-        if let Ok(rate) = native.GetUINT64(&MF_MT_FRAME_RATE) {
-            output.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
-        }
-        reader
-            .SetCurrentMediaType(STREAM, None, &output)
-            .context("камера не отдаёт кадры в нужном формате")?;
-        *format.lock().unwrap() = Some(Format::current(&reader)?);
-        Ok(Box::new(WindowsCamera { reader, format, samples, pending: false, _mf: mf }))
+        let current = configure_mode(&reader)?;
+        *format.lock().unwrap() = Some(current);
+        Ok(Box::new(WindowsCamera {
+            reader: Some(reader),
+            format,
+            flushed,
+            samples,
+            pending: false,
+            _mf: mf,
+        }))
     }
 }
 
 const STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
-/// Выбирает режим камеры: высота ближе всего к 720 (не больше), частота —
-/// не меньше 25 к/с, если такая есть. Возвращает принятый режим.
-unsafe fn choose_mode(reader: &IMFSourceReader) -> anyhow::Result<IMFMediaType> {
+fn format_priority(subtype: GUID) -> Option<u8> {
+    if subtype == MFVideoFormat_NV12 {
+        Some(0)
+    } else if [MFVideoFormat_YUY2, MFVideoFormat_I420, MFVideoFormat_IYUV, MFVideoFormat_UYVY]
+        .contains(&subtype)
+    {
+        Some(1)
+    } else if subtype == MFVideoFormat_MJPG {
+        Some(2)
+    } else if [MFVideoFormat_RGB24, MFVideoFormat_RGB32].contains(&subtype) {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// Перебирает режимы камеры по приоритету (fps >= 25, близость высоты к 720,
+/// формат NV12 < YUY2/I420/IYUV/UYVY < MJPG < RGB, затем частота) до первого,
+/// который примут и вход, и выход NV12.
+unsafe fn configure_mode(reader: &IMFSourceReader) -> anyhow::Result<Format> {
     unsafe {
-        let mut best: Option<(i64, IMFMediaType)> = None;
+        let mut candidates: Vec<((i64, i64, u8, i64), IMFMediaType)> = Vec::new();
         for index in 0.. {
             let Ok(native) = reader.GetNativeMediaType(STREAM, index) else { break };
             let Ok(size) = native.GetUINT64(&MF_MT_FRAME_SIZE) else { continue };
             let (w, h) = ((size >> 32) as u32, size as u32);
             let Ok(subtype) = native.GetGUID(&MF_MT_SUBTYPE) else { continue };
-            if w < 2
-                || h < 2
-                || ![
-                    MFVideoFormat_NV12,
-                    MFVideoFormat_YUY2,
-                    MFVideoFormat_MJPG,
-                    MFVideoFormat_I420,
-                    MFVideoFormat_IYUV,
-                    MFVideoFormat_UYVY,
-                    MFVideoFormat_RGB24,
-                    MFVideoFormat_RGB32,
-                ]
-                .contains(&subtype)
-            {
+            let Some(format_rank) = format_priority(subtype) else { continue };
+            if w < 2 || h < 2 {
                 continue;
             }
             let fps = native.GetUINT64(&MF_MT_FRAME_RATE).map_or(30.0, |rate| {
                 let (num, den) = ((rate >> 32) as u32, rate as u32);
                 if den == 0 { 0.0 } else { f64::from(num) / f64::from(den) }
             });
-            // Меньше — лучше: сначала частота, потом близость высоты к 720
-            // (больше 720 — хуже: лишняя работа на масштабирование).
+            // Меньше — лучше: сначала частота >= 25 к/с, потом близость высоты к 720
+            // (больше 720 — хуже), затем формат с меньшим преобразованием и fps ближе к 30.
             let fps_penalty = if fps + 0.5 >= 25.0 { 0 } else { 10_000 };
             let height_penalty = if h <= WANT_HEIGHT {
                 i64::from(WANT_HEIGHT - h)
@@ -219,14 +223,36 @@ unsafe fn choose_mode(reader: &IMFSourceReader) -> anyhow::Result<IMFMediaType> 
                 i64::from(h - WANT_HEIGHT) * 2
             };
             let fps_bonus = -((fps.min(WANT_FPS)) as i64);
-            let score = fps_penalty + height_penalty * 10 + fps_bonus;
-            if best.as_ref().is_none_or(|(s, ..)| score < *s) {
-                best = Some((score, native));
+            candidates.push(((fps_penalty, height_penalty, format_rank, fps_bonus), native));
+        }
+        anyhow::ensure!(!candidates.is_empty(), "камера не сообщает режимы съёмки");
+        candidates.sort_by_key(|(key, _)| *key);
+
+        let mut last_err = None;
+        for (_, native) in candidates {
+            if let Err(e) = reader.SetCurrentMediaType(STREAM, None, &native) {
+                last_err = Some(anyhow::Error::from(e).context("режим камеры не включился"));
+                continue;
+            }
+            let output = MFCreateMediaType()?;
+            output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+            let Ok(size) = native.GetUINT64(&MF_MT_FRAME_SIZE) else { continue };
+            output.SetUINT64(&MF_MT_FRAME_SIZE, size)?;
+            if let Ok(rate) = native.GetUINT64(&MF_MT_FRAME_RATE) {
+                output.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
+            }
+            if let Err(e) = reader.SetCurrentMediaType(STREAM, None, &output) {
+                last_err =
+                    Some(anyhow::Error::from(e).context("камера не отдаёт кадры в нужном формате"));
+                continue;
+            }
+            match Format::current(reader) {
+                Ok(format) => return Ok(format),
+                Err(e) => last_err = Some(e),
             }
         }
-        let (_, native) = best.context("камера не сообщает режимы съёмки")?;
-        reader.SetCurrentMediaType(STREAM, None, &native).context("режим камеры не включился")?;
-        Ok(native)
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("камера не отдаёт кадры в нужном формате")))
     }
 }
 
@@ -250,7 +276,8 @@ impl Format {
             let (width, height) = ((size >> 32) as u32, size as u32);
             anyhow::ensure!(width >= 2 && height >= 2, "камера сообщила неверный размер кадра");
             let stride = media.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(width) as i32;
-            let stride = if stride >= 0 { stride.max(width.try_into()?) } else { stride };
+            anyhow::ensure!(stride >= 0, "камера использует неподдерживаемый отрицательный шаг");
+            let stride = stride.max(width.try_into()?);
             Ok(Self { width, height, stride })
         }
     }
@@ -362,6 +389,7 @@ enum Sample {
 struct SampleCallback {
     sender: mpsc::SyncSender<anyhow::Result<Sample>>,
     format: Arc<Mutex<Option<Format>>>,
+    flushed: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl IMFSourceReaderCallback_Impl for SampleCallback_Impl {
@@ -402,6 +430,10 @@ impl IMFSourceReaderCallback_Impl for SampleCallback_Impl {
     }
 
     fn OnFlush(&self, _: u32) -> windows::core::Result<()> {
+        let (lock, cvar) = &*self.flushed;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        cvar.notify_all();
         Ok(())
     }
     fn OnEvent(&self, _: u32, _: Ref<'_, IMFMediaEvent>) -> windows::core::Result<()> {
@@ -410,8 +442,9 @@ impl IMFSourceReaderCallback_Impl for SampleCallback_Impl {
 }
 
 struct WindowsCamera {
-    reader: IMFSourceReader,
+    reader: Option<IMFSourceReader>,
     format: Arc<Mutex<Option<Format>>>,
+    flushed: Arc<(Mutex<bool>, Condvar)>,
     samples: mpsc::Receiver<anyhow::Result<Sample>>,
     pending: bool,
     _mf: MfSession,
@@ -419,8 +452,9 @@ struct WindowsCamera {
 
 impl CameraSource for WindowsCamera {
     fn frame(&mut self, deadline: Instant) -> anyhow::Result<Option<I420>> {
+        let reader = self.reader.as_ref().context("камера отключилась")?;
         if !self.pending {
-            unsafe { self.reader.ReadSample(STREAM, 0, None, None, None, None) }
+            unsafe { reader.ReadSample(STREAM, 0, None, None, None, None) }
                 .context("не удалось запросить кадр камеры")?;
             self.pending = true;
         }
@@ -429,7 +463,7 @@ impl CameraSource for WindowsCamera {
                 self.pending = false;
                 match sample? {
                     Sample::FormatChanged => {
-                        *self.format.lock().unwrap() = Some(Format::current(&self.reader)?);
+                        *self.format.lock().unwrap() = Some(Format::current(reader)?);
                         Ok(None)
                     }
                     Sample::Frame(frame) => Ok(frame),
@@ -443,9 +477,16 @@ impl CameraSource for WindowsCamera {
 
 impl Drop for WindowsCamera {
     fn drop(&mut self) {
-        // В асинхронном режиме Flush возвращается до вызова OnFlush.
-        unsafe {
-            let _ = self.reader.Flush(STREAM);
+        // В асинхронном режиме Flush возвращается до вызова OnFlush; ждём сигнал
+        // (не дольше 2 с) и освобождаем reader до MFShutdown/CoUninitialize.
+        if let Some(reader) = self.reader.take() {
+            let flush_ok = unsafe { reader.Flush(STREAM) }.is_ok();
+            if flush_ok {
+                let (lock, cvar) = &*self.flushed;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = cvar.wait_timeout_while(guard, Duration::from_secs(2), |done| !*done);
+            }
+            drop(reader);
         }
     }
 }

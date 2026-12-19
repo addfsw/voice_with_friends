@@ -1,6 +1,7 @@
 //! Проверочная камера: движущаяся картинка 1280×720, 30 к/с. Нужна, чтобы
 //! проверить видео в комнате на компьютере без веб-камеры.
 
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::{CameraSource, I420};
@@ -14,24 +15,44 @@ const FRAME_TIME: Duration = Duration::from_millis(33);
 pub struct FakeCamera {
     next: Instant,
     n: u32,
+    stop: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl FakeCamera {
     pub fn new() -> Self {
-        Self { next: Instant::now(), n: 0 }
+        Self { next: Instant::now(), n: 0, stop: Arc::default() }
+    }
+
+    fn wait_until(&self, target: Instant) -> bool {
+        let (lock, cvar) = &*self.stop;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (done, _) = cvar
+            .wait_timeout_while(guard, target.saturating_duration_since(Instant::now()), |s| !*s)
+            .unwrap_or_else(|e| e.into_inner());
+        *done
     }
 }
 
 impl CameraSource for FakeCamera {
     fn frame(&mut self, deadline: Instant) -> anyhow::Result<Option<I420>> {
         if self.next > deadline {
-            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            self.wait_until(deadline);
             return Ok(None);
         }
-        std::thread::sleep(self.next.saturating_duration_since(Instant::now()));
+        if self.wait_until(self.next) {
+            return Ok(None);
+        }
         self.next = (self.next + FRAME_TIME).max(Instant::now());
         self.n = self.n.wrapping_add(1);
         Ok(Some(picture(self.n)))
+    }
+
+    fn waker(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let stop = Arc::clone(&self.stop);
+        Some(Arc::new(move || {
+            *stop.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            stop.1.notify_all();
+        }))
     }
 }
 

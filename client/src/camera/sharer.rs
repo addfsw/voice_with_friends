@@ -11,10 +11,13 @@ use super::{CameraSource, I420, LAYERS};
 use crate::screen::VideoFrame;
 use crate::screen::codec::{self, H264Encoder};
 
+type Waker = Arc<dyn Fn() + Send + Sync>;
+
 /// Включённая камера. Останавливается при удалении.
 pub struct CameraSharer {
     stop: Arc<AtomicBool>,
     shared: Arc<Shared>,
+    waker: Option<Waker>,
     layers: u8,
     thread: Option<JoinHandle<()>>,
 }
@@ -63,7 +66,7 @@ impl CameraSharer {
                 crate::audio::lower_thread_priority();
                 let source = match open() {
                     Ok(source) => {
-                        let _ = opened_tx.send(Ok(()));
+                        let _ = opened_tx.send(Ok(source.waker()));
                         source
                     }
                     Err(e) => {
@@ -79,12 +82,12 @@ impl CameraSharer {
                 }
             })?
         };
-        match opened_rx.recv() {
-            Ok(Ok(())) => {}
+        let waker = match opened_rx.recv() {
+            Ok(Ok(waker)) => waker,
             Ok(Err(e)) => return Err(e),
             Err(_) => anyhow::bail!("поток камеры завершился"),
-        }
-        Ok(Self { stop, shared, layers, thread: Some(thread) })
+        };
+        Ok(Self { stop, shared, waker, layers, thread: Some(thread) })
     }
 
     /// Сколько слоёв отдаёт эта камера.
@@ -110,8 +113,12 @@ impl CameraSharer {
 
 impl Drop for CameraSharer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        if let Some(wake) = &self.waker {
+            wake();
+        }
         if let Some(t) = self.thread.take() {
+            t.thread().unpark();
             // При ошибке камеры её дескриптор освобождается на самом потоке захвата.
             if t.thread().id() != thread::current().id() {
                 let _ = t.join();
@@ -125,6 +132,8 @@ struct Encoders {
     layers: usize,
     shared: Arc<Shared>,
     encoders: [Option<H264Encoder>; CAMERA_LAYERS],
+    scratch: [Option<I420>; CAMERA_LAYERS],
+    columns: Vec<(usize, usize, u32)>,
     frame_no: [u32; CAMERA_LAYERS],
     /// Когда слою пора следующий кадр (у слоя 0 частота ниже, чем у камеры).
     due: [Instant; CAMERA_LAYERS],
@@ -138,6 +147,8 @@ impl Encoders {
             layers: usize::from(layers),
             shared,
             encoders: Default::default(),
+            scratch: Default::default(),
+            columns: Vec::new(),
             frame_no: [0; CAMERA_LAYERS],
             due: [Instant::now(); CAMERA_LAYERS],
             retry_key: [false; CAMERA_LAYERS],
@@ -161,6 +172,7 @@ impl Encoders {
     }
 
     /// Все слои сверяют срок с одним моментом получения кадра камеры.
+    /// Обход сверху вниз позволяет каскадно сжимать 720p → 360p → 180p (2×2 box-average).
     fn publish_frame(
         &mut self,
         frame: &I420,
@@ -168,15 +180,26 @@ impl Encoders {
         send: &mut impl FnMut(VideoFrame) -> bool,
         preview: &mut impl FnMut(VideoFrame),
     ) -> anyhow::Result<()> {
-        for layer in 0..self.layers {
+        let mut prev_scaled: Option<usize> = None;
+        for layer in (0..self.layers).rev() {
             let viewers = self.shared.viewers[layer].load(Ordering::Relaxed);
             if layer > 0 && viewers == 0 {
-                // Никто не смотрит — кодер не нужен. Новый начнёт с опорного кадра.
+                // Никто не смотрит — кодер и промежуточный буфер не нужны. Новый начнёт с опорного кадра.
                 self.encoders[layer] = None;
+                self.scratch[layer] = None;
                 continue;
             }
-            let Some(encoded) = self.encode(layer, frame, now)? else { continue };
+            let (Some(encoded), scaled_here) = self.encode(layer, frame, prev_scaled, now)? else {
+                continue;
+            };
+            if scaled_here {
+                prev_scaled = Some(layer);
+            }
             if layer == 0 {
+                if viewers == 0 {
+                    preview(encoded);
+                    continue;
+                }
                 preview(encoded.clone());
             }
             if viewers > 0 && !send(encoded) {
@@ -187,32 +210,49 @@ impl Encoders {
         Ok(())
     }
 
-    /// Сжимает кадр для слоя, если слою пора. `None` — рано или кодер пропустил кадр.
+    /// Сжимает кадр для слоя, если слою пора. Возвращает `(кадр, записан ли результат в scratch[layer])`.
     fn encode(
         &mut self,
         layer: usize,
         frame: &I420,
+        prev_scaled: Option<usize>,
         now: Instant,
-    ) -> anyhow::Result<Option<VideoFrame>> {
+    ) -> anyhow::Result<(Option<VideoFrame>, bool)> {
         let spec = LAYERS[layer];
         let frame_time = Duration::from_secs(1) / spec.fps;
         let flag = &self.shared.keyframe[layer];
         let external_key = flag.load(Ordering::Relaxed);
         // Немного раньше срока — можно: камера сама даёт кадры неровно.
         if now + frame_time / 4 < self.due[layer] && !external_key {
-            return Ok(None);
+            return Ok((None, false));
         }
         // Отстали (медленный кодер, пауза) — не догоняем пропущенные кадры.
         self.due[layer] =
             (self.due[layer] + frame_time).clamp(now + frame_time / 2, now + frame_time);
 
         let (w, h) = codec::fit(frame.width, frame.height, spec.max_height);
-        let scaled;
-        let image = if (frame.width, frame.height) == (w, h) {
-            frame
+        let scaled_here = if (frame.width, frame.height) == (w, h) {
+            false
         } else {
-            scaled = frame.scale(w, h);
-            &scaled
+            let use_prev = prev_scaled.filter(|&prev| {
+                prev > layer
+                    && self.scratch[prev].as_ref().is_some_and(|s| s.width >= w && s.height >= h)
+            });
+            if let Some(prev) = use_prev {
+                let (low, high) = self.scratch.split_at_mut(prev);
+                let src = high[0].as_ref().expect("проверен выше");
+                let dst = ensure_scratch(&mut low[layer], w, h);
+                src.scale_into(dst, &mut self.columns);
+            } else {
+                let dst = ensure_scratch(&mut self.scratch[layer], w, h);
+                frame.scale_into(dst, &mut self.columns);
+            }
+            true
+        };
+        let image = if scaled_here {
+            self.scratch[layer].as_ref().expect("заполнен выше")
+        } else {
+            frame
         };
         let encoder = &mut self.encoders[layer];
         if encoder.as_ref().is_none_or(|e| (e.width, e.height) != (image.width, image.height)) {
@@ -224,7 +264,7 @@ impl Encoders {
         let encoded = encoder.encode_yuv(image, want_key)?;
         self.retry_key[layer] =
             want_key && !encoded.as_ref().is_some_and(|(_, keyframe)| *keyframe);
-        let Some((data, keyframe)) = encoded else { return Ok(None) };
+        let Some((data, keyframe)) = encoded else { return Ok((None, scaled_here)) };
         let header = VideoHeader {
             frame: self.frame_no[layer],
             keyframe,
@@ -234,8 +274,16 @@ impl Encoders {
             layer: layer as u8,
         };
         self.frame_no[layer] = self.frame_no[layer].wrapping_add(1);
-        Ok(Some(VideoFrame { header, data }))
+        Ok((Some(VideoFrame { header, data }), scaled_here))
     }
+}
+
+fn ensure_scratch(slot: &mut Option<I420>, width: u32, height: u32) -> &mut I420 {
+    let replace = slot.as_ref().is_none_or(|s| (s.width, s.height) != (width, height));
+    if replace {
+        *slot = Some(I420::new(width, height));
+    }
+    slot.as_mut().expect("инициализирован выше")
 }
 
 #[cfg(test)]
@@ -369,5 +417,43 @@ mod tests {
         let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let second = rx.recv_timeout(Duration::from_millis(600)).unwrap();
         assert!(second - first < Duration::from_millis(600));
+    }
+
+    #[test]
+    fn drop_wakes_immediately_without_200ms_stall() {
+        let wake = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        struct Idle(Arc<(Mutex<bool>, std::sync::Condvar)>);
+        impl CameraSource for Idle {
+            fn frame(&mut self, deadline: Instant) -> anyhow::Result<Option<I420>> {
+                let (lock, cvar) = &*self.0;
+                let guard = lock.lock().unwrap();
+                let _ = cvar.wait_timeout_while(
+                    guard,
+                    deadline.saturating_duration_since(Instant::now()),
+                    |woken| !*woken,
+                );
+                Ok(None)
+            }
+
+            fn waker(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+                let wake = Arc::clone(&self.0);
+                Some(Arc::new(move || {
+                    *wake.0.lock().unwrap() = true;
+                    wake.1.notify_all();
+                }))
+            }
+        }
+        let sharer = CameraSharer::start_with(
+            move || Ok(Box::new(Idle(wake))),
+            1,
+            |_| true,
+            |_| {},
+            |e| panic!("{e}"),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let start = Instant::now();
+        drop(sharer);
+        assert!(start.elapsed() < Duration::from_millis(80), "drop занял {:?}", start.elapsed());
     }
 }

@@ -74,9 +74,9 @@ impl Inbox {
     }
 }
 
-/// Сколько кадров может ждать декодирования. Если декодер не успевает,
-/// лишние выбрасываются, и просим опорный кадр.
-const QUEUE: usize = 8;
+/// Сколько кадров одного собеседника может ждать декодирования. Если декодер
+/// не успевает, лишние дельта-кадры выбрасываются, а опорный вытесняет старые.
+const PEER_QUEUE: usize = 3;
 
 /// Не чаще этого просить опорный кадр у одного показывающего.
 const KEYFRAME_INTERVAL: Duration = Duration::from_millis(500);
@@ -99,15 +99,13 @@ struct Stream {
 }
 
 impl Stream {
-    /// Если потерян последний кадр, повторяем подавленный таймером запрос
-    /// даже когда у неподвижного экрана больше ни одного пакета не придёт.
-    fn ask(&mut self, from: PeerId, final_loss: bool, request: &mut impl FnMut(PeerId)) {
+    /// Если запрос опорного кадра подавлен ограничителем частоты, всегда ставим
+    /// таймер повтора: при неподвижном экране больше ни одного пакета может не прийти.
+    fn ask(&mut self, from: PeerId, request: &mut impl FnMut(PeerId)) {
         self.waiting_keyframe = true;
         let now = Instant::now();
         if let Some(due) = self.asked.map(|at| at + KEYFRAME_INTERVAL).filter(|at| *at > now) {
-            if final_loss {
-                self.retry = Some(due);
-            }
+            self.retry = Some(due);
         } else {
             self.asked = Some(now);
             self.retry = None;
@@ -140,7 +138,7 @@ impl Viewer {
                         let now = Instant::now();
                         for (id, stream) in &mut streams {
                             if stream.retry.is_some_and(|due| due <= now) {
-                                stream.ask(*id, false, &mut request_keyframe);
+                                stream.ask(*id, &mut request_keyframe);
                             }
                         }
                         continue;
@@ -163,31 +161,30 @@ impl Viewer {
                     },
                 };
                 let Some((header, data)) = frame else {
-                    stream.ask(from, true, &mut request_keyframe);
+                    stream.ask(from, &mut request_keyframe);
                     continue;
                 };
                 // Пропущенный кадр ломает все следующие до опорного: каждый
                 // кадр H.264 — это изменения относительно предыдущего.
                 let gap = stream.expected.is_some_and(|n| n != header.frame);
                 if !header.keyframe && (stream.waiting_keyframe || gap) {
-                    stream.ask(from, false, &mut request_keyframe);
+                    stream.ask(from, &mut request_keyframe);
                     continue;
                 }
                 stream.expected = Some(header.frame.wrapping_add(1));
-                // Получили опорный кадр для восстановления или продолжаем целый поток.
-                stream.retry = None;
                 match stream.decoder.decode(&data) {
                     Ok(Some((width, height, jpeg))) => {
                         stream.waiting_keyframe = false;
+                        stream.retry = None;
                         on_frame(ViewerFrame { from, width, height, jpeg });
                     }
-                    Ok(None) => stream.waiting_keyframe = false,
+                    Ok(None) => {}
                     Err(_) => {
                         // Декодер мог запутаться — начинаем заново с опорного кадра.
                         if let Ok(decoder) = H264Decoder::new() {
                             stream.decoder = decoder;
                         }
-                        stream.ask(from, true, &mut request_keyframe);
+                        stream.ask(from, &mut request_keyframe);
                     }
                 }
             }
@@ -195,12 +192,26 @@ impl Viewer {
         Ok(Self { inbox, thread: Some(thread) })
     }
 
-    /// Пришёл кадр от `from`. `false` — декодер не успевает, кадр выброшен
-    /// (поток сам попросит опорный кадр, когда освободится).
+    /// Пришёл кадр от `from`. `false` — очередь этого собеседника заполнена,
+    /// кадр выброшен (поток сам попросит опорный кадр, когда освободится).
+    /// Опорный кадр сбрасывает устаревшие кадры этого же собеседника.
     pub fn push(&self, from: PeerId, header: VideoHeader, data: Vec<u8>) -> bool {
         let mut pending = self.inbox.state.lock().unwrap();
-        let full =
-            pending.queue.iter().filter(|cmd| matches!(cmd, Command::Frame(..))).count() >= QUEUE;
+        if header.keyframe {
+            pending.queue.retain(|cmd| match cmd {
+                Command::Frame(p, ..) | Command::Lost(p) => *p != from,
+                Command::Forget(_) | Command::Retry => true,
+            });
+            pending.queue.push_back(Command::Frame(from, header, data));
+            self.inbox.wake.notify_one();
+            return true;
+        }
+        let full = pending
+            .queue
+            .iter()
+            .filter(|cmd| matches!(cmd, Command::Frame(p, ..) if *p == from))
+            .count()
+            >= PEER_QUEUE;
         if full {
             let previous = pending.queue.iter().rev().find(|cmd| cmd.peer() == Some(from));
             if !matches!(previous, Some(Command::Lost(_))) {
@@ -260,8 +271,9 @@ mod tests {
         assert_eq!(requested.recv_timeout(wait).unwrap(), 3);
         assert!(viewer.push(1, delta, vec![]));
         assert_eq!(requested.recv_timeout(wait).unwrap(), 1);
-        for _ in 0..QUEUE {
+        for _ in 0..PEER_QUEUE {
             assert!(viewer.push(2, delta, vec![]));
+            assert!(viewer.push(3, delta, vec![]));
         }
         assert!(!viewer.push(3, delta, vec![]));
         let now = Instant::now();
@@ -269,5 +281,96 @@ mod tests {
         assert!(now.elapsed() < Duration::from_millis(200));
         unblock.send(()).unwrap();
         assert_eq!(requested.recv_timeout(wait).unwrap(), 3);
+    }
+
+    #[test]
+    fn static_screen_gap_within_interval_schedules_retry() {
+        let (requests, requested) = mpsc::channel();
+        let viewer = Viewer::start(|_| {}, move |id| requests.send(id).unwrap()).unwrap();
+        let wait = Duration::from_secs(2);
+        let frame1 = VideoHeader { frame: 1, keyframe: false, ..Default::default() };
+        let frame3 = VideoHeader { frame: 3, keyframe: false, ..Default::default() };
+        assert!(viewer.push(7, frame1, vec![]));
+        assert_eq!(requested.recv_timeout(wait).unwrap(), 7);
+        let asked_at = Instant::now();
+        // Пропуск кадра (frame 3 сразу после frame 1) в пределах KEYFRAME_INTERVAL:
+        // новых кадров больше не будет, но повтор должен сработать сам.
+        assert!(viewer.push(7, frame3, vec![]));
+        assert_eq!(requested.recv_timeout(wait).unwrap(), 7);
+        assert!(asked_at.elapsed() >= KEYFRAME_INTERVAL / 2);
+    }
+
+    #[test]
+    fn per_peer_queue_drops_old_frames_when_keyframe_arrives() {
+        use super::super::capture::{Image, PixelFormat};
+        use super::super::codec::H264Encoder;
+
+        let make_frame = |shift: u32| {
+            let (w, h) = (64u32, 48u32);
+            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let v = (((x + shift) / 16 + y / 16) % 2 * 200 + 30) as u8;
+                    rgba.extend_from_slice(&[v, (x % 256) as u8, (y % 256) as u8, 255]);
+                }
+            }
+            Image { width: w, height: h, format: PixelFormat::Rgba, rgba }
+        };
+
+        let mut enc1 = H264Encoder::new(64, 48, 30, 500_000).unwrap();
+        let (key1, is_k1) = enc1.encode(&make_frame(0), true).unwrap().unwrap();
+        assert!(is_k1);
+        let mut enc2 = H264Encoder::new(64, 48, 30, 500_000).unwrap();
+        let (key2, is_k2) = enc2.encode(&make_frame(8), true).unwrap().unwrap();
+        assert!(is_k2);
+
+        let (decoded_tx, decoded_rx) = mpsc::channel();
+        let (blocked_tx, blocked_rx) = mpsc::channel();
+        let (unblock_tx, unblock_rx) = mpsc::channel();
+        let viewer = Viewer::start(
+            move |frame| decoded_tx.send(frame.from).unwrap(),
+            move |id| {
+                if id == 99 {
+                    blocked_tx.send(()).unwrap();
+                    unblock_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                }
+            },
+        )
+        .unwrap();
+
+        let delta = VideoHeader { keyframe: false, ..Default::default() };
+        assert!(viewer.push(99, delta, vec![]));
+        blocked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        for i in 0..3 {
+            assert!(viewer.push(
+                1,
+                VideoHeader { frame: i, keyframe: false, ..Default::default() },
+                vec![]
+            ));
+        }
+        assert!(!viewer.push(
+            1,
+            VideoHeader { frame: 3, keyframe: false, ..Default::default() },
+            vec![]
+        ));
+        assert!(viewer.push(
+            1,
+            VideoHeader { frame: 4, keyframe: true, ..Default::default() },
+            key1
+        ));
+        assert!(viewer.push(
+            2,
+            VideoHeader { frame: 0, keyframe: true, ..Default::default() },
+            key2
+        ));
+
+        unblock_tx.send(()).unwrap();
+        let mut got = vec![
+            decoded_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            decoded_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        ];
+        got.sort_unstable();
+        assert_eq!(got, vec![1, 2]);
     }
 }

@@ -151,9 +151,11 @@ pub extern "system" fn Java_io_github_addfsw_poigrulkiny_CameraCapture_nativeCam
         if w < 2 || h < 2 || !y_ok || u.len() < uv_need || v.len() < uv_need {
             return;
         }
-        let frame = vwf_client::camera::I420::from_planes(
+        let Some(frame) = vwf_client::camera::I420::from_planes(
             w as u32, h as u32, y, y_stride, u, v, uv_stride, step,
-        );
+        ) else {
+            return;
+        };
         vwf_client::camera::android::push_frame(frame);
     }));
 }

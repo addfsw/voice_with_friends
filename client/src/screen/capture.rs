@@ -7,11 +7,20 @@
 
 use std::time::Instant;
 
-/// Кадр с экрана: RGBA, построчно, без отступов.
+/// Порядок цветовых каналов в буфере [`Image`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PixelFormat {
+    #[default]
+    Rgba,
+    Bgra,
+}
+
+/// Кадр с экрана: RGBA или BGRA (см. [`PixelFormat`]), построчно, без отступов.
 #[derive(Clone)]
 pub struct Image {
     pub width: u32,
     pub height: u32,
+    pub format: PixelFormat,
     pub rgba: Vec<u8>,
 }
 
@@ -55,6 +64,9 @@ pub trait FrameSource {
     fn pause(&mut self) {}
 
     fn resume(&mut self) {}
+
+    /// Возвращает буфер кадра источнику после кодирования для повторного использования.
+    fn recycle(&mut self, _image: Image) {}
 }
 
 /// Список того, что можно показать: сначала мониторы, потом окна.
@@ -83,8 +95,8 @@ mod platform {
     use anyhow::Context;
     use xcap::{Monitor, Window};
 
-    use super::{FrameSource, Image, Source, sleep_until};
-    use crate::screen::dxgi::Duplicator;
+    use super::{FrameSource, Image, PixelFormat, Source, sleep_until};
+    use crate::screen::dxgi::{Duplicator, FrameOutcome};
 
     pub fn sources() -> anyhow::Result<Vec<Source>> {
         let mut list = Vec::new();
@@ -143,7 +155,7 @@ mod platform {
                 .into_iter()
                 .find(|w| w.id().ok() == Some(id))
                 .context("окно не найдено — возможно, его закрыли")?;
-            return Ok(Box::new(WindowGdi(window)));
+            return Ok(Box::new(WindowGdi { window, previous: Vec::new(), prev_size: (0, 0) }));
         }
         anyhow::bail!("неизвестный источник {id}")
     }
@@ -164,8 +176,17 @@ mod platform {
             if self.mode.is_none() {
                 self.resume();
             }
-            match &self.mode {
-                Some(MonitorMode::Dxgi(dxgi)) => dxgi.frame(deadline),
+            match self.mode.as_mut() {
+                Some(MonitorMode::Dxgi(dxgi)) => match dxgi.frame(deadline)? {
+                    FrameOutcome::Frame(image) => Ok(Some(image)),
+                    FrameOutcome::None => Ok(None),
+                    FrameOutcome::AccessLost => {
+                        // При UAC / смене режима освобождаем слот DXGI и пробуем
+                        // открыть его заново на следующем кадре (с откатом на GDI).
+                        self.mode = None;
+                        Ok(None)
+                    }
+                },
                 _ => self.monitor.frame(deadline),
             }
         }
@@ -183,6 +204,12 @@ mod platform {
                 });
             }
         }
+
+        fn recycle(&mut self, image: Image) {
+            if let Some(MonitorMode::Dxgi(dxgi)) = self.mode.as_mut() {
+                dxgi.recycle(image.rgba);
+            }
+        }
     }
 
     struct MonitorGdi(Monitor);
@@ -192,23 +219,43 @@ mod platform {
             sleep_until(deadline);
             let image = self.0.capture_image().context("не удалось снять экран")?;
             let (width, height) = image.dimensions();
-            Ok(Some(Image { width, height, rgba: image.into_raw() }))
+            Ok(Some(Image { width, height, format: PixelFormat::Rgba, rgba: image.into_raw() }))
         }
     }
 
-    struct WindowGdi(Window);
+    struct WindowGdi {
+        window: Window,
+        previous: Vec<u8>,
+        prev_size: (u32, u32),
+    }
 
     impl FrameSource for WindowGdi {
         fn frame(&mut self, deadline: Instant) -> anyhow::Result<Option<Image>> {
             sleep_until(deadline);
             // Свёрнутое окно не снять — просто ждём, пока его развернут.
-            if self.0.is_minimized().unwrap_or(false) {
+            if self.window.is_minimized().unwrap_or(false) {
                 return Ok(None);
             }
-            let image = self.0.capture_image().context("окно закрыли или его не снять")?;
+            let image = match self.window.capture_image() {
+                Ok(image) => image,
+                Err(e) => {
+                    if self.window.is_minimized().unwrap_or(false) {
+                        return Ok(None);
+                    }
+                    return Err(e).context("окно закрыли или его не снять");
+                }
+            };
             let (width, height) = image.dimensions();
-            let frame = Image { width, height, rgba: image.into_raw() };
-            Ok(frame.is_valid().then_some(frame))
+            let frame = Image { width, height, format: PixelFormat::Rgba, rgba: image.into_raw() };
+            if !frame.is_valid() {
+                return Ok(None);
+            }
+            if self.prev_size == (width, height) && self.previous == frame.rgba {
+                return Ok(None);
+            }
+            self.prev_size = (width, height);
+            self.previous.clone_from(&frame.rgba);
+            Ok(Some(frame))
         }
     }
 }
@@ -222,7 +269,7 @@ mod platform {
     use x11rb::protocol::xproto::{ConnectionExt, ImageFormat, Window};
     use x11rb::rust_connection::RustConnection;
 
-    use super::{FrameSource, Image, Source, sleep_until};
+    use super::{FrameSource, Image, PixelFormat, Source, sleep_until};
 
     fn connect() -> anyhow::Result<(RustConnection, Window, u16, u16)> {
         let (conn, screen) = x11rb::connect(None).context("нет доступа к X11 (DISPLAY)")?;
@@ -262,14 +309,10 @@ mod platform {
                 .get_image(ImageFormat::Z_PIXMAP, self.root, 0, 0, w, h, !0)?
                 .reply()
                 .context("не удалось снять экран X11")?;
-            // 24-битный экран X11 хранит пиксели как BGRX.
-            let mut rgba = reply.data;
+            // 24-битный экран X11 хранит пиксели как BGRX; передаём напрямую без перестановки.
+            let rgba = reply.data;
             anyhow::ensure!(rgba.len() == w as usize * h as usize * 4, "неожиданный формат экрана");
-            for px in rgba.as_chunks_mut::<4>().0 {
-                px.swap(0, 2);
-                px[3] = 255;
-            }
-            Ok(Some(Image { width: w.into(), height: h.into(), rgba }))
+            Ok(Some(Image { width: w.into(), height: h.into(), format: PixelFormat::Bgra, rgba }))
         }
     }
 }

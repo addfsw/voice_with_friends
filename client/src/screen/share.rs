@@ -10,7 +10,7 @@ use vwf_proto::VideoHeader;
 
 use super::VideoFrame;
 use super::capture::{self, FrameSource, Image};
-use super::codec::{self, H264Encoder};
+use super::codec::{self, H264Encoder, Scaler};
 
 /// Качество демонстрации.
 #[derive(Debug, Clone, Copy)]
@@ -31,8 +31,8 @@ impl ShareSettings {
     /// Битрейт под размер и частоту кадров: около 0,1 бита на пиксель —
     /// текст на экране читается, 720p при 30 к/с — ~2,8 Мбит/с,
     /// 1080p — ~6 Мбит/с.
-    fn bitrate(&self, width: u32, height: u32) -> u32 {
-        let bits = f64::from(width) * f64::from(height) * f64::from(self.fps) * 0.1;
+    fn bitrate(width: u32, height: u32, fps: u32) -> u32 {
+        let bits = f64::from(width) * f64::from(height) * f64::from(fps) * 0.1;
         (bits as u32).clamp(800_000, 8_000_000)
     }
 }
@@ -127,7 +127,7 @@ impl Sharer {
 
 impl Drop for Sharer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
             t.thread().unpark();
             // Обработчик ошибки может освободить последний дескриптор на потоке показа.
@@ -154,9 +154,7 @@ impl Loop {
         let fps = self.settings.fps.clamp(1, 60);
         let frame_time = Duration::from_secs(1) / fps;
         let mut encoder: Option<H264Encoder> = None;
-        // Последний снятый кадр: если экран не меняется, а новому зрителю
-        // нужен опорный кадр, сжимаем его заново.
-        let mut last: Option<Image> = None;
+        let mut scaler = Scaler::new();
         let mut frame_no = 0u32;
         let mut next = Instant::now();
         let mut paused = false;
@@ -166,6 +164,7 @@ impl Loop {
             if self.viewers.load(Ordering::Relaxed) == 0 {
                 if !paused {
                     source.pause();
+                    encoder = None;
                     paused = true;
                 }
                 thread::park();
@@ -178,13 +177,15 @@ impl Loop {
             }
 
             let now = Instant::now();
+            let has_last = encoder.as_ref().is_some_and(H264Encoder::has_last);
             let fresh = if now >= next {
-                // Темп задаёт поток показа: DXGI может вернуть кадр мгновенно,
+                // Темп задаёт поток показа: DXGI ждёт не дольше 50 мс / такта кадра,
                 // а медленный снимок GDI не должен накапливать пропущенные такты.
+                let deadline = (now + frame_time).min(now + Duration::from_millis(50));
                 next = now + frame_time;
-                source.frame(now)?
-            } else if last.is_some() && !retry_key && self.keyframe.load(Ordering::Relaxed) {
-                // Новый зритель получает сохранённую картинку даже при 1 к/с.
+                source.frame(deadline)?
+            } else if has_last && !retry_key && self.keyframe.load(Ordering::Relaxed) {
+                // Новый зритель получает сохранённую картинку из YUV-буфера даже при 1 к/с.
                 None
             } else {
                 thread::park_timeout((next - now).min(Duration::from_millis(50)));
@@ -192,29 +193,35 @@ impl Loop {
             };
             let fresh = fresh.filter(Image::is_valid);
             let changed = fresh.is_some();
-            if let Some(image) = fresh {
-                let (w, h) = codec::fit(image.width, image.height, self.settings.max_height);
-                // Размер подходит — без лишней копии кадра (8 МБ в 1080p).
-                last = Some(if (image.width, image.height) == (w, h) {
-                    image
-                } else {
-                    codec::scale(&image, w, h)
-                });
-            }
             let want_key = retry_key || self.keyframe.load(Ordering::Relaxed);
-            let Some(image) = &last else { continue };
-            if !changed && !want_key {
+            if !changed && (!want_key || !has_last) {
                 continue;
             }
 
-            // Новый размер (развернули окно) — новый кодер; он начнёт с опорного кадра.
-            if encoder.as_ref().is_none_or(|e| (e.width, e.height) != (image.width, image.height)) {
-                let bitrate = self.settings.bitrate(image.width, image.height);
-                encoder = Some(H264Encoder::new(image.width, image.height, fps, bitrate)?);
-            }
-            let encoder = encoder.as_mut().expect("создан выше");
-            let want_key = self.keyframe.swap(false, Ordering::AcqRel) | want_key;
-            let encoded = encoder.encode(image, want_key)?;
+            let (enc_w, enc_h, encoded, want_key) = if let Some(image) = fresh {
+                let (w, h) = codec::fit(image.width, image.height, self.settings.max_height);
+                // Размер подходит — без лишней копии кадра (8 МБ в 1080p).
+                let to_encode = if (image.width, image.height) == (w, h) {
+                    &image
+                } else {
+                    scaler.scale(&image, w, h)
+                };
+                // Новый размер (развернули окно) — новый кодер; он начнёт с опорного кадра.
+                if encoder.as_ref().is_none_or(|e| (e.width, e.height) != (w, h)) {
+                    let bitrate = ShareSettings::bitrate(w, h, fps);
+                    encoder = Some(H264Encoder::new(w, h, fps, bitrate)?);
+                }
+                let encoder = encoder.as_mut().expect("создан выше");
+                let want_key = self.keyframe.swap(false, Ordering::AcqRel) | want_key;
+                let encoded = encoder.encode(to_encode, want_key)?;
+                source.recycle(image);
+                (w, h, encoded, want_key)
+            } else {
+                let encoder = encoder.as_mut().expect("has_last проверен выше");
+                let want_key = self.keyframe.swap(false, Ordering::AcqRel) | want_key;
+                let encoded = encoder.reencode_last(want_key)?;
+                (encoder.width, encoder.height, encoded, want_key)
+            };
             retry_key = want_key && !encoded.as_ref().is_some_and(|(_, keyframe)| *keyframe);
             if retry_key {
                 self.keyframe.store(true, Ordering::Release);
@@ -223,8 +230,8 @@ impl Loop {
             let header = VideoHeader {
                 frame: frame_no,
                 keyframe,
-                width: image.width.min(u16::MAX.into()) as u16,
-                height: image.height.min(u16::MAX.into()) as u16,
+                width: enc_w.min(u16::MAX.into()) as u16,
+                height: enc_h.min(u16::MAX.into()) as u16,
                 ..Default::default()
             };
             frame_no = frame_no.wrapping_add(1);
@@ -256,6 +263,7 @@ mod tests {
                 return Ok(Some(Image {
                     width: 32,
                     height: 32,
+                    format: super::capture::PixelFormat::Rgba,
                     rgba: vec![self.remaining; 32 * 32 * 4],
                 }));
             }

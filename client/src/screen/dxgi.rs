@@ -16,12 +16,19 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT,
-    DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
+    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter,
+    IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
 };
 use windows::core::Interface;
 
-use super::capture::Image;
+use super::capture::{Image, PixelFormat};
+
+pub(super) enum FrameOutcome {
+    Frame(Image),
+    None,
+    AccessLost,
+}
 
 pub(super) struct Duplicator {
     output: IDXGIOutputDuplication,
@@ -29,6 +36,7 @@ pub(super) struct Duplicator {
     staging: ID3D11Resource,
     width: u32,
     height: u32,
+    buffer: Option<Vec<u8>>,
 }
 
 /// Каждый успешный AcquireNextFrame требует ReleaseFrame, включая пустые кадры.
@@ -43,12 +51,12 @@ impl Drop for HeldFrame<'_> {
 }
 
 /// Пока поверхность отображена в память CPU, её нельзя использовать для следующей копии.
-struct Mapped<'a>(&'a Duplicator);
+struct Mapped<'a>(&'a ID3D11DeviceContext, &'a ID3D11Resource);
 
 impl Drop for Mapped<'_> {
     fn drop(&mut self) {
         unsafe {
-            self.0.context.Unmap(&self.0.staging, 0);
+            self.0.Unmap(self.1, 0);
         }
     }
 }
@@ -126,32 +134,52 @@ impl Duplicator {
             let mut staging = None;
             device.CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
             let staging = staging.context("не удалось создать буфер снимка экрана")?.cast()?;
-            Ok(Self { output, context, staging, width, height })
+            Ok(Self { output, context, staging, width, height, buffer: None })
         }
     }
 
-    pub(super) fn frame(&self, deadline: Instant) -> anyhow::Result<Option<Image>> {
+    pub(super) fn recycle(&mut self, buf: Vec<u8>) {
+        self.buffer = Some(buf);
+    }
+
+    pub(super) fn frame(&mut self, deadline: Instant) -> anyhow::Result<FrameOutcome> {
         let timeout = deadline.saturating_duration_since(Instant::now()).as_millis().min(50) as u32;
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut source = None;
             match self.output.AcquireNextFrame(timeout, &mut info, &mut source) {
                 Ok(()) => {}
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
-                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
-                    anyhow::bail!("режим экрана изменился — начните демонстрацию заново")
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(FrameOutcome::None),
+                Err(e)
+                    if matches!(
+                        e.code(),
+                        DXGI_ERROR_ACCESS_LOST
+                            | DXGI_ERROR_DEVICE_REMOVED
+                            | DXGI_ERROR_DEVICE_RESET
+                    ) =>
+                {
+                    return Ok(FrameOutcome::AccessLost);
                 }
                 Err(e) => return Err(e).context("не удалось получить кадр рабочего стола"),
             }
             let _held = HeldFrame(&self.output);
             if info.LastPresentTime == 0 {
-                return Ok(None);
+                return Ok(FrameOutcome::None);
             }
             let source: ID3D11Resource = source.context("DXGI вернул пустой кадр")?.cast()?;
             self.context.CopyResource(&self.staging, &source);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            let _mapped = Mapped(self);
+            if let Err(e) = self.context.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            {
+                if matches!(
+                    e.code(),
+                    DXGI_ERROR_ACCESS_LOST | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET
+                ) {
+                    return Ok(FrameOutcome::AccessLost);
+                }
+                return Err(e.into());
+            }
+            let _mapped = Mapped(&self.context, &self.staging);
             let row = self.width as usize * 4;
             let pitch = mapped.RowPitch as usize;
             let height = self.height as usize;
@@ -161,16 +189,28 @@ impl Duplicator {
                     && pitch.checked_mul(height).is_some_and(|len| len <= isize::MAX as usize),
                 "неверный размер буфера DXGI"
             );
-            let mut rgba = Vec::with_capacity(row * height);
-            for y in 0..height {
-                // У отображённой текстуры ровно height строк, RowPitch включает выравнивание.
-                let pixels = (mapped.pData as *const u8).add(y * pitch);
-                rgba.extend_from_slice(std::slice::from_raw_parts(pixels, row));
+            let total = row * height;
+            let mut rgba = self.buffer.take().unwrap_or_else(|| Vec::with_capacity(total));
+            rgba.clear();
+            rgba.reserve(total);
+            if pitch == row {
+                rgba.extend_from_slice(std::slice::from_raw_parts(
+                    mapped.pData as *const u8,
+                    total,
+                ));
+            } else {
+                for y in 0..height {
+                    // У отображённой текстуры ровно height строк, RowPitch включает выравнивание.
+                    let pixels = (mapped.pData as *const u8).add(y * pitch);
+                    rgba.extend_from_slice(std::slice::from_raw_parts(pixels, row));
+                }
             }
-            for pixel in rgba.as_chunks_mut::<4>().0 {
-                pixel.swap(0, 2);
-            }
-            Ok(Some(Image { width: self.width, height: self.height, rgba }))
+            Ok(FrameOutcome::Frame(Image {
+                width: self.width,
+                height: self.height,
+                format: PixelFormat::Bgra,
+                rgba,
+            }))
         }
     }
 }

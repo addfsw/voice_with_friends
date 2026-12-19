@@ -454,7 +454,12 @@ impl vwf_client::screen::FrameSource for MovingStripes {
                 rgba.extend_from_slice(&[v, v / 2, 255 - v, 255]);
             }
         }
-        Ok(Some(vwf_client::screen::Image { width: w, height: h, rgba }))
+        Ok(Some(vwf_client::screen::Image {
+            width: w,
+            height: h,
+            format: vwf_client::screen::capture::PixelFormat::Rgba,
+            rgba,
+        }))
     }
 }
 

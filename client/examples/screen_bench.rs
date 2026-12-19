@@ -43,7 +43,12 @@ fn sharer_fps(w: u32, h: u32, max_height: u32) {
             std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
             self.1 += 1;
             let rgba = self.0[self.1 % self.0.len()].clone();
-            Ok(Some(Image { width: self.2, height: self.3, rgba }))
+            Ok(Some(Image {
+                width: self.2,
+                height: self.3,
+                format: vwf_client::screen::capture::PixelFormat::Rgba,
+                rgba,
+            }))
         }
     }
     let frames: Vec<Vec<u8>> = (0..8).map(|t| frame(w, h, t)).collect();
