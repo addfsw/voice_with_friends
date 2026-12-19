@@ -106,17 +106,20 @@ async fn receive(conn: quinn::Connection, ready: mpsc::Sender<Frame>) {
             let preceding =
                 lanes.insert(lane, Progress { stream_id: id, header: frame.header, done });
             let ready = ready.clone();
-            bodies.spawn(async move {
-                if let Some(preceding) = preceding {
-                    let _ = preceding.done.await;
-                }
-                if let Ok(Ok(data)) =
-                    timeout_at(frame.deadline, frame.stream.read_to_end(MAX_VIDEO_FRAME)).await
-                {
-                    let _ = ready.send((frame.from, frame.header, data)).await;
-                }
-                let _ = finish.send(());
-            });
+            let read = async move {
+                timeout_at(frame.deadline, frame.stream.read_to_end(MAX_VIDEO_FRAME))
+                    .await
+                    .ok()?
+                    .ok()
+            };
+            bodies.spawn(deliver_body(
+                frame.from,
+                frame.header,
+                read,
+                preceding.map(|p| p.done),
+                ready,
+                finish,
+            ));
             continue;
         }
 
@@ -150,5 +153,95 @@ async fn receive(conn: quinn::Connection, ready: mpsc::Sender<Frame>) {
                 headers.spawn(async move { (id, Incoming::read(stream, deadline).await) });
             }
         }
+    }
+}
+
+async fn deliver_body<F>(
+    from: PeerId,
+    header: VideoHeader,
+    read: F,
+    preceding: Option<oneshot::Receiver<()>>,
+    ready: mpsc::Sender<Frame>,
+    finish: oneshot::Sender<()>,
+) where
+    F: std::future::Future<Output = Option<Vec<u8>>>,
+{
+    let data = match preceding {
+        Some(prev) if !header.keyframe => {
+            let (data, _) = tokio::join!(read, prev);
+            data
+        }
+        _ => read.await,
+    };
+    if let Some(data) = data
+        && !finish.is_closed()
+    {
+        let _ = ready.send((from, header, data)).await;
+    }
+    let _ = finish.send(());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn keyframe_bypasses_stalled_previous_delta_stream() {
+        let (ready_tx, mut ready_rx) = mpsc::channel(4);
+        let (delta_finish, delta_done) = oneshot::channel();
+        let (kf_finish, _kf_done) = oneshot::channel();
+
+        let delta_header = VideoHeader { frame: 1, keyframe: false, ..VideoHeader::default() };
+        let kf_header = VideoHeader { frame: 2, keyframe: true, ..VideoHeader::default() };
+
+        // Старый delta-поток завис на чтении тела.
+        let delta_task = tokio::spawn(deliver_body(
+            7,
+            delta_header,
+            std::future::pending::<Option<Vec<u8>>>(),
+            None,
+            ready_tx.clone(),
+            delta_finish,
+        ));
+        // Опорный кадр на той же дорожке не должен ждать зависший delta-поток.
+        let kf_task = tokio::spawn(deliver_body(
+            7,
+            kf_header,
+            async { Some(b"kf".to_vec()) },
+            Some(delta_done),
+            ready_tx.clone(),
+            kf_finish,
+        ));
+
+        let received = tokio::time::timeout(Duration::from_millis(250), ready_rx.recv())
+            .await
+            .expect("keyframe заблокирован зависшим delta-потоком")
+            .expect("канал кадров закрыт");
+        assert_eq!(received, (7, kf_header, b"kf".to_vec()));
+
+        // Чтение следующего delta-кадра начинается сразу, не дожидаясь предыдущего.
+        let (prev_finish, prev_done) = oneshot::channel();
+        let (started_tx, started_rx) = oneshot::channel();
+        let (next_finish, _next_done) = oneshot::channel();
+        let next_delta_task = tokio::spawn(deliver_body(
+            7,
+            VideoHeader { frame: 3, keyframe: false, ..VideoHeader::default() },
+            async move {
+                let _ = started_tx.send(());
+                None
+            },
+            Some(prev_done),
+            ready_tx,
+            next_finish,
+        ));
+        tokio::time::timeout(Duration::from_millis(250), started_rx)
+            .await
+            .expect("чтение тела delta-кадра не запустилось параллельно с ожиданием предыдущего")
+            .unwrap();
+
+        let _ = prev_finish.send(());
+        next_delta_task.await.unwrap();
+        kf_task.await.unwrap();
+        delta_task.abort();
     }
 }

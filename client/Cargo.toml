@@ -24,6 +24,7 @@ clap = { workspace = true, optional = true }
 if-addrs.workspace = true
 nnnoiseless.workspace = true
 opus.workspace = true
+postcard.workspace = true
 quinn.workspace = true
 tempfile = "3"
 ringbuf.workspace = true

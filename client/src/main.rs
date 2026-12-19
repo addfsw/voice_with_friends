@@ -446,9 +446,20 @@ fn print_devices(audio: &AudioEngine) {
     );
 }
 
+fn clamp_db(level: f32) -> f32 {
+    if level.is_finite() { level.clamp(-60.0, 0.0) } else { -60.0 }
+}
+
+fn meter_bar(level: f32) -> String {
+    let db = clamp_db(level);
+    let filled = (((db + 60.0) / 2.0).round() as usize).min(30); // -60..0 dB → 0..30 делений
+    format!("{:<30}", "#".repeat(filled))
+}
+
 fn print_meter(state: &TxState) {
-    let db = state.level_db().max(-60.0);
-    let filled = ((db + 60.0) / 2.0).round() as usize; // -60..0 dB → 0..30 делений
+    let raw = state.level_db();
+    let db = clamp_db(raw);
+    let bar = meter_bar(raw);
     let status = if state.muted() {
         "[микрофон выключен]"
     } else if state.transmitting() {
@@ -456,7 +467,7 @@ fn print_meter(state: &TxState) {
     } else {
         "[тишина]"
     };
-    print!("\r{db:6.1} dBFS |{:<30}| {status:<20}", "#".repeat(filled));
+    print!("\r{db:6.1} dBFS |{bar}| {status:<20}");
     let _ = std::io::stdout().flush();
 }
 
@@ -530,9 +541,24 @@ impl SimulatedNetwork {
     ) -> Self {
         let (queue, incoming) = mpsc::channel::<(Instant, u32, bytes::Bytes)>();
         std::thread::spawn(move || {
-            let mut in_flight = Vec::new();
+            let mut in_flight: Vec<(Instant, u32, bytes::Bytes)> = Vec::new();
             loop {
-                match incoming.recv_timeout(Duration::from_millis(1)) {
+                let next = if let Some(earliest) = in_flight.iter().map(|(due, _, _)| *due).min() {
+                    let wait = earliest.saturating_duration_since(Instant::now());
+                    if wait.is_zero() {
+                        incoming.try_recv().map_err(|e| match e {
+                            mpsc::TryRecvError::Empty => mpsc::RecvTimeoutError::Timeout,
+                            mpsc::TryRecvError::Disconnected => {
+                                mpsc::RecvTimeoutError::Disconnected
+                            }
+                        })
+                    } else {
+                        incoming.recv_timeout(wait)
+                    }
+                } else {
+                    incoming.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                };
+                match next {
                     Ok(packet) => in_flight.push(packet),
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -577,5 +603,18 @@ impl SimulatedNetwork {
         }
         let delay = Duration::from_millis((self.random() * self.jitter_ms as f32) as u64);
         let _ = self.queue.send((Instant::now() + delay, seq, bytes::Bytes::copy_from_slice(opus)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meter_clamps_non_finite_and_positive_levels() {
+        for level in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 12.0, -30.0] {
+            let bar = meter_bar(level);
+            assert_eq!(bar.chars().count(), 30, "level={level}: {bar:?}");
+        }
     }
 }
