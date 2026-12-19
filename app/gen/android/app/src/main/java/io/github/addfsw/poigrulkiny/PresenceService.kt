@@ -1,5 +1,6 @@
 package io.github.addfsw.poigrulkiny
 
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -15,6 +16,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
@@ -99,10 +101,11 @@ class PresenceService : Service() {
   }
   private val mainHandler = Handler(Looper.getMainLooper())
   private val reconnectSignal = Object()
+  private val connLock = Object()
 
   private var worker: Thread? = null
   @Volatile private var currentConfig: String? = null
-  @Volatile private var activeConnection: HttpURLConnection? = null
+  private var activeConnection: HttpURLConnection? = null
   @Volatile private var networkAvailable = true
   @Volatile private var activeNetwork: Network? = null
   private var connectivityManager: ConnectivityManager? = null
@@ -114,7 +117,12 @@ class PresenceService : Service() {
       activeNetwork = network
       networkAvailable = true
       if (prev != null && prev != network) {
-        disconnectAsync(activeConnection)
+        val stale = synchronized(connLock) {
+          val c = activeConnection
+          activeConnection = null
+          c
+        }
+        disconnectAsync(stale)
       }
       synchronized(reconnectSignal) { reconnectSignal.notifyAll() }
     }
@@ -125,7 +133,12 @@ class PresenceService : Service() {
       if (current == null || current == network) {
         activeNetwork = null
         networkAvailable = false
-        disconnectAsync(activeConnection)
+        val stale = synchronized(connLock) {
+          val c = activeConnection
+          activeConnection = null
+          c
+        }
+        disconnectAsync(stale)
         synchronized(reconnectSignal) { reconnectSignal.notifyAll() }
       }
     }
@@ -260,9 +273,12 @@ class PresenceService : Service() {
   }
 
   private fun stopWorker() {
-    generation.incrementAndGet()
-    val conn = activeConnection
-    activeConnection = null
+    val conn = synchronized(connLock) {
+      generation.incrementAndGet()
+      val c = activeConnection
+      activeConnection = null
+      c
+    }
     disconnectAsync(conn)
     synchronized(reconnectSignal) { reconnectSignal.notifyAll() }
     worker?.interrupt()
@@ -270,9 +286,13 @@ class PresenceService : Service() {
   }
 
   private fun restartWorker() {
-    val myGen = generation.incrementAndGet()
-    val prevConn = activeConnection
-    activeConnection = null
+    val myGen: Long
+    val prevConn: HttpURLConnection?
+    synchronized(connLock) {
+      myGen = generation.incrementAndGet()
+      prevConn = activeConnection
+      activeConnection = null
+    }
     disconnectAsync(prevConn)
     synchronized(reconnectSignal) { reconnectSignal.notifyAll() }
     worker?.interrupt()
@@ -374,11 +394,18 @@ class PresenceService : Service() {
           readTimeout = 90_000
           useCaches = false
         }
-        if (generation.get() != myGen) {
+        val registered = synchronized(connLock) {
+          if (generation.get() != myGen) {
+            false
+          } else {
+            activeConnection = conn
+            true
+          }
+        }
+        if (!registered) {
           disconnectAsync(conn)
           break
         }
-        activeConnection = conn
         val code = conn.responseCode
         if (code in 200..299) {
           backoffMs = 1500L
@@ -412,8 +439,10 @@ class PresenceService : Service() {
       } catch (_: Exception) {
         // Обычный разрыв сети — переподключаемся с экспоненциальной задержкой.
       } finally {
-        if (activeConnection === conn) {
-          activeConnection = null
+        synchronized(connLock) {
+          if (activeConnection === conn) {
+            activeConnection = null
+          }
         }
         disconnectAsync(conn)
       }
@@ -575,9 +604,11 @@ class PresenceService : Service() {
     val manager = getSystemService(NotificationManager::class.java)
     val quiet = CallService.isActive
     val canFullScreen = Build.VERSION.SDK_INT < 34 || manager.canUseFullScreenIntent()
+    val screenLocked = !getSystemService(PowerManager::class.java).isInteractive ||
+      getSystemService(KeyguardManager::class.java).isKeyguardLocked
     val notifChannel = when {
       quiet -> CHANNEL_RING_QUIET
-      canFullScreen -> CHANNEL_RING
+      screenLocked && canFullScreen -> CHANNEL_RING
       else -> CHANNEL_RING_ALERT
     }
 
