@@ -422,7 +422,10 @@ async function checkRoom(server) {
 }
 
 window.onRoomsTabSelected = () => {
-  if (roomsPanelVisible()) {
+  if (!roomsPanelVisible()) return;
+  if (!lanTimer || !roomCheckTimer) {
+    startLanSearch();
+  } else {
     refreshLan();
     checkRecent({ force: true });
   }
@@ -1212,6 +1215,8 @@ function startCallTimers() {
   call.qualityTimer = setInterval(refreshQuality, 2000);
 }
 
+let callSessionGen = 0;
+
 function stopCallTimers() {
   clearInterval(call.statusTimer);
   call.statusTimer = null;
@@ -1235,6 +1240,7 @@ function applyJoinedCore(joined, onUi) {
 }
 
 function clearSharedCallState() {
+  callSessionGen++;
   cameraGeneration++;
   closeScreenView();
   if (call.camera) androidBridge?.stopCamera();
@@ -1264,7 +1270,7 @@ function finishDirectCall(reason = null) {
   const wasDirect = call.mode === "direct";
   const channelId = call.directChannelId;
   clearSharedCallState();
-  if (roomsPanelVisible()) startLanSearch();
+  startLanSearch();
   if (wasDirect) {
     window.onDirectCallUpdate?.({ type: "ended", reason: reason ?? null, channelId });
   }
@@ -1273,6 +1279,7 @@ function finishDirectCall(reason = null) {
 
 window.DirectCallHost = {
   async start(joined, { channelId = null, channelName = "", video = false, hosting = false } = {}) {
+    const sessionGen = ++callSessionGen;
     avatars.clear();
     call.mode = "direct";
     call.directChannelId = channelId;
@@ -1289,9 +1296,10 @@ window.DirectCallHost = {
     try {
       await applyJoinedCore(joined);
     } catch (e) {
-      clearSharedCallState();
+      if (sessionGen === callSessionGen) clearSharedCallState();
       throw e;
     }
+    if (sessionGen !== callSessionGen || call.mode !== "direct" || !call.me) return;
     if (video && !call.camera) {
       startCamera(store.get("camera", ""), false);
     }
@@ -1341,6 +1349,7 @@ window.DirectCallHost = {
 
 // title — название чужой комнаты, если оно известно (для уведомлений Android).
 async function enterRoom(server, name, joined, title = null) {
+  const sessionGen = ++callSessionGen;
   call.mode = "room";
   call.directChannelId = null;
   call.directChannelName = "";
@@ -1352,6 +1361,7 @@ async function enterRoom(server, name, joined, title = null) {
   notifiedMuted = false;
   setReconnecting(false);
   await applyJoined(joined);
+  if (sessionGen !== callSessionGen || call.mode !== "room" || !call.me) return;
   renderHostControls();
   const tab = store.get("roomTab", "people");
   selectTab(tab);
@@ -1418,11 +1428,13 @@ listen("call-reconnecting", ({ payload }) => {
 
 listen("call-reconnected", async ({ payload }) => {
   if (!call.reconnecting) return; // пока шло переподключение, нажали «Выйти»
+  const sessionGen = callSessionGen;
   const isDirect = call.mode === "direct";
   setReconnecting(false);
   try {
     if (isDirect) {
       await applyJoinedCore(payload);
+      if (sessionGen !== callSessionGen || call.mode !== "direct" || !call.me) return;
       window.onDirectCallUpdate?.({
         type: "reconnected",
         me: call.me,
@@ -1430,9 +1442,12 @@ listen("call-reconnected", async ({ payload }) => {
       });
     } else {
       await applyJoined(payload);
+      if (sessionGen !== callSessionGen || call.mode !== "room" || !call.me) return;
     }
   } catch (e) {
+    if (sessionGen !== callSessionGen) return;
     await invoke("disconnect").catch((error) => console.warn("Не удалось завершить звонок", error));
+    if (sessionGen !== callSessionGen) return;
     if (isDirect) finishDirectCall(errorText(e));
     else leaveRoom(errorText(e));
     return;
@@ -2040,7 +2055,7 @@ function peerMenu(getPeer) {
   });
 
   // На телефоне подсказку значка не увидеть — качество связи пишем и в меню.
-  menu.append(title, volume, localMute);
+  menu.append(title, volume.row, localMute);
 
   let serverMuteBtn = null;
   let kickBtn = null;
@@ -2078,6 +2093,7 @@ function peerMenu(getPeer) {
   const update = (peer) => {
     button.setAttribute("aria-label", `Действия: ${peer.name}`);
     title.textContent = peer.name;
+    volume.syncVolume();
     updateMute();
     if (serverMuteBtn) {
       serverMuteBtn.replaceChildren(
@@ -2178,12 +2194,17 @@ function volumeControl(getPeer, updateMute) {
   slider.min = 0;
   slider.max = 200;
   slider.step = 5;
-  const initialVolumes = savedVolumes();
-  const initialPeer = getPeer();
-  slider.value = Object.hasOwn(initialVolumes, initialPeer.name) ? initialVolumes[initialPeer.name] : 100;
   slider.title = "Громкость собеседника";
   const value = document.createElement("output");
-  value.textContent = `${slider.value}%`;
+  const syncVolume = () => {
+    if (document.activeElement === slider) return;
+    const volumes = savedVolumes();
+    const peer = getPeer();
+    const percent = Object.hasOwn(volumes, peer.name) ? volumes[peer.name] : 100;
+    slider.value = String(percent);
+    value.textContent = `${percent}%`;
+  };
+  syncVolume();
   slider.addEventListener("input", () => {
     const peer = getPeer();
     value.textContent = `${slider.value}%`;
@@ -2194,7 +2215,7 @@ function volumeControl(getPeer, updateMute) {
     invoke("set_volume", { id: peer.id, volume: slider.value / 100 }).catch(() => {});
   });
   row.append(label, slider, value);
-  return row;
+  return { row, syncVolume };
 }
 
 // Громкость запоминаем по имени: id у человека меняется при каждом подключении.

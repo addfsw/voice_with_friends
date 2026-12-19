@@ -133,3 +133,186 @@ test("имена __proto__ и toString не ломают громкость и �
   context.forgetPassword("__proto__");
   assert.equal(context.savedPasswords()["__proto__"], undefined);
 });
+
+test("DirectCallHost.finish во время start и call-reconnected не оставляет таймеры и восстанавливает поиск комнат", async () => {
+  let resolveActivate;
+  let resolveReconnect;
+  let mode = "activate";
+  const listeners = new Map();
+  const events = [];
+  const call = {
+    mode: null, directChannelId: null, directChannelName: "", directVideo: false,
+    hosting: null, hostRoom: null, me: null, peers: new Map(), quality: new Map(),
+    statusTimer: null, qualityTimer: null, chat: [], chatPending: [],
+    camera: false, cameraId: "", cameraViewers: 0, sharing: false, viewers: 0,
+    reconnecting: false, server: "", title: "",
+  };
+  let lanStarts = 0;
+  let timerStarts = 0;
+  let cameraStarts = 0;
+  const context = vm.createContext({
+    window: {
+      onDirectCallUpdate: (e) => events.push({ ...e }),
+    },
+    call,
+    avatars: new Map(),
+    qualityCounters: new Map(),
+    cameraGeneration: 0,
+    notifiedMuted: null,
+    androidBridge: null,
+    store: { get: (_k, d) => d },
+    closeScreenView() {},
+    clearCameraTiles() {},
+    resetChatRender() {},
+    closeMenus() {},
+    applySavedVolume() {},
+    setReconnecting(on) { call.reconnecting = on; },
+    stopLanSearch() {},
+    startLanSearch() { lanStarts++; },
+    startCallTimers() { timerStarts++; },
+    startCamera() { cameraStarts++; },
+    clearInterval() {},
+    toast: (msg) => events.push({ type: "toast", msg }),
+    errorText: (e) => e.message,
+    console,
+    listen: (name, fn) => listeners.set(name, fn),
+    invoke: (name) => {
+      if (name === "activate_call") {
+        return new Promise((resolve) => {
+          if (mode === "activate") resolveActivate = resolve;
+          else resolveReconnect = resolve;
+        });
+      }
+      return Promise.resolve();
+    },
+  });
+  vm.runInContext(
+    section("let callSessionGen = 0;", "function leaveRoom(reason)"),
+    context,
+  );
+
+  // 1) finish() во время await activate_call в DirectCallHost.start()
+  const starting = context.window.DirectCallHost.start(
+    { me: { id: 1, name: "Я" }, peers: [{ id: 2, name: "Друг" }], eventToken: 1 },
+    { channelId: "ch1", channelName: "Друг", video: true, hosting: false },
+  );
+  context.window.DirectCallHost.finish();
+  resolveActivate();
+  await starting;
+  assert.equal(timerStarts, 0);
+  assert.equal(cameraStarts, 0);
+  assert.equal(lanStarts, 1);
+  assert.deepEqual(events, [{ type: "ended", reason: null, channelId: "ch1" }]);
+
+  // 2) finish() во время await activate_call в call-reconnected
+  events.length = 0;
+  mode = "reconnect";
+  call.mode = "direct";
+  call.directChannelId = "ch2";
+  call.me = { id: 1, name: "Я" };
+  call.reconnecting = true;
+  const reconnecting = listeners.get("call-reconnected")({
+    payload: { me: { id: 1, name: "Я" }, peers: [{ id: 2, name: "Друг" }], eventToken: 2 },
+  });
+  context.window.DirectCallHost.finish();
+  resolveReconnect();
+  await reconnecting;
+  assert.equal(lanStarts, 2);
+  assert.deepEqual(events, [{ type: "ended", reason: null, channelId: "ch2" }]);
+
+  // 3) onRoomsTabSelected перезапускает остановленные таймеры LAN/проверки комнат
+  let tabStarts = 0;
+  const tabContext = vm.createContext({
+    window: {},
+    lanTimer: null,
+    roomCheckTimer: 1,
+    roomsPanelVisible: () => true,
+    startLanSearch() { tabStarts++; },
+    refreshLan() { throw new Error("unexpected refreshLan"); },
+    checkRecent() { throw new Error("unexpected checkRecent"); },
+  });
+  vm.runInContext(
+    section("window.onRoomsTabSelected = () => {", "document.querySelector('#home-tabs"),
+    tabContext,
+  );
+  tabContext.window.onRoomsTabSelected();
+  assert.equal(tabStarts, 1);
+});
+
+test("peerMenu синхронизирует ползунок громкости при заглушении и переименовании, не мешая перетаскиванию", () => {
+  const volumes = Object.assign(Object.create(null), { "Анна": 150 });
+  const makeEl = (tag) => {
+    const el = {
+      tag,
+      className: "",
+      textContent: "",
+      value: "",
+      hidden: false,
+      children: [],
+      attributes: new Map(),
+      classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
+      append(...nodes) { this.children.push(...nodes); },
+      replaceChildren(...nodes) { this.children = nodes; },
+      addEventListener() {},
+      setAttribute(k, v) { this.attributes.set(k, v); },
+      removeAttribute(k) { this.attributes.delete(k); },
+      closest: () => null,
+      querySelector: () => null,
+    };
+    return el;
+  };
+  const doc = {
+    activeElement: null,
+    createElement: makeEl,
+    createTextNode: (text) => ({ textContent: text }),
+  };
+  const context = vm.createContext({
+    Object,
+    Array,
+    document: doc,
+    call: { me: { id: 1, admin: false }, quality: new Map() },
+    store: { get: (k, d) => (k === "volumes" ? volumes : d), set() {} },
+    icon: () => makeEl("svg"),
+    toggleButton: (_id, _icon) => makeEl("button"),
+    closeMenus() {},
+    setLocalMute() {},
+    invoke: async () => {},
+  });
+  vm.runInContext(
+    section("function toNullDict(", "// -------") +
+      section("function peerMenu(", "function qualityLine(") +
+      section("function volumeControl(", 'listen("peer-joined"'),
+    context,
+  );
+
+  let peer = { id: 2, name: "Друг", serverMuted: false };
+  const ctrl = context.peerMenu(() => peer);
+  const menu = ctrl.wrap.children[1];
+  const volumeRow = menu.children[1];
+  const slider = volumeRow.children[1];
+  const output = volumeRow.children[2];
+  assert.equal(slider.value, "100");
+  assert.equal(output.textContent, "100%");
+
+  // Заглушение обновляет ползунок и подпись процентов.
+  volumes["Друг"] = 0;
+  ctrl.update(peer);
+  assert.equal(slider.value, "0");
+  assert.equal(output.textContent, "0%");
+
+  // Во время перетаскивания (slider в фокусе) обновление не сбивает значение.
+  slider.value = "75";
+  output.textContent = "75%";
+  doc.activeElement = slider;
+  volumes["Друг"] = 20;
+  ctrl.update(peer);
+  assert.equal(slider.value, "75");
+  assert.equal(output.textContent, "75%");
+
+  // После снятия фокуса и переименования собеседника ползунок подтягивает его сохранённую громкость.
+  doc.activeElement = null;
+  peer = { id: 2, name: "Анна", serverMuted: false };
+  ctrl.update(peer);
+  assert.equal(slider.value, "150");
+  assert.equal(output.textContent, "150%");
+});
