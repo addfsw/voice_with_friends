@@ -8,15 +8,23 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.app.Person
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.concurrent.atomic.AtomicBoolean
+import java.net.URLEncoder
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.HttpsURLConnection
 import org.json.JSONObject
 
@@ -28,16 +36,27 @@ class PresenceService : Service() {
     const val PREFS = "poigrulkiny_presence"
     const val KEY_ENABLED = "enabled"
     const val KEY_CONFIG = "config"
+    private const val KEY_LAST_ID = "last_id"
+    private const val KEY_LAST_ID_HASH = "last_id_config_hash"
+
     const val ACTION_CANCEL_INCOMING_CALL = "io.github.addfsw.poigrulkiny.CANCEL_INCOMING_CALL"
+    const val ACTION_DECLINE_CALL = "io.github.addfsw.poigrulkiny.DECLINE_CALL"
     const val EXTRA_CALL_ID = "call_id"
     const val EXTRA_CHANNEL_ID = "channel_id"
 
     private const val CHANNEL_PRESENCE = "presence"
-    private const val CHANNEL_RING = "incoming_call"
+    private const val CHANNEL_RING_LEGACY = "incoming_call"
+    private const val CHANNEL_RING = "incoming_call_v2"
+    private const val CHANNEL_RING_ALERT = "incoming_call_alert"
+    private const val CHANNEL_RING_QUIET = "incoming_call_quiet"
     private const val NOTIFICATION_PRESENCE_ID = 10
     private const val NOTIFICATION_RING_ID = 11
+    private val LAST_ID_REGEX = Regex("^[A-Za-z0-9_-]{1,64}$")
 
     @Volatile private var nativeLoaded = false
+    @Volatile var isRunning: Boolean = false
+      private set
+    @Volatile var activeRingCallId: Long = 0L
 
     fun ensureNativeLoaded() {
       if (!nativeLoaded) {
@@ -69,33 +88,77 @@ class PresenceService : Service() {
     }
 
     fun cancelRingNotification(context: Context) {
+      activeRingCallId = 0L
       context.getSystemService(NotificationManager::class.java).cancel(NOTIFICATION_RING_ID)
     }
   }
 
-  private val running = AtomicBoolean(false)
+  private val generation = AtomicLong(0L)
+  private val bgExecutor = Executors.newCachedThreadPool { r ->
+    Thread(r, "poigrulkiny-presence-bg").apply { isDaemon = true }
+  }
+  private val mainHandler = Handler(Looper.getMainLooper())
+  private val reconnectSignal = Object()
+
   private var worker: Thread? = null
   @Volatile private var currentConfig: String? = null
   @Volatile private var activeConnection: HttpURLConnection? = null
-  private val notifier by lazy { ChatNotifier(this) }
+  @Volatile private var networkAvailable = true
+  @Volatile private var activeNetwork: Network? = null
+  private var connectivityManager: ConnectivityManager? = null
+  private var networkCallbackRegistered = false
+
+  private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+    override fun onAvailable(network: Network) {
+      val prev = activeNetwork
+      activeNetwork = network
+      networkAvailable = true
+      if (prev != null && prev != network) {
+        disconnectAsync(activeConnection)
+      }
+      synchronized(reconnectSignal) { reconnectSignal.notifyAll() }
+    }
+
+    override fun onLost(network: Network) {
+      val cm = connectivityManager
+      val current = cm?.activeNetwork
+      if (current == null || current == network) {
+        activeNetwork = null
+        networkAvailable = false
+        disconnectAsync(activeConnection)
+        synchronized(reconnectSignal) { reconnectSignal.notifyAll() }
+      }
+    }
+  }
 
   override fun onBind(intent: Intent?): IBinder? = null
 
   override fun onCreate() {
     super.onCreate()
+    isRunning = true
     ensureNativeLoaded()
     ensureChannels()
+    registerNetworkCallback()
+  }
+
+  private fun registerNetworkCallback() {
+    try {
+      val cm = getSystemService(ConnectivityManager::class.java) ?: return
+      connectivityManager = cm
+      val net = cm.activeNetwork
+      activeNetwork = net
+      val caps = if (net != null) cm.getNetworkCapabilities(net) else null
+      networkAvailable = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+      cm.registerDefaultNetworkCallback(networkCallback)
+      networkCallbackRegistered = true
+    } catch (e: Exception) {
+      Log.w("PresenceService", "Не удалось подписаться на события сети", e)
+      networkAvailable = true
+    }
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-    val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-    val enabled = prefs.getBoolean(KEY_ENABLED, true)
-    val config = prefs.getString(KEY_CONFIG, null)
-    if (!enabled || !hasChannels(config)) {
-      stopSelf()
-      return START_NOT_STICKY
-    }
-
+    // Всегда переходим в foreground до проверок, чтобы избежать ForegroundServiceDidNotStartInTimeException.
     val notification = buildPresenceNotification()
     try {
       if (Build.VERSION.SDK_INT >= 34) {
@@ -113,7 +176,22 @@ class PresenceService : Service() {
       return START_NOT_STICKY
     }
 
-    val configChanged = config != currentConfig
+    val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    val enabled = prefs.getBoolean(KEY_ENABLED, true)
+    val config = prefs.getString(KEY_CONFIG, null)
+
+    if (intent?.action == ACTION_DECLINE_CALL) {
+      return handleDeclineAction(intent, startId, enabled, config)
+    }
+
+    if (!enabled || !hasChannels(config)) {
+      stopWorker()
+      stopForeground(STOP_FOREGROUND_REMOVE)
+      stopSelf()
+      return START_NOT_STICKY
+    }
+
+    val configChanged = config != currentConfig || worker?.isAlive != true
     currentConfig = config
     if (configChanged) {
       restartWorker()
@@ -121,40 +199,191 @@ class PresenceService : Service() {
     return START_STICKY
   }
 
-  private fun restartWorker() {
-    running.set(false)
-    try {
-      activeConnection?.disconnect()
-    } catch (_: Exception) {}
-    worker?.interrupt()
-
-    running.set(true)
-    worker = Thread({
-      listenLoop()
-    }, "poigrulkiny-presence").apply { start() }
+  private fun handleDeclineAction(
+    intent: Intent,
+    startId: Int,
+    enabled: Boolean,
+    config: String?
+  ): Int {
+    val channelId = intent.getStringExtra(EXTRA_CHANNEL_ID).orEmpty()
+    val callId = intent.getLongExtra(EXTRA_CALL_ID, 0L)
+    if (callId == 0L || activeRingCallId == callId) {
+      cancelRingNotification(this)
+    }
+    sendBroadcast(
+      Intent(ACTION_CANCEL_INCOMING_CALL)
+        .setPackage(packageName)
+        .putExtra(EXTRA_CHANNEL_ID, channelId)
+        .putExtra(EXTRA_CALL_ID, callId)
+    )
+    val shouldStopAfter = !enabled || !hasChannels(config)
+    val declineGen = generation.get()
+    if (nativeLoaded && !config.isNullOrBlank() && channelId.isNotBlank() && callId > 0L) {
+      bgExecutor.execute {
+        try {
+          nativeDeclineChannelCall(config, channelId, callId)
+        } catch (e: Throwable) {
+          Log.w("PresenceService", "Не удалось отклонить звонок в фоне", e)
+        } finally {
+          if (shouldStopAfter) {
+            mainHandler.post {
+              if (generation.get() == declineGen && worker == null) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf(startId)
+              }
+            }
+          }
+        }
+      }
+    } else if (shouldStopAfter) {
+      stopForeground(STOP_FOREGROUND_REMOVE)
+      stopSelf(startId)
+    }
+    if (!shouldStopAfter && worker?.isAlive != true && !config.isNullOrBlank()) {
+      currentConfig = config
+      restartWorker()
+    }
+    return if (shouldStopAfter) START_NOT_STICKY else START_STICKY
   }
 
-  private fun listenLoop() {
+  private fun disconnectAsync(conn: HttpURLConnection?) {
+    if (conn == null || bgExecutor.isShutdown) return
+    try {
+      bgExecutor.execute {
+        try {
+          conn.disconnect()
+        } catch (_: Exception) {}
+      }
+    } catch (_: java.util.concurrent.RejectedExecutionException) {
+      // Сервис уже завершается.
+    }
+  }
+
+  private fun stopWorker() {
+    generation.incrementAndGet()
+    val conn = activeConnection
+    activeConnection = null
+    disconnectAsync(conn)
+    synchronized(reconnectSignal) { reconnectSignal.notifyAll() }
+    worker?.interrupt()
+    worker = null
+  }
+
+  private fun restartWorker() {
+    val myGen = generation.incrementAndGet()
+    val prevConn = activeConnection
+    activeConnection = null
+    disconnectAsync(prevConn)
+    synchronized(reconnectSignal) { reconnectSignal.notifyAll() }
+    worker?.interrupt()
+
+    worker = Thread({
+      listenLoop(myGen)
+    }, "poigrulkiny-presence").apply {
+      isDaemon = true
+      start()
+    }
+  }
+
+  private fun loadLastId(configJson: String): String? {
+    val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    val savedHash = prefs.getInt(KEY_LAST_ID_HASH, 0)
+    if (savedHash != configJson.hashCode()) return null
+    return prefs.getString(KEY_LAST_ID, null)?.takeIf { LAST_ID_REGEX.matches(it) }
+  }
+
+  private fun persistLastId(configJson: String, id: String?) {
+    val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    val edit = prefs.edit().putInt(KEY_LAST_ID_HASH, configJson.hashCode())
+    if (id != null && LAST_ID_REGEX.matches(id)) {
+      edit.putString(KEY_LAST_ID, id)
+    } else {
+      edit.remove(KEY_LAST_ID)
+    }
+    edit.apply()
+  }
+
+  private fun waitForReconnectOrOffline(myGen: Long, waitMs: Long) {
+    val deadline = System.currentTimeMillis() + waitMs
+    synchronized(reconnectSignal) {
+      while (generation.get() == myGen) {
+        if (!networkAvailable) {
+          try {
+            reconnectSignal.wait(30_000L)
+          } catch (_: InterruptedException) {
+            return
+          }
+          continue
+        }
+        val remaining = deadline - System.currentTimeMillis()
+        if (remaining <= 0L) return
+        try {
+          reconnectSignal.wait(remaining)
+        } catch (_: InterruptedException) {
+          return
+        }
+      }
+    }
+  }
+
+  private fun listenLoop(myGen: Long) {
     var backoffMs = 1500L
-    var lastId: String? = null
-    while (running.get()) {
+    val initialCfg = currentConfig ?: return
+    var lastId: String? = loadLastId(initialCfg)
+
+    while (generation.get() == myGen) {
+      if (!networkAvailable) {
+        waitForReconnectOrOffline(myGen, 30_000L)
+        continue
+      }
+
       val cfg = currentConfig
       if (cfg.isNullOrBlank()) break
-      val urlStr = buildSubscribeUrl(cfg, lastId) ?: break
+      val urlStr = buildSubscribeUrl(cfg, lastId)
+      if (urlStr == null) {
+        Log.w("PresenceService", "Некорректный URL подписки, останавливаем сервис")
+        mainHandler.post {
+          if (generation.get() == myGen) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+          }
+        }
+        break
+      }
+
+      val url = try {
+        URL(urlStr)
+      } catch (_: Exception) {
+        null
+      }
+      if (url == null || url.protocol != "https" || url.host.isBlank()) {
+        Log.w("PresenceService", "Небезопасный URL подписки (требуется HTTPS)")
+        mainHandler.post {
+          if (generation.get() == myGen) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+          }
+        }
+        break
+      }
+
       var conn: HttpsURLConnection? = null
       try {
-        val url = URL(urlStr)
-        if (url.protocol != "https") break
         conn = (url.openConnection() as HttpsURLConnection).apply {
           connectTimeout = 15_000
           readTimeout = 90_000
           useCaches = false
         }
+        if (generation.get() != myGen) {
+          disconnectAsync(conn)
+          break
+        }
         activeConnection = conn
-        if (conn.responseCode in 200..299) {
+        val code = conn.responseCode
+        if (code in 200..299) {
           backoffMs = 1500L
           BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
-            while (running.get()) {
+            while (generation.get() == myGen) {
               val line = reader.readLine() ?: break
               if (line.isBlank()) continue
               val obj = try {
@@ -164,7 +393,10 @@ class PresenceService : Service() {
               }
               if (obj.optString("event") != "message") continue
               val id = obj.optString("id")
-              if (id.isNotBlank()) lastId = id
+              if (LAST_ID_REGEX.matches(id)) {
+                lastId = id
+                persistLastId(cfg, id)
+              }
               val topic = obj.optString("topic")
               val message = obj.optString("message")
               if (topic.isNotBlank() && message.isNotBlank()) {
@@ -172,22 +404,22 @@ class PresenceService : Service() {
               }
             }
           }
+        } else if (code in 400..499 && lastId != null) {
+          // Устаревший идентификатор сообщения — сбрасываем, чтобы перейти на since=60s.
+          lastId = null
+          persistLastId(cfg, null)
         }
       } catch (_: Exception) {
         // Обычный разрыв сети — переподключаемся с экспоненциальной задержкой.
       } finally {
-        activeConnection = null
-        try {
-          conn?.disconnect()
-        } catch (_: Exception) {}
+        if (activeConnection === conn) {
+          activeConnection = null
+        }
+        disconnectAsync(conn)
       }
 
-      if (!running.get()) break
-      try {
-        Thread.sleep(backoffMs)
-      } catch (_: InterruptedException) {
-        if (!running.get()) break
-      }
+      if (generation.get() != myGen) break
+      waitForReconnectOrOffline(myGen, backoffMs)
       backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
     }
   }
@@ -195,15 +427,24 @@ class PresenceService : Service() {
   private fun buildSubscribeUrl(configJson: String, sinceId: String?): String? {
     return try {
       val root = JSONObject(configJson)
-      val base = root.optString("signalUrl", "https://ntfy.sh").trimEnd('/')
+      val base = root.optString("signalUrl", "https://ntfy.sh").trim().trimEnd('/')
+      val parsedBase = URL(base)
+      if (parsedBase.protocol != "https" || parsedBase.host.isBlank()) return null
       val arr = root.optJSONArray("channels") ?: return null
       if (arr.length() == 0) return null
+      val utf8 = Charsets.UTF_8.name()
       val topics = (0 until arr.length())
         .mapNotNull { arr.optJSONObject(it)?.optString("topic")?.takeIf { t -> t.isNotBlank() } }
         .distinct()
+        .map { URLEncoder.encode(it, utf8) }
       if (topics.isEmpty()) return null
       val joined = topics.joinToString(",")
-      if (sinceId.isNullOrBlank()) "$base/$joined/json" else "$base/$joined/json?since=$sinceId"
+      val since = if (!sinceId.isNullOrBlank() && LAST_ID_REGEX.matches(sinceId)) {
+        URLEncoder.encode(sinceId, utf8)
+      } else {
+        "60s"
+      }
+      "$base/$joined/json?since=$since"
     } catch (_: Exception) {
       null
     }
@@ -211,12 +452,14 @@ class PresenceService : Service() {
 
   private fun handleEncryptedMessage(configJson: String, topic: String, wire: String) {
     if (!nativeLoaded) return
+    // Когда окно открыто и активного фонового звонка нет, Rust-менеджер сам всё обработает.
+    if (MainActivity.isForeground && activeRingCallId == 0L) return
     val raw = try {
       nativeInspectEnvelope(configJson, topic, wire)
     } catch (e: Throwable) {
       Log.w("PresenceService", "Ошибка разбора конверта", e)
       return
-    }
+    } ?: return
     val verdict = try {
       JSONObject(raw)
     } catch (_: Exception) {
@@ -225,7 +468,7 @@ class PresenceService : Service() {
     when (verdict.optString("kind")) {
       "text" -> {
         if (!MainActivity.isForeground) {
-          notifier.showChannel(
+          ChatNotifier.get(this).showChannel(
             verdict.optString("channel_id"),
             verdict.optString("channel_name"),
             verdict.optString("sender_name"),
@@ -246,31 +489,57 @@ class PresenceService : Service() {
         }
       }
       "call_stop" -> {
-        cancelRingNotification(this)
+        val stopCallId = verdict.optLong("call_id")
+        if (stopCallId == 0L || activeRingCallId == stopCallId) {
+          cancelRingNotification(this)
+        }
         val cancel = Intent(ACTION_CANCEL_INCOMING_CALL)
           .setPackage(packageName)
           .putExtra(EXTRA_CHANNEL_ID, verdict.optString("channel_id"))
-          .putExtra(EXTRA_CALL_ID, verdict.optLong("call_id"))
+          .putExtra(EXTRA_CALL_ID, stopCallId)
         sendBroadcast(cancel)
       }
     }
   }
 
   private fun ensureChannels() {
-    if (Build.VERSION.SDK_INT >= 26) {
-      val manager = getSystemService(NotificationManager::class.java)
-      manager.createNotificationChannel(
-        NotificationChannel(CHANNEL_PRESENCE, "Связь с близкими", NotificationManager.IMPORTANCE_MIN)
-          .apply { setShowBadge(false) }
-      )
-      manager.createNotificationChannel(
-        NotificationChannel(CHANNEL_RING, "Входящие звонки", NotificationManager.IMPORTANCE_HIGH)
-          .apply {
-            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-            enableVibration(true)
-          }
-      )
-    }
+    val manager = getSystemService(NotificationManager::class.java)
+    try {
+      manager.deleteNotificationChannel(CHANNEL_RING_LEGACY)
+    } catch (_: Exception) {}
+    manager.createNotificationChannel(
+      NotificationChannel(CHANNEL_PRESENCE, "Связь с близкими", NotificationManager.IMPORTANCE_MIN)
+        .apply { setShowBadge(false) }
+    )
+    manager.createNotificationChannel(
+      NotificationChannel(CHANNEL_RING, "Входящие звонки", NotificationManager.IMPORTANCE_HIGH)
+        .apply {
+          lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+          setSound(null, null)
+          enableVibration(false)
+        }
+    )
+    manager.createNotificationChannel(
+      NotificationChannel(
+        CHANNEL_RING_ALERT,
+        "Входящие звонки (без полноэкранного режима)",
+        NotificationManager.IMPORTANCE_HIGH
+      ).apply {
+        lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        enableVibration(true)
+      }
+    )
+    manager.createNotificationChannel(
+      NotificationChannel(
+        CHANNEL_RING_QUIET,
+        "Входящий звонок во время разговора",
+        NotificationManager.IMPORTANCE_LOW
+      ).apply {
+        setShowBadge(false)
+        setSound(null, null)
+        enableVibration(false)
+      }
+    )
   }
 
   private fun buildPresenceNotification(): Notification {
@@ -300,6 +569,18 @@ class PresenceService : Service() {
     callerName: String,
     video: Boolean
   ) {
+    if (callId <= 0L) return
+    activeRingCallId = callId
+
+    val manager = getSystemService(NotificationManager::class.java)
+    val quiet = CallService.isActive
+    val canFullScreen = Build.VERSION.SDK_INT < 34 || manager.canUseFullScreenIntent()
+    val notifChannel = when {
+      quiet -> CHANNEL_RING_QUIET
+      canFullScreen -> CHANNEL_RING
+      else -> CHANNEL_RING_ALERT
+    }
+
     val fullIntent = Intent(this, IncomingCallActivity::class.java)
       .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
       .putExtra(IncomingCallActivity.EXTRA_CHANNEL_ID, channelId)
@@ -321,9 +602,12 @@ class PresenceService : Service() {
       .put("callId", callId)
       .put("video", video)
       .toString()
-    val answerIntent = Intent(this, MainActivity::class.java)
-      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-      .putExtra(MainActivity.EXTRA_CHANNEL_ACTION, answerJson)
+    val answerIntent = MainActivity.withInternalToken(
+      this,
+      Intent(this, MainActivity::class.java)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        .putExtra(MainActivity.EXTRA_CHANNEL_ACTION, answerJson)
+    )
     val answerPending = PendingIntent.getActivity(
       this,
       12,
@@ -331,15 +615,11 @@ class PresenceService : Service() {
       PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
     )
 
-    val declineJson = JSONObject()
-      .put("kind", "decline_call")
-      .put("channelId", channelId)
-      .put("callId", callId)
-      .toString()
-    val declineIntent = Intent(this, MainActivity::class.java)
-      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-      .putExtra(MainActivity.EXTRA_CHANNEL_ACTION, declineJson)
-    val declinePending = PendingIntent.getActivity(
+    val declineIntent = Intent(this, PresenceService::class.java)
+      .setAction(ACTION_DECLINE_CALL)
+      .putExtra(EXTRA_CHANNEL_ID, channelId)
+      .putExtra(EXTRA_CALL_ID, callId)
+    val declinePending = PendingIntent.getService(
       this,
       13,
       declineIntent,
@@ -347,36 +627,51 @@ class PresenceService : Service() {
     )
 
     val title = callerName.ifBlank { channelName.ifBlank { "Входящий звонок" } }
-    val notification = NotificationCompat.Builder(this, CHANNEL_RING)
+    val caller = Person.Builder().setName(title).build()
+    val builder = NotificationCompat.Builder(this, notifChannel)
       .setSmallIcon(R.drawable.ic_notification)
       .setColor(0xFF3DDC84.toInt())
       .setContentTitle(title)
       .setContentText(if (video) "Входящий видеозвонок" else "Входящий голосовой звонок")
       .setCategory(NotificationCompat.CATEGORY_CALL)
-      .setPriority(NotificationCompat.PRIORITY_MAX)
+      .setPriority(if (quiet) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_MAX)
       .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
       .setOngoing(true)
       .setAutoCancel(true)
-      .setFullScreenIntent(fullPending, true)
-      .addAction(0, "Отклонить", declinePending)
-      .addAction(0, "Ответить", answerPending)
-      .build()
+      .setContentIntent(if (quiet) answerPending else fullPending)
 
-    getSystemService(NotificationManager::class.java).notify(NOTIFICATION_RING_ID, notification)
-
-    try {
-      startActivity(fullIntent)
-    } catch (_: Exception) {
-      // На Android 10+ система может открыть fullScreenIntent сама из уведомления.
+    if (quiet) {
+      builder
+        .setSilent(true)
+        .addAction(0, "Отклонить", declinePending)
+        .addAction(0, "Ответить", answerPending)
+    } else {
+      builder.setFullScreenIntent(fullPending, true)
+      if (Build.VERSION.SDK_INT >= 31) {
+        builder.setStyle(
+          NotificationCompat.CallStyle.forIncomingCall(caller, declinePending, answerPending)
+            .setIsVideo(video)
+        )
+      } else {
+        builder
+          .addAction(0, "Отклонить", declinePending)
+          .addAction(0, "Ответить", answerPending)
+      }
     }
+
+    manager.notify(NOTIFICATION_RING_ID, builder.build())
   }
 
   override fun onDestroy() {
-    running.set(false)
-    try {
-      activeConnection?.disconnect()
-    } catch (_: Exception) {}
-    worker?.interrupt()
+    isRunning = false
+    stopWorker()
+    if (networkCallbackRegistered) {
+      try {
+        connectivityManager?.unregisterNetworkCallback(networkCallback)
+      } catch (_: Exception) {}
+      networkCallbackRegistered = false
+    }
+    bgExecutor.shutdown()
     super.onDestroy()
   }
 
@@ -384,5 +679,11 @@ class PresenceService : Service() {
     configJson: String,
     topic: String,
     wire: String
-  ): String
+  ): String?
+
+  private external fun nativeDeclineChannelCall(
+    configJson: String,
+    channelId: String,
+    callId: Long
+  ): Boolean
 }

@@ -2,6 +2,7 @@ package io.github.addfsw.poigrulkiny
 
 import android.Manifest
 import android.app.NotificationManager
+import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
@@ -20,11 +21,12 @@ import android.provider.Settings
 import android.util.Log
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
-import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.HttpsURLConnection
 import androidx.activity.OnBackPressedCallback
@@ -38,6 +40,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
+import org.json.JSONObject
 
 class MainActivity : TauriActivity() {
   companion object {
@@ -47,15 +50,97 @@ class MainActivity : TauriActivity() {
     const val EXTRA_LEAVE = "leave"
     /// Действие с приватным каналом (открыть чат, ответить или отклонить звонок).
     const val EXTRA_CHANNEL_ACTION = "channel_action"
+    const val EXTRA_INTERNAL_TOKEN = "internal_token"
+
+    /// Случайный токен процесса для защиты внутренних extras от подмены извне.
+    private val internalToken: String = ByteArray(16).let { bytes ->
+      SecureRandom().nextBytes(bytes)
+      bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    fun withInternalToken(context: Context, intent: Intent): Intent =
+      intent.setPackage(context.packageName).putExtra(EXTRA_INTERNAL_TOKEN, internalToken)
+
+    private fun hasValidInternalToken(intent: Intent?): Boolean =
+      intent?.getStringExtra(EXTRA_INTERNAL_TOKEN) == internalToken
+
     /// Активно ли сейчас окно программы (чтобы фон не слал лишние уведомления).
     @Volatile var isForeground = false
     /// Номер запроса разрешения на камеру (см. onRequestPermissionsResult).
     private const val CAMERA_REQUEST = 2
     private const val WIZARD_NOTIF_REQUEST = 4
     private const val WIZARD_MEDIA_REQUEST = 5
+    private const val PREFS_PERMS = "poigrulkiny_perms"
     private const val MAX_APK_BYTES = 128L * 1024 * 1024
-    // Путь APK общий даже при пересоздании Activity.
+
+    // Флаги и кэш последнего syncPresence общие даже при пересоздании Activity.
     private val updating = AtomicBoolean(false)
+    private val sharingApp = AtomicBoolean(false)
+    @Volatile private var lastPresenceConfig: String? = null
+    @Volatile private var lastPresenceEnabled: Boolean? = null
+
+    /// GitHub перенаправляет к файлу релиза. Проверяем схему перед каждым новым соединением.
+    private fun downloadApk(appCtx: Context, address: String, onProgress: (Int) -> Unit): File {
+      var url = URL(address)
+      repeat(6) {
+        if (url.protocol != "https" || url.host.isBlank()) throw IOException("для обновления нужен HTTPS")
+        val connection = url.openConnection() as HttpsURLConnection
+        connection.instanceFollowRedirects = false
+        connection.connectTimeout = 15_000
+        connection.readTimeout = 30_000
+        try {
+          when (val code = connection.responseCode) {
+            HttpURLConnection.HTTP_OK -> return saveApk(appCtx, connection, onProgress)
+            301, 302, 303, 307, 308 -> {
+              val location = connection.getHeaderField("Location") ?: throw IOException("нет адреса обновления")
+              url = URL(url, location)
+            }
+            else -> throw IOException("HTTP $code")
+          }
+        } finally {
+          connection.disconnect()
+        }
+      }
+      throw IOException("слишком много переадресаций при обновлении")
+    }
+
+    private fun saveApk(
+      appCtx: Context,
+      connection: HttpsURLConnection,
+      onProgress: (Int) -> Unit
+    ): File {
+      val total = connection.contentLengthLong
+      if (total > MAX_APK_BYTES) throw IOException("обновление слишком большое")
+      val dir = File(appCtx.cacheDir, "apk").apply { mkdirs() }
+      val apk = File(dir, "Poigrulkiny-update.apk")
+      var done = 0L
+      var shown = -1
+      try {
+        connection.inputStream.use { input ->
+          apk.outputStream().use { output ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+              val read = input.read(buffer)
+              if (read < 0) break
+              done += read
+              if (done > MAX_APK_BYTES) throw IOException("обновление слишком большое")
+              output.write(buffer, 0, read)
+              // 100 сообщаем только после успешного запуска установщика.
+              val percent = if (total > 0) (done * 99 / total).coerceAtMost(99).toInt() else 0
+              if (percent != shown) {
+                shown = percent
+                onProgress(percent)
+              }
+            }
+          }
+        }
+        if (done == 0L || (total >= 0 && done != total)) throw IOException("неполное обновление")
+        return apk
+      } catch (e: Exception) {
+        apk.delete()
+        throw e
+      }
+    }
   }
 
   private val audioDelegate = lazy { CallAudio(this) }
@@ -66,8 +151,7 @@ class MainActivity : TauriActivity() {
     }
   }
   private val cameraCapture by cameraDelegate
-  private val notifierDelegate = lazy { ChatNotifier(this) }
-  private val chatNotifier by notifierDelegate
+  private val chatNotifier get() = ChatNotifier.get(this)
   private val alive: Boolean get() = !isFinishing && !isDestroyed
   private var webView: WebView? = null
   /// Приглашение, с которым программу открыли (ссылка или «Поделиться»),
@@ -77,7 +161,7 @@ class MainActivity : TauriActivity() {
 
   private val qrLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
     val code = result.data?.getStringExtra(QrScannerActivity.EXTRA_QR_TEXT)
-    if (result.resultCode == RESULT_OK && !code.isNullOrBlank()) {
+    if (alive && result.resultCode == RESULT_OK && !code.isNullOrBlank()) {
       webView?.evaluateJavascript(
         "window.onAndroidQrResult && window.onAndroidQrResult(${JSONObject.quote(code)})",
         null
@@ -89,8 +173,38 @@ class MainActivity : TauriActivity() {
   /// переключает микрофон и сам сообщает новое состояние через setMuted.
   private val micToggle = object : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-      webView?.evaluateJavascript("window.onAndroidToggleMic && window.onAndroidToggleMic()", null)
+      if (alive) {
+        webView?.evaluateJavascript("window.onAndroidToggleMic && window.onAndroidToggleMic()", null)
+      }
     }
+  }
+
+  private fun safeStartActivity(intent: Intent): Boolean = try {
+    startActivity(intent)
+    true
+  } catch (e: ActivityNotFoundException) {
+    Log.w("MainActivity", "Не найдено приложение для действия: ${intent.action}", e)
+    false
+  }
+
+  private fun markPermissionsRequested(perms: Array<String>) {
+    val edit = getSharedPreferences(PREFS_PERMS, Context.MODE_PRIVATE).edit()
+    for (p in perms) edit.putBoolean(p, true)
+    edit.apply()
+  }
+
+  private fun isPermanentlyDenied(perm: String): Boolean {
+    if (ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED) {
+      return false
+    }
+    val requested = getSharedPreferences(PREFS_PERMS, Context.MODE_PRIVATE).getBoolean(perm, false)
+    return requested && !ActivityCompat.shouldShowRequestPermissionRationale(this, perm)
+  }
+
+  private fun openAppSettings() {
+    safeStartActivity(
+      Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+    )
   }
 
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -135,7 +249,11 @@ class MainActivity : TauriActivity() {
       ContextCompat.RECEIVER_NOT_EXPORTED
     )
     pendingInvite = inviteText(intent)
-    pendingChannelAction = intent?.getStringExtra(EXTRA_CHANNEL_ACTION)
+    pendingChannelAction = if (hasValidInternalToken(intent)) {
+      intent?.getStringExtra(EXTRA_CHANNEL_ACTION)
+    } else {
+      null
+    }
     requestPermissions()
   }
 
@@ -165,7 +283,9 @@ class MainActivity : TauriActivity() {
       ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
     }
     if (missing.isNotEmpty()) {
-      ActivityCompat.requestPermissions(this, missing.toTypedArray(), 1)
+      val arr = missing.toTypedArray()
+      markPermissionsRequested(arr)
+      ActivityCompat.requestPermissions(this, arr, 1)
     }
   }
 
@@ -186,15 +306,17 @@ class MainActivity : TauriActivity() {
   /// Нажатие на уведомление, когда программа уже запущена.
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
+    setIntent(intent)
     inviteText(intent)?.let { text ->
       pendingInvite = text
       webView?.evaluateJavascript("window.onAndroidInvite && window.onAndroidInvite()", null)
       return
     }
+    if (!hasValidInternalToken(intent)) return
     intent.getStringExtra(EXTRA_CHANNEL_ACTION)?.let { action ->
-      pendingChannelAction = null
+      pendingChannelAction = action
       webView?.evaluateJavascript(
-        "window.onAndroidChannelAction && window.onAndroidChannelAction(${JSONObject.quote(action)})",
+        "window.onAndroidChannelAction && window.onAndroidChannelAction(window.PoigrulkinyAndroid?.takeChannelAction?.())",
         null
       )
       return
@@ -215,6 +337,7 @@ class MainActivity : TauriActivity() {
     grantResults: IntArray
   ) {
     super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    if (!alive) return
     if (requestCode == CAMERA_REQUEST) {
       val granted = grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
       webView?.evaluateJavascript("window.onAndroidCamera && window.onAndroidCamera($granted)", null)
@@ -224,11 +347,15 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onDestroy() {
-    unregisterReceiver(micToggle)
+    try {
+      unregisterReceiver(micToggle)
+    } catch (_: IllegalArgumentException) {}
     if (cameraDelegate.isInitialized()) cameraCapture.release()
     if (audioDelegate.isInitialized()) callAudio.stop()
-    if (notifierDelegate.isInitialized()) chatNotifier.clear()
-    if (isFinishing) stopService(Intent(this, CallService::class.java))
+    if (isFinishing) {
+      chatNotifier.clear()
+      stopService(Intent(this, CallService::class.java))
+    }
     webView?.removeJavascriptInterface("PoigrulkinyAndroid")
     webView = null
     super.onDestroy()
@@ -244,65 +371,6 @@ class MainActivity : TauriActivity() {
       updateProgress(percent)
     } finally {
       updating.set(false)
-    }
-  }
-
-  /// GitHub перенаправляет к файлу релиза. Проверяем схему перед каждым новым соединением.
-  private fun downloadApk(address: String): File {
-    var url = URL(address)
-    repeat(6) {
-      if (url.protocol != "https" || url.host.isBlank()) throw IOException("для обновления нужен HTTPS")
-      val connection = url.openConnection() as HttpsURLConnection
-      connection.instanceFollowRedirects = false
-      connection.connectTimeout = 15_000
-      connection.readTimeout = 30_000
-      try {
-        when (val code = connection.responseCode) {
-          HttpURLConnection.HTTP_OK -> return saveApk(connection)
-          301, 302, 303, 307, 308 -> {
-            val location = connection.getHeaderField("Location") ?: throw IOException("нет адреса обновления")
-            url = URL(url, location)
-          }
-          else -> throw IOException("HTTP $code")
-        }
-      } finally {
-        connection.disconnect()
-      }
-    }
-    throw IOException("слишком много переадресаций при обновлении")
-  }
-
-  private fun saveApk(connection: HttpsURLConnection): File {
-    val total = connection.contentLengthLong
-    if (total > MAX_APK_BYTES) throw IOException("обновление слишком большое")
-    val dir = File(cacheDir, "apk").apply { mkdirs() }
-    val apk = File(dir, "Poigrulkiny-update.apk")
-    var done = 0L
-    var shown = -1
-    try {
-      connection.inputStream.use { input ->
-        apk.outputStream().use { output ->
-          val buffer = ByteArray(64 * 1024)
-          while (true) {
-            val read = input.read(buffer)
-            if (read < 0) break
-            done += read
-            if (done > MAX_APK_BYTES) throw IOException("обновление слишком большое")
-            output.write(buffer, 0, read)
-            // 100 сообщаем только после успешного запуска установщика.
-            val percent = if (total > 0) (done * 99 / total).coerceAtMost(99).toInt() else 0
-            if (percent != shown) {
-              shown = percent
-              runOnUiThread { updateProgress(percent) }
-            }
-          }
-        }
-      }
-      if (done == 0L || (total >= 0 && done != total)) throw IOException("неполное обновление")
-      return apk
-    } catch (e: Exception) {
-      apk.delete()
-      throw e
     }
   }
 
@@ -336,13 +404,18 @@ class MainActivity : TauriActivity() {
 
     /// Начался звонок: сервис с уведомлением держит микрофон и сеть в фоне.
     @JavascriptInterface
-    fun callStarted(room: String) {
+    fun callStarted(room: String) = callStarted(room, false)
+
+    /// То же с явным признаком, раздаём ли LAN-комнату (для MulticastLock).
+    @JavascriptInterface
+    fun callStarted(room: String, hostingLan: Boolean) {
       // Состояние микрофона интерфейс сообщит сразу после (setMuted).
       runOnUiThread {
         if (!alive) return@runOnUiThread
         CallService.setMuted(false)
         val intent = Intent(this@MainActivity, CallService::class.java)
           .putExtra(CallService.EXTRA_ROOM, room)
+          .putExtra(CallService.EXTRA_HOSTING, hostingLan)
         try {
           ContextCompat.startForegroundService(this@MainActivity, intent)
         } catch (e: Exception) {
@@ -365,7 +438,7 @@ class MainActivity : TauriActivity() {
         stopService(Intent(this@MainActivity, CallService::class.java))
         if (cameraDelegate.isInitialized()) cameraCapture.stop()
         if (audioDelegate.isInitialized()) callAudio.stop()
-        if (notifierDelegate.isInitialized()) chatNotifier.clear()
+        chatNotifier.clear()
       }
     }
 
@@ -385,6 +458,7 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun setImmersive(on: Boolean) {
       runOnUiThread {
+        if (!alive) return@runOnUiThread
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         if (on) {
           controller.systemBarsBehavior =
@@ -401,6 +475,7 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun setLandscape(on: Boolean) {
       runOnUiThread {
+        if (!alive) return@runOnUiThread
         requestedOrientation = if (on) {
           ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         } else {
@@ -435,6 +510,7 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun share(text: String) {
       runOnUiThread {
+        if (!alive) return@runOnUiThread
         val send = Intent(Intent.ACTION_SEND)
           .setType("text/plain")
           .putExtra(Intent.EXTRA_TEXT, text)
@@ -444,7 +520,7 @@ class MainActivity : TauriActivity() {
             Intent.EXTRA_EXCLUDE_COMPONENTS,
             arrayOf(ComponentName(this@MainActivity, MainActivity::class.java))
           )
-        startActivity(chooser)
+        safeStartActivity(chooser)
       }
     }
 
@@ -453,21 +529,51 @@ class MainActivity : TauriActivity() {
     /// поверх старой версии.
     @JavascriptInterface
     fun shareApp() {
+      if (!sharingApp.compareAndSet(false, true)) return
+      val appCtx = applicationContext
+      val pkg = packageName
+      val sourcePath = applicationInfo.sourceDir
+      val activityRef = WeakReference(this@MainActivity)
       Thread {
         val uri = try {
-          val dir = File(cacheDir, "apk").apply { mkdirs() }
+          val dir = File(appCtx.cacheDir, "apk").apply { mkdirs() }
+          val src = File(sourcePath)
           val apk = File(dir, "Poigrulkiny.apk")
-          File(applicationInfo.sourceDir).copyTo(apk, overwrite = true)
-          FileProvider.getUriForFile(this@MainActivity, "$packageName.fileprovider", apk)
-        } catch (e: Exception) {
+          val srcLen = src.length()
+          val srcMtime = src.lastModified()
+          val reusable = apk.exists() && apk.length() == srcLen && apk.lastModified() == srcMtime
+          if (!reusable) {
+            val tmp = File(dir, "Poigrulkiny.apk.tmp")
+            src.copyTo(tmp, overwrite = true)
+            tmp.setLastModified(srcMtime)
+            if (apk.exists()) apk.delete()
+            if (!tmp.renameTo(apk)) {
+              src.copyTo(apk, overwrite = true)
+              apk.setLastModified(srcMtime)
+              tmp.delete()
+            }
+          }
+          FileProvider.getUriForFile(appCtx, "$pkg.fileprovider", apk)
+        } catch (_: Exception) {
+          sharingApp.set(false)
           return@Thread
         }
-        runOnUiThread {
-          val send = Intent(Intent.ACTION_SEND)
-            .setType("application/vnd.android.package-archive")
-            .putExtra(Intent.EXTRA_STREAM, uri)
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-          startActivity(Intent.createChooser(send, "Отправить программу"))
+        val act = activityRef.get()
+        if (act == null) {
+          sharingApp.set(false)
+          return@Thread
+        }
+        act.runOnUiThread {
+          try {
+            if (!act.alive) return@runOnUiThread
+            val send = Intent(Intent.ACTION_SEND)
+              .setType("application/vnd.android.package-archive")
+              .putExtra(Intent.EXTRA_STREAM, uri)
+              .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            act.safeStartActivity(Intent.createChooser(send, "Отправить программу"))
+          } finally {
+            sharingApp.set(false)
+          }
         }
       }.start()
     }
@@ -489,39 +595,58 @@ class MainActivity : TauriActivity() {
           updateProgress(-3)
           return@runOnUiThread
         }
+        val appCtx = applicationContext
+        val pkg = packageName
+        val activityRef = WeakReference(this@MainActivity)
         try {
-          if (!packageManager.canRequestPackageInstalls()) {
-            startActivity(
-              Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
+          if (!appCtx.packageManager.canRequestPackageInstalls()) {
+            safeStartActivity(
+              Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$pkg"))
             )
             finishUpdate(-2)
             return@runOnUiThread
           }
           Thread {
             val apk = try {
-              downloadApk(url)
-            } catch (e: Exception) {
-              runOnUiThread { finishUpdate(-1) }
+              downloadApk(appCtx, url) { percent ->
+                activityRef.get()?.let { act ->
+                  act.runOnUiThread { act.updateProgress(percent) }
+                }
+              }
+            } catch (_: Exception) {
+              val act = activityRef.get()
+              if (act != null) {
+                act.runOnUiThread { act.finishUpdate(-1) }
+              } else {
+                updating.set(false)
+              }
               return@Thread
             }
-            runOnUiThread install@{
-              if (!alive) {
-                updating.set(false)
-                return@install
-              }
+            val act = activityRef.get()
+            if (act == null) {
+              updating.set(false)
+              return@Thread
+            }
+            act.runOnUiThread {
               try {
-                val uri = FileProvider.getUriForFile(this@MainActivity, "$packageName.fileprovider", apk)
+                if (!act.alive) return@runOnUiThread
+                val uri = FileProvider.getUriForFile(appCtx, "$pkg.fileprovider", apk)
                 val intent = Intent(Intent.ACTION_VIEW)
                   .setDataAndType(uri, "application/vnd.android.package-archive")
                   .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                startActivity(intent)
-                finishUpdate(100)
-              } catch (e: Exception) {
-                finishUpdate(-1)
+                if (act.safeStartActivity(intent)) {
+                  act.updateProgress(100)
+                } else {
+                  act.updateProgress(-1)
+                }
+              } catch (_: Exception) {
+                act.updateProgress(-1)
+              } finally {
+                updating.set(false)
               }
             }
           }.start()
-        } catch (e: Exception) {
+        } catch (_: Exception) {
           finishUpdate(-1)
         }
       }
@@ -532,16 +657,19 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun requestCameraPermission() {
       runOnUiThread {
-        val granted = ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) ==
+        if (!alive) return@runOnUiThread
+        val perm = Manifest.permission.CAMERA
+        val granted = ContextCompat.checkSelfPermission(this@MainActivity, perm) ==
           PackageManager.PERMISSION_GRANTED
         if (granted) {
           webView?.evaluateJavascript("window.onAndroidCamera && window.onAndroidCamera(true)", null)
+        } else if (isPermanentlyDenied(perm)) {
+          openAppSettings()
+          webView?.evaluateJavascript("window.onAndroidCamera && window.onAndroidCamera(false)", null)
         } else {
-          ActivityCompat.requestPermissions(
-            this@MainActivity,
-            arrayOf(Manifest.permission.CAMERA),
-            CAMERA_REQUEST
-          )
+          val perms = arrayOf(perm)
+          markPermissionsRequested(perms)
+          ActivityCompat.requestPermissions(this@MainActivity, perms, CAMERA_REQUEST)
         }
       }
     }
@@ -554,12 +682,12 @@ class MainActivity : TauriActivity() {
 
     @JavascriptInterface
     fun stopCamera() {
-      runOnUiThread { if (cameraDelegate.isInitialized()) cameraCapture.stop() }
+      runOnUiThread { if (!isDestroyed && cameraDelegate.isInitialized()) cameraCapture.stop() }
     }
 
     @JavascriptInterface
     fun setTheme(dark: Boolean) {
-      runOnUiThread { setDarkTheme(dark) }
+      runOnUiThread { if (alive) setDarkTheme(dark) }
     }
 
     /// Тема с фоном `#rrggbb` (--bg из style.css): у тем свой цвет фона.
@@ -567,25 +695,45 @@ class MainActivity : TauriActivity() {
     fun setThemeColor(background: String, dark: Boolean) {
       val color = try {
         Color.parseColor(background)
-      } catch (e: IllegalArgumentException) {
+      } catch (_: IllegalArgumentException) {
         null
       }
-      runOnUiThread { if (color != null) setDarkTheme(dark, color) else setDarkTheme(dark) }
+      runOnUiThread {
+        if (!alive) return@runOnUiThread
+        if (color != null) setDarkTheme(dark, color) else setDarkTheme(dark)
+      }
     }
 
     /// Синхронизирует список каналов для фонового сервиса «На связи».
     @JavascriptInterface
     fun syncPresence(configJson: String, enabled: Boolean) {
       runOnUiThread {
-        PresenceService.saveConfig(this@MainActivity, configJson, enabled)
+        if (isDestroyed) return@runOnUiThread
+        if (configJson == lastPresenceConfig && enabled == lastPresenceEnabled &&
+          (PresenceService.isRunning == (enabled && PresenceService.hasChannels(configJson)))
+        ) {
+          return@runOnUiThread
+        }
+        val prefs = getSharedPreferences(PresenceService.PREFS, Context.MODE_PRIVATE)
+        val savedConfig = prefs.getString(PresenceService.KEY_CONFIG, null)
+        val savedEnabled = prefs.getBoolean(PresenceService.KEY_ENABLED, true)
+        val changed = savedConfig != configJson || savedEnabled != enabled
+        lastPresenceConfig = configJson
+        lastPresenceEnabled = enabled
+        if (changed) {
+          PresenceService.saveConfig(this@MainActivity, configJson, enabled)
+        }
+        val shouldRun = enabled && PresenceService.hasChannels(configJson)
         val serviceIntent = Intent(this@MainActivity, PresenceService::class.java)
-        if (enabled && PresenceService.hasChannels(configJson)) {
-          try {
-            ContextCompat.startForegroundService(this@MainActivity, serviceIntent)
-          } catch (e: Exception) {
-            Log.w("PresenceService", "Не удалось запустить фоновый сервис каналов", e)
+        if (shouldRun) {
+          if (changed || !PresenceService.isRunning) {
+            try {
+              ContextCompat.startForegroundService(this@MainActivity, serviceIntent)
+            } catch (e: Exception) {
+              Log.w("PresenceService", "Не удалось запустить фоновый сервис каналов", e)
+            }
           }
-        } else {
+        } else if (changed || PresenceService.isRunning) {
           stopService(serviceIntent)
         }
       }
@@ -595,7 +743,12 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun scanQr() {
       runOnUiThread {
-        if (alive) qrLauncher.launch(Intent(this@MainActivity, QrScannerActivity::class.java))
+        if (!alive) return@runOnUiThread
+        try {
+          qrLauncher.launch(Intent(this@MainActivity, QrScannerActivity::class.java))
+        } catch (e: ActivityNotFoundException) {
+          Log.w("MainActivity", "Не удалось открыть сканер QR", e)
+        }
       }
     }
 
@@ -611,6 +764,7 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun dismissIncomingCall() {
       runOnUiThread {
+        if (isDestroyed) return@runOnUiThread
         PresenceService.cancelRingNotification(this@MainActivity)
         sendBroadcast(
           Intent(PresenceService.ACTION_CANCEL_INCOMING_CALL).setPackage(packageName)
@@ -618,7 +772,7 @@ class MainActivity : TauriActivity() {
       }
     }
 
-    /// Текущее состояние разрешений для мастера настройки телефона мамы.
+    /// Текущее состояние разрешений для мастера настройки телефона.
     @JavascriptInterface
     fun getWizardPermissions(): String {
       val nm = getSystemService(NotificationManager::class.java)
@@ -632,15 +786,17 @@ class MainActivity : TauriActivity() {
         PackageManager.PERMISSION_GRANTED
       val pm = getSystemService(PowerManager::class.java)
       val battery = pm.isIgnoringBatteryOptimizations(packageName)
+      val fullScreenIntent = Build.VERSION.SDK_INT < 34 || nm.canUseFullScreenIntent()
       return JSONObject()
         .put("notifications", notif)
         .put("mic", mic)
         .put("camera", cam)
         .put("battery", battery)
+        .put("fullScreenIntent", fullScreenIntent)
         .toString()
     }
 
-    /// Запрашивает шаг мастера разрешений: "notif", "media" или "battery".
+    /// Запрашивает шаг мастера разрешений: "notif", "media", "battery" или "fsi".
     @JavascriptInterface
     fun requestWizardStep(step: String) {
       runOnUiThread {
@@ -651,33 +807,52 @@ class MainActivity : TauriActivity() {
               ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS) !=
                 PackageManager.PERMISSION_GRANTED
             ) {
-              ActivityCompat.requestPermissions(
-                this@MainActivity,
-                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                WIZARD_NOTIF_REQUEST
-              )
+              if (isPermanentlyDenied(Manifest.permission.POST_NOTIFICATIONS)) {
+                val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                  .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                if (!safeStartActivity(intent)) openAppSettings()
+              } else {
+                val perms = arrayOf(Manifest.permission.POST_NOTIFICATIONS)
+                markPermissionsRequested(perms)
+                ActivityCompat.requestPermissions(this@MainActivity, perms, WIZARD_NOTIF_REQUEST)
+              }
             } else {
               val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                 .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
-              startActivity(intent)
+              if (!safeStartActivity(intent)) openAppSettings()
             }
           }
           "media" -> {
-            ActivityCompat.requestPermissions(
-              this@MainActivity,
-              arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA),
-              WIZARD_MEDIA_REQUEST
-            )
+            val missing = arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+              .filter {
+                ContextCompat.checkSelfPermission(this@MainActivity, it) !=
+                  PackageManager.PERMISSION_GRANTED
+              }
+            if (missing.isEmpty()) return@runOnUiThread
+            if (missing.any { isPermanentlyDenied(it) }) {
+              openAppSettings()
+            } else {
+              val arr = missing.toTypedArray()
+              markPermissionsRequested(arr)
+              ActivityCompat.requestPermissions(this@MainActivity, arr, WIZARD_MEDIA_REQUEST)
+            }
           }
           "battery" -> {
-            try {
+            val reqIntent = Intent(
+              Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+              Uri.parse("package:$packageName")
+            )
+            if (!safeStartActivity(reqIntent)) {
+              safeStartActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            }
+          }
+          "fsi" -> {
+            if (Build.VERSION.SDK_INT >= 34) {
               val intent = Intent(
-                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
                 Uri.parse("package:$packageName")
               )
-              startActivity(intent)
-            } catch (_: Exception) {
-              startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+              if (!safeStartActivity(intent)) openAppSettings()
             }
           }
         }

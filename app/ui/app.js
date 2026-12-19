@@ -1289,7 +1289,7 @@ window.DirectCallHost = {
     call.hostRoom = null;
     call.server = hosting ? "127.0.0.1" : (channelId ?? "");
     call.title = channelName;
-    androidBridge?.callStarted(call.title);
+    androidBridge?.callStarted(call.title, Boolean(call.hosting && !call.hosting.direct));
     notifiedMuted = false;
     setReconnecting(false);
     stopLanSearch();
@@ -1357,7 +1357,7 @@ async function enterRoom(server, name, joined, title = null) {
   call.server = server;
   call.title = call.hosting?.name ?? title ?? "";
   // Android: уведомление «вы в комнате» держит звонок, когда программа свёрнута.
-  androidBridge?.callStarted(call.title);
+  androidBridge?.callStarted(call.title, Boolean(call.hosting && !call.hosting.direct));
   notifiedMuted = false;
   setReconnecting(false);
   await applyJoined(joined);
