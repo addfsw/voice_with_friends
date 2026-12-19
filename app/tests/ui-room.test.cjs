@@ -316,3 +316,138 @@ test("peerMenu синхронизирует ползунок громкости 
   assert.equal(slider.value, "150");
   assert.equal(output.textContent, "150%");
 });
+
+test("устаревший call-ended не останавливает новый сервер и не завершает новый звонок", async () => {
+  const listeners = new Map();
+  const invoked = [];
+  const ended = [];
+  let resolveDisconnect;
+  let resolveStopServer;
+  let onStopServerStarted;
+  let disconnectMode = "deferred";
+  let stopServerMode = "deferred";
+
+  const call = {
+    mode: "direct",
+    directChannelId: "ch-1",
+    directChannelName: "Мама",
+    directVideo: false,
+    hosting: { name: "Мама", direct: true },
+    hostRoom: null,
+    me: { id: 1, name: "Иван" },
+    peers: new Map(),
+    quality: new Map(),
+    statusTimer: null,
+    qualityTimer: null,
+    chat: [],
+    chatPending: [],
+    camera: false,
+    cameraId: "",
+    cameraViewers: 0,
+    sharing: false,
+    viewers: 0,
+    reconnecting: false,
+    server: "127.0.0.1",
+    title: "Мама",
+  };
+
+  const context = vm.createContext({
+    window: {
+      onDirectCallUpdate: (e) => ended.push({ ...e }),
+    },
+    call,
+    avatars: new Map(),
+    qualityCounters: new Map(),
+    cameraGeneration: 0,
+    notifiedMuted: null,
+    androidBridge: null,
+    store: { get: (_k, d) => d },
+    closeScreenView() {},
+    clearCameraTiles() {},
+    resetChatRender() {},
+    closeMenus() {},
+    applySavedVolume() {},
+    setReconnecting(on) {
+      call.reconnecting = on;
+    },
+    stopLanSearch() {},
+    startLanSearch() {},
+    startCallTimers() {},
+    startCamera() {},
+    clearInterval() {},
+    toast() {},
+    errorText: (e) => e.message,
+    leaveRoom: (reason) => ended.push({ type: "leaveRoom", reason }),
+    console,
+    listen: (name, fn) => listeners.set(name, fn),
+    invoke: (name) => {
+      invoked.push(name);
+      if (name === "disconnect" && disconnectMode === "deferred") {
+        return new Promise((resolve) => {
+          resolveDisconnect = resolve;
+        });
+      }
+      if (name === "stop_server" && stopServerMode === "deferred") {
+        onStopServerStarted?.();
+        return new Promise((resolve) => {
+          resolveStopServer = resolve;
+        });
+      }
+      return Promise.resolve();
+    },
+  });
+
+  vm.runInContext(
+    section("let callSessionGen = 0;", "function leaveRoom(reason)") +
+      section('listen("call-ended",', "// Вкладки и чат"),
+    context,
+  );
+
+  // Случай 1: во время await disconnect стартует новый звонок — stop_server и finishDirectCall не вызываются.
+  const stale1 = listeners.get("call-ended")({ payload: { reason: "старый" } });
+  const newStart1 = context.window.DirectCallHost.start(
+    { me: { id: 10, name: "Иван" }, peers: [{ id: 20, name: "Брат" }], eventToken: 2 },
+    { channelId: "ch-2", channelName: "Брат", video: false, hosting: true },
+  );
+  await newStart1;
+  resolveDisconnect();
+  await stale1;
+
+  assert.deepEqual(invoked, ["disconnect", "activate_call"]);
+  assert.equal(context.window.DirectCallHost.isActive(), true);
+  assert.equal(call.directChannelId, "ch-2");
+  assert.deepEqual({ ...call.hosting }, { name: "Брат", direct: true });
+  assert.deepEqual(ended, []);
+
+  // Случай 2: во время await stop_server стартует новый звонок — finishDirectCall не вызывается.
+  invoked.length = 0;
+  disconnectMode = "immediate";
+  stopServerMode = "deferred";
+  const stopServerEntered = new Promise((resolve) => {
+    onStopServerStarted = resolve;
+  });
+  const stale2 = listeners.get("call-ended")({ payload: { reason: "старый-2" } });
+  await stopServerEntered;
+  const newStart2 = context.window.DirectCallHost.start(
+    { me: { id: 30, name: "Иван" }, peers: [{ id: 40, name: "Сестра" }], eventToken: 3 },
+    { channelId: "ch-3", channelName: "Сестра", video: false, hosting: true },
+  );
+  await newStart2;
+  resolveStopServer();
+  await stale2;
+
+  assert.deepEqual(invoked, ["disconnect", "stop_server", "activate_call"]);
+  assert.equal(context.window.DirectCallHost.isActive(), true);
+  assert.equal(call.directChannelId, "ch-3");
+  assert.deepEqual(ended, []);
+
+  // Случай 3: актуальный call-ended без смены callSessionGen завершает звонок как обычно.
+  invoked.length = 0;
+  stopServerMode = "immediate";
+  await listeners.get("call-ended")({ payload: { reason: "сброс" } });
+  assert.deepEqual(invoked, ["disconnect", "stop_server"]);
+  assert.equal(context.window.DirectCallHost.isActive(), false);
+  assert.deepEqual(ended, [
+    { type: "ended", reason: "Звонок завершён: сброс", channelId: "ch-3" },
+  ]);
+});

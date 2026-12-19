@@ -239,6 +239,7 @@ struct InnerState {
     pending_acks: HashMap<String, Vec<u64>>,
     active_calls: HashMap<String, ActiveChannelCall>,
     outgoing_call: Option<(String, u64)>,
+    joined_call: Option<(String, u64)>,
     last_sync_reply: HashMap<String, Instant>,
     running: bool,
     tasks: HashMap<String, BgTask>,
@@ -287,6 +288,7 @@ impl ChannelManager {
                 pending_acks: HashMap::new(),
                 active_calls: HashMap::new(),
                 outgoing_call: None,
+                joined_call: None,
                 last_sync_reply: HashMap::new(),
                 running: false,
                 tasks: HashMap::new(),
@@ -342,19 +344,27 @@ impl ChannelManager {
         }
     }
 
-    /// При закрытии окна пытается коротко отправить `CallEnd` для активных звонков.
+    /// При закрытии окна пытается коротко отправить `CallEnd` только для звонков,
+    /// начатых или принятых этим устройством.
     #[cfg_attr(mobile, allow(dead_code))]
     pub async fn end_active_calls_best_effort(&self) {
         let outgoing: Vec<(ChannelSecret, ChannelEnvelope)> = {
             let mut inner = self.inner.lock().unwrap();
             prune_expired_calls(&mut inner, now_ms());
-            inner.outgoing_call = None;
+            let mut owned: Vec<(String, u64)> = Vec::new();
+            for call in [inner.outgoing_call.take(), inner.joined_call.take()].into_iter().flatten()
+            {
+                if !owned.contains(&call) {
+                    owned.push(call);
+                }
+            }
             let profile = inner.profile.get();
-            let active: Vec<(String, u64)> =
-                inner.active_calls.drain().map(|(cid, call)| (cid, call.call_id)).collect();
-            active
+            owned
                 .into_iter()
                 .filter_map(|(channel_id, call_id)| {
+                    if inner.active_calls.get(&channel_id).is_some_and(|c| c.call_id == call_id) {
+                        inner.active_calls.remove(&channel_id);
+                    }
                     let ch = inner.channels.iter().find(|c| c.id == channel_id)?;
                     let env = ChannelEnvelope::new(
                         profile.user_id.clone(),
@@ -642,6 +652,9 @@ impl ChannelManager {
         if inner.outgoing_call.as_ref().is_some_and(|(cid, _)| cid == channel_id) {
             inner.outgoing_call = None;
         }
+        if inner.joined_call.as_ref().is_some_and(|(cid, _)| cid == channel_id) {
+            inner.joined_call = None;
+        }
         inner.last_sync_reply.remove(channel_id);
         if let Some(task) = inner.tasks.remove(channel_id) {
             task.abort();
@@ -739,6 +752,10 @@ impl ChannelManager {
         self.inner.lock().unwrap().outgoing_call = Some((channel_id, call_id));
     }
 
+    pub fn set_joined_call(&self, channel_id: String, call_id: u64) {
+        self.inner.lock().unwrap().joined_call = Some((channel_id, call_id));
+    }
+
     pub fn mark_call_answered(&self, channel_id: &str, call_id: u64) {
         let mut inner = self.inner.lock().unwrap();
         if let Some(active) =
@@ -769,6 +786,14 @@ impl ChannelManager {
         };
         if clear_outgoing {
             inner.outgoing_call = None;
+        }
+        let clear_joined = match (inner.joined_call.as_ref(), call_id) {
+            (Some((cid, id)), Some(target)) => cid == channel_id && *id == target,
+            (Some((cid, _)), None) => cid == channel_id,
+            (None, _) => false,
+        };
+        if clear_joined {
+            inner.joined_call = None;
         }
     }
 
@@ -972,11 +997,14 @@ impl ChannelManager {
                     };
                     let outgoing =
                         inner.outgoing_call.as_ref().filter(|(cid, _)| cid == channel_id).cloned();
-                    if outgoing.is_some() {
+                    if let Some(out) = outgoing {
                         if live && profile.user_id > env.sender_id {
                             // Встречный звонок: сторона с большим user_id уступает и
                             // присоединяется к предложению собеседника.
                             inner.outgoing_call = None;
+                            if inner.joined_call.as_ref() == Some(&out) {
+                                inner.joined_call = None;
+                            }
                             inner.active_calls.insert(channel_id.to_string(), offer.clone());
                             OfferOutcome::GlareJoin(offer)
                         } else {
@@ -1089,7 +1117,17 @@ impl ChannelManager {
                         } else {
                             false
                         };
-                        removed_active || removed_outgoing
+                        let removed_joined = if inner
+                            .joined_call
+                            .as_ref()
+                            .is_some_and(|(cid, id)| cid == channel_id && *id == call_id)
+                        {
+                            inner.joined_call = None;
+                            true
+                        } else {
+                            false
+                        };
+                        removed_active || removed_outgoing || removed_joined
                     }
                 };
                 if cleared {
@@ -1122,7 +1160,17 @@ impl ChannelManager {
                     } else {
                         false
                     };
-                    removed_active || removed_outgoing
+                    let removed_joined = if inner
+                        .joined_call
+                        .as_ref()
+                        .is_some_and(|(cid, id)| cid == channel_id && *id == call_id)
+                    {
+                        inner.joined_call = None;
+                        true
+                    } else {
+                        false
+                    };
+                    removed_active || removed_outgoing || removed_joined
                 };
                 if cleared {
                     self.emit(ChannelEventMsg::CallEnded(CallEndedEvent {
@@ -1231,16 +1279,26 @@ async fn ack_batch_loop(mgr: Arc<ChannelManager>) {
 
 fn prune_expired_calls(inner: &mut InnerState, now: u64) {
     let outgoing = inner.outgoing_call.as_ref().map(|(cid, id)| (cid.as_str(), *id));
+    let joined = inner.joined_call.as_ref().map(|(cid, id)| (cid.as_str(), *id));
     let mut clear_outgoing = false;
+    let mut clear_joined = false;
     inner.active_calls.retain(|cid, call| {
         let keep = call.answered || now.saturating_sub(call.started_ms) <= ACTIVE_CALL_TTL_MS;
-        if !keep && outgoing == Some((cid.as_str(), call.call_id)) {
-            clear_outgoing = true;
+        if !keep {
+            if outgoing == Some((cid.as_str(), call.call_id)) {
+                clear_outgoing = true;
+            }
+            if joined == Some((cid.as_str(), call.call_id)) {
+                clear_joined = true;
+            }
         }
         keep
     });
     if clear_outgoing {
         inner.outgoing_call = None;
+    }
+    if clear_joined {
+        inner.joined_call = None;
     }
 }
 
@@ -1742,6 +1800,7 @@ pub async fn start_channel_call(
         answered: false,
     });
     mgr.set_outgoing_call(channel_id.clone(), call_id);
+    mgr.set_joined_call(channel_id.clone(), call_id);
 
     let offer = ChannelEnvelope::new(
         profile.user_id,
@@ -1810,6 +1869,7 @@ pub async fn answer_channel_call(
     crate::shutdown(&app).await;
     state.begin_direct_tx_override();
     mgr.mark_call_answered(&channel_id, call_id);
+    mgr.set_joined_call(channel_id.clone(), call_id);
 
     let profile = mgr.profile();
     let my_name =
@@ -1918,6 +1978,7 @@ pub async fn switch_channel_call_host(
     if !still_active {
         return Err("звонок уже завершён".into());
     }
+    mgr.set_joined_call(channel_id.clone(), call_id);
     crate::shutdown(&app).await;
     state.begin_direct_tx_override();
     let profile = mgr.profile();
@@ -2495,6 +2556,203 @@ mod tests {
             "устаревший неотвеченный звонок должен удаляться по TTL"
         );
         assert!(mgr.list_summaries()[0].active_call.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn end_active_calls_best_effort_skips_incoming_and_remote_device_calls() {
+        let mailbox = Mailbox::memory();
+        let dir = temp_dir("close-skips-foreign");
+        write_profile(&dir, "u-ivan", "d-pc", "Иван");
+        let mgr = Arc::new(ChannelManager::new(dir.clone(), mailbox.clone()));
+        let ch_incoming = mgr.create_channel("Мама", false).unwrap();
+        let ch_remote = mgr.create_channel("Брат", false).unwrap();
+        let secret_incoming = mgr.channel_secret_and_name(&ch_incoming.channel.id).unwrap().0;
+        let secret_remote = mgr.channel_secret_and_name(&ch_remote.channel.id).unwrap().0;
+        let now = now_ms();
+
+        // 1) Неотвеченный входящий CallOffer.
+        mgr.apply_envelope(
+            &ch_incoming.channel.id,
+            ChannelEnvelope::new(
+                "u-mom",
+                "d-mom-phone",
+                "Мама",
+                "с телефона",
+                now,
+                ChannelPayload::CallOffer {
+                    call_id: 1001,
+                    video: true,
+                    host_invite: "poi-mom".into(),
+                    symmetric_nat: false,
+                    on_wifi: true,
+                },
+            ),
+            true,
+        )
+        .await;
+
+        // 2) Входящий звонок, на который уже ответил телефон этого же пользователя.
+        mgr.apply_envelope(
+            &ch_remote.channel.id,
+            ChannelEnvelope::new(
+                "u-brother",
+                "d-brother",
+                "Брат",
+                "с телефона",
+                now,
+                ChannelPayload::CallOffer {
+                    call_id: 1002,
+                    video: false,
+                    host_invite: "poi-brother".into(),
+                    symmetric_nat: false,
+                    on_wifi: true,
+                },
+            ),
+            true,
+        )
+        .await;
+        mgr.apply_envelope(
+            &ch_remote.channel.id,
+            ChannelEnvelope::new(
+                "u-ivan",
+                "d-ivan-phone",
+                "Иван",
+                "с телефона",
+                now,
+                ChannelPayload::CallAnswered { call_id: 1002 },
+            ),
+            true,
+        )
+        .await;
+
+        assert!(!mgr.active_call(&ch_incoming.channel.id).unwrap().answered);
+        assert!(mgr.active_call(&ch_remote.channel.id).unwrap().answered);
+
+        mgr.end_active_calls_best_effort().await;
+
+        assert!(
+            recent_envelopes(&mailbox, &secret_incoming, RECENT_WINDOW).await.unwrap().is_empty()
+        );
+        assert!(
+            recent_envelopes(&mailbox, &secret_remote, RECENT_WINDOW).await.unwrap().is_empty()
+        );
+        assert_eq!(mgr.active_call(&ch_incoming.channel.id).unwrap().call_id, 1001);
+        assert_eq!(mgr.active_call(&ch_remote.channel.id).unwrap().call_id, 1002);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn end_active_calls_best_effort_ends_only_owned_call() {
+        let mailbox = Mailbox::memory();
+        let dir = temp_dir("close-ends-owned");
+        write_profile(&dir, "u-ivan", "d-pc", "Иван");
+        let mgr = Arc::new(ChannelManager::new(dir.clone(), mailbox.clone()));
+        let ch_incoming = mgr.create_channel("Мама", false).unwrap();
+        let ch_owned = mgr.create_channel("Брат", false).unwrap();
+        let secret_incoming = mgr.channel_secret_and_name(&ch_incoming.channel.id).unwrap().0;
+        let secret_owned = mgr.channel_secret_and_name(&ch_owned.channel.id).unwrap().0;
+        let now = now_ms();
+
+        // Неотвеченный входящий звонок в другом чате не должен завершиться.
+        mgr.apply_envelope(
+            &ch_incoming.channel.id,
+            ChannelEnvelope::new(
+                "u-mom",
+                "d-mom-phone",
+                "Мама",
+                "с телефона",
+                now,
+                ChannelPayload::CallOffer {
+                    call_id: 2001,
+                    video: false,
+                    host_invite: "poi-mom".into(),
+                    symmetric_nat: false,
+                    on_wifi: true,
+                },
+            ),
+            true,
+        )
+        .await;
+
+        // Случай A: принятый на этом устройстве звонок (joined_call без outgoing_call).
+        mgr.set_active_call(ActiveChannelCall {
+            call_id: 2002,
+            channel_id: ch_owned.channel.id.clone(),
+            channel_name: "Брат".into(),
+            video: true,
+            host_invite: "poi-brother".into(),
+            caller_id: "u-brother".into(),
+            caller_name: "Брат".into(),
+            symmetric_nat: false,
+            on_wifi: true,
+            started_ms: now,
+            answered: true,
+        });
+        mgr.set_joined_call(ch_owned.channel.id.clone(), 2002);
+        // Поздний clear_active_call от старого call_id не должен снимать новый звонок.
+        mgr.clear_active_call(&ch_owned.channel.id, Some(9999));
+
+        mgr.end_active_calls_best_effort().await;
+
+        assert!(
+            recent_envelopes(&mailbox, &secret_incoming, RECENT_WINDOW).await.unwrap().is_empty()
+        );
+        assert_eq!(mgr.active_call(&ch_incoming.channel.id).unwrap().call_id, 2001);
+        assert!(mgr.active_call(&ch_owned.channel.id).is_none());
+        let owned_envs = recent_envelopes(&mailbox, &secret_owned, RECENT_WINDOW).await.unwrap();
+        assert_eq!(owned_envs.len(), 1);
+        assert!(matches!(owned_envs[0].payload, ChannelPayload::CallEnd { call_id: 2002 }));
+
+        // Случай B: исходящий звонок (outgoing_call + joined_call) — только один CallEnd.
+        mgr.set_active_call(ActiveChannelCall {
+            call_id: 2003,
+            channel_id: ch_owned.channel.id.clone(),
+            channel_name: "Брат".into(),
+            video: false,
+            host_invite: "poi-self".into(),
+            caller_id: "u-ivan".into(),
+            caller_name: "Иван".into(),
+            symmetric_nat: false,
+            on_wifi: true,
+            started_ms: now,
+            answered: false,
+        });
+        mgr.set_outgoing_call(ch_owned.channel.id.clone(), 2003);
+        mgr.set_joined_call(ch_owned.channel.id.clone(), 2003);
+        // Собеседник ответил — outgoing_call сброшен, но joined_call остаётся.
+        mgr.apply_envelope(
+            &ch_owned.channel.id,
+            ChannelEnvelope::new(
+                "u-brother",
+                "d-brother",
+                "Брат",
+                "с ПК",
+                now,
+                ChannelPayload::CallAnswered { call_id: 2003 },
+            ),
+            true,
+        )
+        .await;
+        assert!(mgr.inner.lock().unwrap().outgoing_call.is_none());
+
+        mgr.end_active_calls_best_effort().await;
+
+        let owned_envs = recent_envelopes(&mailbox, &secret_owned, RECENT_WINDOW).await.unwrap();
+        let end_ids: Vec<u64> = owned_envs
+            .iter()
+            .filter_map(|e| match e.payload {
+                ChannelPayload::CallEnd { call_id } => Some(call_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(end_ids, vec![2002, 2003]);
+        assert_eq!(mgr.active_call(&ch_incoming.channel.id).unwrap().call_id, 2001);
+        assert!(
+            recent_envelopes(&mailbox, &secret_incoming, RECENT_WINDOW).await.unwrap().is_empty()
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -156,3 +156,26 @@ test("повторное нажатие во время запуска отме�
   assert(!state("micTest.timer"));
   assert.equal(state("micTest.starting"), false);
 });
+
+test("отказ в разрешении на камеру Android в прямом звонке отправляет camera-changed false", async () => {
+  const { context, events } = fixture(async () => {});
+  const updates = [];
+  context.call.mode = "direct";
+  context.call.camera = true;
+  context.call.cameraId = "front";
+  context.window.onDirectCallUpdate = (e) => updates.push({ ...e });
+  context.androidBridge.requestCameraPermission = () => {
+    events.push("askPerm");
+    Promise.resolve().then(() => context.window.onAndroidCamera(false));
+  };
+
+  await context.startCamera("front", false);
+
+  assert.equal(context.call.camera, false);
+  assert.deepEqual(updates, [
+    { type: "camera-changed", camera: false, cameraId: null, cameraViewers: 0 },
+  ]);
+  assert(events.includes("askPerm"));
+  assert(events.some((e) => e.startsWith("toast:Без разрешения на камеру")));
+  assert(!events.some((e) => e.startsWith("start_camera")));
+});

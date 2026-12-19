@@ -1039,3 +1039,195 @@ test("ответ на звонок в ещё не закэшированном �
   assert.equal(h.getEl("ch-call-stage").hidden, false, "#ch-call-stage должен оставаться видимым после refreshChannels");
   assert.equal(h.getEl("ch-head-title").textContent, "Бабушка");
 });
+
+test("прямой видеозвонок не включает UI камеры до camera-changed и сбрасывается при отказе в разрешении", async () => {
+  let seenPipBeforeStart = null;
+  const h = createHarness({
+    isAndroid: true,
+    onDirectStart: async () => {
+      seenPipBeforeStart = h.getEl("ch-call-self-pip").hidden;
+    },
+  });
+  h.win.DirectCallHost.start = async (joined, opts) => {
+    h.directStartCalls.push({ joined, opts });
+    seenPipBeforeStart = h.getEl("ch-call-self-pip").hidden;
+    h.context.call.mode = "direct";
+    h.context.call.me = joined.me;
+    h.context.call.directChannelId = opts.channelId;
+    h.context.call.directChannelName = opts.channelName;
+    h.context.call.directVideo = Boolean(opts.video);
+    h.context.call.camera = false;
+    // Имитация отказа Android в разрешении на камеру.
+    h.win.onDirectCallUpdate?.({
+      type: "camera-changed",
+      camera: false,
+      cameraId: null,
+      cameraViewers: 0,
+    });
+  };
+  await h.flush();
+
+  h.getEl("channel-list").children[0].children[0].click();
+  await h.flush();
+  h.getEl("ch-video-btn").click();
+  await h.flush();
+
+  assert.equal(seenPipBeforeStart, true, "self-PiP не должен показываться оптимистично до включения камеры");
+  assert.equal(h.getEl("ch-call-self-pip").hidden, true, "self-PiP должен быть скрыт при отказе");
+  assert.equal(h.getEl("ch-call-flip").hidden, true, "кнопка поворота камеры должна быть скрыта при отказе");
+  assert.equal(h.getEl("ch-call-cam-btn").classList.contains("active"), false, "кнопка камеры не должна быть активной");
+});
+
+test("channel-call-host-switch сохраняет длительность, непрочитанные, аватар, mute и текущую камеру", async () => {
+  const realNow = Date.now;
+  let fakeNow = 1_000_000;
+  Date.now = () => fakeNow;
+  const paintedAvatars = [];
+  try {
+    const h = createHarness({
+      isAndroid: true,
+      onInvoke: async (cmd, args) => {
+        if (cmd === "get_profile") {
+          return { userId: "u-ivan", deviceId: "d-pc", name: "Иван", simpleMode: false, backgroundEnabled: true };
+        }
+        if (cmd === "list_channels") {
+          return [
+            { id: "ch-a", name: "Мама", unread: 0, lastText: null, lastTimeMs: null, activeCall: null },
+            { id: "ch-b", name: "Брат", unread: 0, lastText: null, lastTimeMs: null, activeCall: null },
+          ];
+        }
+        if (cmd === "get_channel_messages") return [];
+        if (cmd === "channels_presence_config") return "{}";
+        if (cmd === "start_channel_call") {
+          return {
+            callId: args.channelId === "ch-a" ? 401 : 402,
+            channelId: args.channelId,
+            channelName: args.channelId === "ch-a" ? "Мама" : "Брат",
+            video: Boolean(args.video),
+            hosting: true,
+            joined: {
+              me: { id: 1, name: "Иван", muted: false, deafened: false },
+              peers: [{ id: 2, name: "Мама", muted: false, deafened: false, camera: false }],
+              eventToken: 1,
+            },
+          };
+        }
+        if (cmd === "switch_channel_call_host") {
+          return {
+            me: { id: 1, name: "Иван", muted: false, deafened: false },
+            peers: [{ id: 22, name: "Мама", muted: false, deafened: false, camera: false }],
+            eventToken: 2,
+          };
+        }
+        return undefined;
+      },
+    });
+    h.context.paintAvatar = (el, name, url) => {
+      el.textContent = (name || "?")[0];
+      if (el === h.getEl("ch-call-avatar")) paintedAvatars.push(url || null);
+    };
+    await h.flush();
+
+    // Случай A: видеозвонок, но пользователь выключил камеру до host-switch.
+    h.getEl("channel-list").children[0].children[0].click();
+    await h.flush();
+    h.getEl("ch-video-btn").click();
+    await h.flush();
+
+    fakeNow += 15_000;
+    h.win.onDirectCallUpdate({ type: "peer-avatar", id: 2, url: "data:image/jpeg;base64,abc" });
+    h.win.onDirectCallUpdate({ type: "local-status", muted: true, deafened: true });
+    h.win.onDirectCallUpdate({ type: "camera-changed", camera: false, cameraId: "back", cameraViewers: 0 });
+    await h.emit("channel-message", {
+      id: 99,
+      channelId: "ch-a",
+      senderId: "u-mom",
+      deviceId: "d-phone",
+      senderName: "Мама",
+      deviceLabel: "",
+      timeMs: 5000,
+      text: "Не слышно?",
+      status: "delivered",
+    });
+    await h.flush();
+
+    assert.equal(h.getEl("ch-call-timer").textContent, "00:15");
+    assert.equal(h.getEl("ch-call-unread").textContent, "1");
+    assert.equal(h.getEl("ch-call-self-pip").hidden, true);
+    paintedAvatars.length = 0;
+
+    await h.emit("channel-call-host-switch", {
+      channelId: "ch-a",
+      callId: 401,
+      hostInvite: "poi-mom-wifi",
+    });
+    await h.flush();
+
+    const lastStartA = h.directStartCalls[h.directStartCalls.length - 1];
+    assert.equal(lastStartA.opts.video, false, "host-switch должен передавать текущее состояние камеры (false), а не исходное started.video");
+    assert.equal(h.getEl("ch-call-self-pip").hidden, true, "камера должна остаться выключенной");
+    assert.equal(h.getEl("ch-call-unread").textContent, "1", "счётчик непрочитанных должен сохраниться");
+    assert.equal(h.getEl("ch-call-mic-btn").classList.contains("muted"), true, "состояние muted должно сохраниться");
+    assert.equal(h.getEl("ch-call-timer").textContent, "00:15", "connectedAt не должен сбрасываться");
+    assert.equal(paintedAvatars.at(-1), "data:image/jpeg;base64,abc", "peerAvatar должен сохраниться");
+
+    // Случай B: аудиозвонок, но пользователь включил камеру до host-switch.
+    h.getEl("ch-call-end-btn").click();
+    await h.flush();
+    h.getEl("ch-audio-btn").click();
+    await h.flush();
+
+    h.win.onDirectCallUpdate({ type: "camera-changed", camera: true, cameraId: "front", cameraViewers: 0 });
+    await h.emit("channel-call-host-switch", {
+      channelId: "ch-a",
+      callId: 401,
+      hostInvite: "poi-mom-wifi-2",
+    });
+    await h.flush();
+
+    const lastStartB = h.directStartCalls[h.directStartCalls.length - 1];
+    assert.equal(lastStartB.opts.video, true, "host-switch должен передавать текущее состояние камеры (true), даже если звонок начался как аудио");
+    assert.equal(h.getEl("ch-call-self-pip").hidden, false, "камера должна остаться включённой");
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("мастер разрешений Android отображает шаг fullScreenIntent (API 34+)", async () => {
+  let perms = { notifications: true, mic: true, camera: true, battery: true, fullScreenIntent: false };
+  const requested = [];
+  const h = createHarness({
+    isAndroid: true,
+    androidBridge: {
+      getWizardPermissions: () => JSON.stringify(perms),
+      requestWizardStep: (step) => requested.push(step),
+    },
+  });
+  await h.flush();
+
+  h.getEl("open-wizard-btn").click();
+  assert.equal(h.getEl("wizard-sheet").hidden, false);
+  assert.equal(h.getEl("wiz-step-fsi").hidden, false, "шаг fullScreenIntent должен показаться, когда он не выдан");
+  assert.equal(h.getEl("wiz-step-fsi").classList.contains("done"), false);
+  assert.equal(h.getEl("wiz-badge-fsi").hidden, true);
+  assert.equal(h.getEl("wiz-btn-fsi").hidden, false);
+  assert.equal(h.getEl("wiz-done-btn").hidden, true, "кнопка Готово не должна показываться без fullScreenIntent");
+
+  h.getEl("wiz-btn-fsi").click();
+  assert.deepEqual(requested, ["fsi"]);
+
+  perms = { notifications: true, mic: true, camera: true, battery: true, fullScreenIntent: true };
+  h.win.onAndroidPermissionsChanged();
+  assert.equal(h.getEl("wiz-step-fsi").hidden, false, "после выдачи строка остаётся видимой в текущей сессии мастера");
+  assert.equal(h.getEl("wiz-step-fsi").classList.contains("done"), true);
+  assert.equal(h.getEl("wiz-badge-fsi").hidden, false);
+  assert.equal(h.getEl("wiz-btn-fsi").hidden, true);
+  assert.equal(h.getEl("wiz-done-btn").hidden, false, "после выдачи всех разрешений показывается кнопка Готово");
+
+  // Повторное открытие на старой сборке без поля fullScreenIntent прячет шаг и разрешает завершение.
+  h.getEl("wiz-close").click();
+  perms = { notifications: true, mic: true, camera: true, battery: true };
+  h.getEl("open-wizard-btn").click();
+  assert.equal(h.getEl("wiz-step-fsi").hidden, true);
+  assert.equal(h.getEl("wiz-done-btn").hidden, false);
+});

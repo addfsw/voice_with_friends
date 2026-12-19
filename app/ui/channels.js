@@ -44,6 +44,7 @@
     selfView: null,
     selfPeerId: null,
     optsGen: 0,
+    wizShowFsi: false,
   };
 
   function isOnWifi() {
@@ -954,36 +955,46 @@
     }
   }
 
-  async function enterDirectCall(started, { minimized = false, expectedGen = chState.callGen } = {}) {
+  async function enterDirectCall(
+    started,
+    { minimized = false, expectedGen = chState.callGen, preserveState = null } = {},
+  ) {
     if (chState.callGen !== expectedGen) return;
     const remotePeer = (started.joined?.peers || []).find((p) => p.id !== started.joined?.me?.id) || null;
+    const effectiveVideo = preserveState ? Boolean(preserveState.camera) : Boolean(started.video);
     chState.activeCall = {
       callId: started.callId,
       channelId: started.channelId,
       channelName: started.channelName,
       video: Boolean(started.video),
       hosting: Boolean(started.hosting),
-      connectedAt: remotePeer ? Date.now() : null,
-      minimized: Boolean(minimized),
-      unread: 0,
-      peer: remotePeer,
-      peerAvatar: null,
-      muted: Boolean(started.joined?.me?.muted),
-      deafened: Boolean(started.joined?.me?.deafened),
+      connectedAt: preserveState?.connectedAt ?? (remotePeer ? Date.now() : null),
+      minimized: preserveState ? Boolean(preserveState.minimized) : Boolean(minimized),
+      unread: preserveState ? preserveState.unread || 0 : 0,
+      peer: remotePeer || preserveState?.peer || null,
+      peerAvatar: preserveState?.peerAvatar ?? null,
+      muted: preserveState
+        ? Boolean(preserveState.muted)
+        : Boolean(started.joined?.me?.muted),
+      deafened: preserveState
+        ? Boolean(preserveState.deafened)
+        : Boolean(started.joined?.me?.deafened),
       reconnecting: false,
       reconnectAttempt: 0,
-      camera: Boolean(started.video),
-      cameraId: store.get("camera", isAndroid ? "front" : ""),
-      cameraViewers: 0,
+      camera: preserveState ? Boolean(preserveState.camera) : false,
+      cameraId: preserveState?.cameraId || store.get("camera", isAndroid ? "front" : ""),
+      cameraViewers: preserveState ? preserveState.cameraViewers || 0 : 0,
     };
 
-    if (chState.activeChannelId !== started.channelId || $("channel-view").hidden) {
-      // Открываем экран чата сразу, не задерживая запуск звонка ожиданием refreshChannels/get_channel_messages.
-      openChannel(started.channelId, { expandCall: !minimized });
+    if (!preserveState) {
+      if (chState.activeChannelId !== started.channelId || $("channel-view").hidden) {
+        // Открываем экран чата сразу, не задерживая запуск звонка ожиданием refreshChannels/get_channel_messages.
+        openChannel(started.channelId, { expandCall: !minimized });
+      }
+      if (chState.callGen !== expectedGen || chState.activeCall?.callId !== started.callId) return;
+      chState.activeChannelId = started.channelId;
+      showView("channel");
     }
-    if (chState.callGen !== expectedGen || chState.activeCall?.callId !== started.callId) return;
-    chState.activeChannelId = started.channelId;
-    showView("channel");
     renderCallUi();
     startCallTimer();
     renderChannelsList();
@@ -992,7 +1003,7 @@
       await window.DirectCallHost.start(started.joined, {
         channelId: started.channelId,
         channelName: started.channelName,
-        video: Boolean(started.video),
+        video: effectiveVideo,
         hosting: Boolean(started.hosting),
       });
     } catch (e) {
@@ -1688,16 +1699,31 @@
     }
     const updateStep = (key, ok) => {
       $(`wiz-step-${key}`)?.classList.toggle("done", Boolean(ok));
-      $(`wiz-badge-${key}`).hidden = !ok;
-      $(`wiz-btn-${key}`).hidden = Boolean(ok);
+      const badge = $(`wiz-badge-${key}`);
+      if (badge) badge.hidden = !ok;
+      const btn = $(`wiz-btn-${key}`);
+      if (btn) btn.hidden = Boolean(ok);
     };
+    const fsiOk = status.fullScreenIntent !== false;
+    if (status.fullScreenIntent === false) chState.wizShowFsi = true;
+    const fsiStep = $("wiz-step-fsi");
+    if (fsiStep) fsiStep.hidden = !chState.wizShowFsi;
+
     updateStep("notif", status.notifications);
     updateStep("media", status.mic && status.camera);
     updateStep("battery", status.battery);
-    $("wiz-done-btn").hidden = !(status.notifications && status.mic && status.camera && status.battery);
+    updateStep("fsi", fsiOk);
+    $("wiz-done-btn").hidden = !(
+      status.notifications &&
+      status.mic &&
+      status.camera &&
+      status.battery &&
+      fsiOk
+    );
   }
 
   function openWizardSheet() {
+    chState.wizShowFsi = false;
     $("wizard-sheet").hidden = false;
     refreshWizard();
   }
@@ -1719,6 +1745,7 @@
   $("wiz-btn-notif").addEventListener("click", () => androidBridge?.requestWizardStep?.("notif"));
   $("wiz-btn-media").addEventListener("click", () => androidBridge?.requestWizardStep?.("media"));
   $("wiz-btn-battery").addEventListener("click", () => androidBridge?.requestWizardStep?.("battery"));
+  $("wiz-btn-fsi")?.addEventListener("click", () => androidBridge?.requestWizardStep?.("fsi"));
   window.onAndroidPermissionsChanged = refreshWizard;
 
   // -------------------------------------------------------------------------
@@ -1916,17 +1943,31 @@
         input,
         output,
       });
+      const prev = chState.activeCall;
       if (
         chState.callGen !== switchGen ||
-        !chState.activeCall ||
-        chState.activeCall.callId !== callId
+        !prev ||
+        prev.callId !== callId ||
+        prev.channelId !== channelId
       ) {
         await invoke("disconnect").catch(() => {});
         return;
       }
+      const preserveState = {
+        connectedAt: prev.connectedAt,
+        minimized: prev.minimized,
+        unread: prev.unread,
+        peer: prev.peer,
+        peerAvatar: prev.peerAvatar,
+        muted: prev.muted,
+        deafened: prev.deafened,
+        camera: prev.camera,
+        cameraId: prev.cameraId,
+        cameraViewers: prev.cameraViewers,
+      };
       await enterDirectCall(
         { callId, channelId, channelName, video, hosting: false, joined },
-        { minimized: chState.activeCall.minimized, expectedGen: switchGen },
+        { minimized: prev.minimized, expectedGen: switchGen, preserveState },
       );
     } catch (e) {
       if (

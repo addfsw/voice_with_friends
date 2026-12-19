@@ -959,7 +959,7 @@
           <h2 id="wiz-title">Настройка телефона</h2>
           <button type="button" id="wiz-close" class="icon-btn ghost" data-icon="close" aria-label="Закрыть"></button>
         </header>
-        <p class="hint">Разрешите 3 пункта по очереди, чтобы телефон всегда принимал сообщения и видеозвонки:</p>
+        <p class="hint">Разрешите нужные пункты по очереди, чтобы телефон всегда принимал сообщения и видеозвонки:</p>
 
         <div class="stack">
           <div id="wiz-step-notif" class="wizard-step">
@@ -987,6 +987,15 @@
             </div>
             <p class="hint" style="margin:0">Чтобы Android не закрывал связь в фоне при выключенном экране.</p>
             <button type="button" id="wiz-btn-battery" class="primary">Отключить экономию</button>
+          </div>
+
+          <div id="wiz-step-fsi" class="wizard-step" hidden>
+            <div class="wizard-step-head">
+              <span>4. Звонки на заблокированном экране</span>
+              <span id="wiz-badge-fsi" class="wizard-done-badge" hidden>Готово</span>
+            </div>
+            <p class="hint" style="margin:0">Чтобы входящий звонок открывался поверх экрана блокировки.</p>
+            <button type="button" id="wiz-btn-fsi" class="primary">Включить</button>
           </div>
         </div>
 

@@ -2294,11 +2294,16 @@ listen("local-status", ({ payload }) => {
 
 listen("call-ended", async ({ payload }) => {
   if (!call.me && !call.hosting) return;
+  const sessionGen = callSessionGen;
   const isDirect = call.mode === "direct";
   const wasHosting = Boolean(call.hosting);
   call.reconnecting = false;
   await invoke("disconnect").catch(() => {});
-  if (wasHosting) await invoke("stop_server").catch(() => {});
+  if (sessionGen !== callSessionGen) return;
+  if (wasHosting) {
+    await invoke("stop_server").catch(() => {});
+    if (sessionGen !== callSessionGen) return;
+  }
   if (!call.me && !call.hosting) return;
   if (isDirect) finishDirectCall(`Звонок завершён: ${payload.reason}`);
   else leaveRoom(`Звонок завершён: ${payload.reason}`);
@@ -3199,7 +3204,21 @@ async function startCamera(id = store.get("camera", ""), alreadyPermitted = fals
   try {
     if (isAndroid) {
       if (!alreadyPermitted && !(await askCameraPermission())) {
-        if (current()) toast("Без разрешения на камеру видео не включить. Его можно дать в настройках Android");
+        if (current()) {
+          call.camera = false;
+          call.cameraViewers = 0;
+          if (call.mode === "direct") {
+            window.onDirectCallUpdate?.({
+              type: "camera-changed",
+              camera: false,
+              cameraId: null,
+              cameraViewers: 0,
+            });
+          } else {
+            renderPeers();
+          }
+          toast("Без разрешения на камеру видео не включить. Его можно дать в настройках Android");
+        }
         return;
       }
       if (id !== "back") id = "front";
@@ -3247,7 +3266,21 @@ async function startCamera(id = store.get("camera", ""), alreadyPermitted = fals
       }
     });
   } catch (e) {
-    if (current()) toast(capitalized(errorText(e)));
+    if (current()) {
+      call.camera = false;
+      call.cameraViewers = 0;
+      if (call.mode === "direct") {
+        window.onDirectCallUpdate?.({
+          type: "camera-changed",
+          camera: false,
+          cameraId: null,
+          cameraViewers: 0,
+        });
+      } else {
+        renderPeers();
+      }
+      toast(capitalized(errorText(e)));
+    }
   } finally {
     if (cameraStarting === generation) cameraStarting = null;
   }
