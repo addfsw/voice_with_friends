@@ -16,7 +16,9 @@
     incomingCall: null, // ActiveChannelCall
     callBusy: false,
     callGen: 0,
-    glareSupersededGen: null,
+    callTransitionOwner: 0,
+    nextTransitionOwner: 1,
+    glareSupersededGens: new Set(),
     finishingLocally: false,
     pendingEndCall: Promise.resolve(),
     openSeq: 0,
@@ -396,7 +398,9 @@
       return;
     }
     const idStr = String(msg.id);
-    if (box.children.some((el) => el.dataset?.msgId === idStr)) return;
+    for (const el of box.children) {
+      if (el.dataset?.msgId === idStr) return;
+    }
 
     const list = chState.messages.get(msg.channelId) || [];
     const last = list.length >= 2 ? list[list.length - 2] : null;
@@ -950,7 +954,8 @@
     }
   }
 
-  async function enterDirectCall(started, { minimized = false } = {}) {
+  async function enterDirectCall(started, { minimized = false, expectedGen = chState.callGen } = {}) {
+    if (chState.callGen !== expectedGen) return;
     const remotePeer = (started.joined?.peers || []).find((p) => p.id !== started.joined?.me?.id) || null;
     chState.activeCall = {
       callId: started.callId,
@@ -973,8 +978,10 @@
     };
 
     if (chState.activeChannelId !== started.channelId || $("channel-view").hidden) {
-      await openChannel(started.channelId, { expandCall: !minimized });
+      // Открываем экран чата сразу, не задерживая запуск звонка ожиданием get_channel_messages.
+      openChannel(started.channelId, { expandCall: !minimized });
     }
+    if (chState.callGen !== expectedGen || chState.activeCall?.callId !== started.callId) return;
     renderCallUi();
     startCallTimer();
     renderChannelsList();
@@ -987,24 +994,25 @@
         hosting: Boolean(started.hosting),
       });
     } catch (e) {
-      await endActiveDirectCall({ sendEnd: true });
+      if (chState.callGen === expectedGen && chState.activeCall?.callId === started.callId) {
+        await endActiveDirectCall({ sendEnd: true });
+      }
       throw e;
     }
 
-    if (chState.activeCall?.callId === started.callId) {
-      const livePeer = window.DirectCallHost.getPeer?.();
-      if (livePeer) {
-        chState.activeCall.peer = livePeer;
-        if (!chState.activeCall.connectedAt) chState.activeCall.connectedAt = Date.now();
-      }
-      renderCallUi();
+    if (chState.callGen !== expectedGen || chState.activeCall?.callId !== started.callId) return;
+    const livePeer = window.DirectCallHost.getPeer?.();
+    if (livePeer) {
+      chState.activeCall.peer = livePeer;
+      if (!chState.activeCall.connectedAt) chState.activeCall.connectedAt = Date.now();
     }
+    renderCallUi();
   }
 
   async function endActiveDirectCall({ sendEnd = true, toastMsg = null } = {}) {
     const active = chState.activeCall;
     const wasHosting = Boolean(active?.hosting || call.hosting);
-    chState.callGen++;
+    const endGen = ++chState.callGen;
     chState.activeCall = null;
     stopCallTimer();
     stopAllCallViews();
@@ -1038,6 +1046,7 @@
       await p;
       refreshChannels();
     }
+    return endGen;
   }
 
   function handleDirectCallEnded(reason, channelId) {
@@ -1130,16 +1139,19 @@
 
   async function startChannelCall(channelId, video) {
     if (!channelId || chState.callBusy) return;
+    const myOwner = chState.nextTransitionOwner++;
+    chState.callTransitionOwner = myOwner;
     chState.callBusy = true;
-    const gen = ++chState.callGen;
+    let gen = ++chState.callGen;
+    let startedCallId = null;
     try {
       if (chState.incomingCall?.channelId === channelId) hideIncomingUi();
       if (chState.activeCall) {
-        await endActiveDirectCall({ sendEnd: true });
-        chState.callGen = gen;
+        gen = await endActiveDirectCall({ sendEnd: true });
       } else {
         await chState.pendingEndCall;
       }
+      if (gen !== chState.callGen) return;
       await teardownGamingRoomIfActive();
       if (gen !== chState.callGen) return;
 
@@ -1158,7 +1170,9 @@
       if (gen !== chState.callGen) {
         // Не вызываем end_channel_call, если звонок заменён glare-оффером:
         // answer_channel_call сам вызывает shutdown() для прежнего сервера.
-        if (chState.glareSupersededGen !== gen) {
+        if (chState.glareSupersededGens.has(gen)) {
+          chState.glareSupersededGens.delete(gen);
+        } else {
           await invoke("end_channel_call", {
             channelId: started.channelId,
             callId: started.callId,
@@ -1166,14 +1180,23 @@
         }
         return;
       }
-      await enterDirectCall(started, { minimized: false });
+      startedCallId = started.callId;
+      await enterDirectCall(started, { minimized: false, expectedGen: gen });
     } catch (e) {
-      if (gen === chState.callGen) {
+      if (gen !== chState.callGen) chState.glareSupersededGens.delete(gen);
+      const stillMine = chState.callTransitionOwner === myOwner;
+      const cancelledByOtherCall =
+        !stillMine ||
+        (startedCallId !== null && chState.activeCall && chState.activeCall.callId !== startedCallId);
+      if (!cancelledByOtherCall) {
         if (!chState.activeCall) androidBridge?.callEnded?.();
         toast(`Не удалось позвонить: ${errorText(e)}`);
       }
     } finally {
-      if (gen === chState.callGen) chState.callBusy = false;
+      if (chState.callTransitionOwner === myOwner) {
+        chState.callTransitionOwner = 0;
+        chState.callBusy = false;
+      }
     }
   }
 
@@ -1182,18 +1205,21 @@
     if (chState.callBusy && !fromGlare) return;
 
     const prevGen = chState.callGen;
-    if (fromGlare) chState.glareSupersededGen = prevGen;
+    if (fromGlare && chState.callBusy) chState.glareSupersededGens.add(prevGen);
+    const myOwner = chState.nextTransitionOwner++;
+    chState.callTransitionOwner = myOwner;
     chState.callBusy = true;
-    const gen = ++chState.callGen;
+    let gen = ++chState.callGen;
+    let startedCallId = null;
 
     try {
       hideIncomingUi();
       if (chState.activeCall) {
-        await endActiveDirectCall({ sendEnd: !fromGlare });
-        chState.callGen = gen;
+        gen = await endActiveDirectCall({ sendEnd: !fromGlare });
       } else {
         await chState.pendingEndCall;
       }
+      if (gen !== chState.callGen) return;
       await teardownGamingRoomIfActive();
       if (gen !== chState.callGen) return;
 
@@ -1217,17 +1243,22 @@
         }).catch(() => {});
         return;
       }
-      await enterDirectCall(started, { minimized: false });
+      startedCallId = started.callId;
+      await enterDirectCall(started, { minimized: false, expectedGen: gen });
     } catch (e) {
-      if (gen === chState.callGen) {
+      const stillMine = chState.callTransitionOwner === myOwner;
+      const cancelledByOtherCall =
+        !stillMine ||
+        (startedCallId !== null && chState.activeCall && chState.activeCall.callId !== startedCallId);
+      if (!cancelledByOtherCall) {
         if (!chState.activeCall) androidBridge?.callEnded?.();
         toast(`Не удалось ответить: ${errorText(e)}`);
       }
     } finally {
-      if (fromGlare && chState.glareSupersededGen === prevGen) {
-        chState.glareSupersededGen = null;
+      if (chState.callTransitionOwner === myOwner) {
+        chState.callTransitionOwner = 0;
+        chState.callBusy = false;
       }
-      if (gen === chState.callGen) chState.callBusy = false;
     }
   }
 
@@ -1893,7 +1924,7 @@
       }
       await enterDirectCall(
         { callId, channelId, channelName, video, hosting: false, joined },
-        { minimized: chState.activeCall.minimized },
+        { minimized: chState.activeCall.minimized, expectedGen: switchGen },
       );
     } catch (e) {
       if (

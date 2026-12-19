@@ -259,6 +259,10 @@
   font-size: 13px;
 }
 
+button.channel-call-join:hover {
+  background: color-mix(in srgb, var(--speaking) 86%, #000);
+}
+
 .channel-simple-actions {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -755,6 +759,10 @@ html.simple-mode .channel-name {
   cursor: pointer;
 }
 
+button.home-active-call-bar:hover {
+  background: color-mix(in srgb, var(--speaking) 24%, var(--surface));
+}
+
 .home-active-call-label {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -785,6 +793,10 @@ html.simple-mode .channel-name {
   color: inherit;
   text-align: left;
   cursor: pointer;
+}
+
+button.ch-call-bar-expand:hover {
+  background: color-mix(in srgb, var(--speaking) 12%, transparent);
 }
 
 .ch-call-bar-label {
@@ -822,10 +834,18 @@ html.simple-mode .channel-name {
   height: 18px;
 }
 
+button.ch-bar-btn:hover {
+  background: var(--surface-2);
+}
+
 .ch-bar-btn.muted {
   background: var(--danger-soft);
   border-color: var(--danger);
   color: var(--danger);
+}
+
+button.ch-bar-btn.muted:hover {
+  background: color-mix(in srgb, var(--danger) 24%, transparent);
 }
 
 .ch-bar-btn.danger {
@@ -834,11 +854,19 @@ html.simple-mode .channel-name {
   color: #fff;
 }
 
-/* Баннер второго входящего звонка поверх чата или видеосцены */
+button.ch-bar-btn.danger:hover {
+  background: #cd2b31;
+}
+
+/* Баннер второго входящего звонка поверх чата, видеосцены и главного экрана */
 
 .ch-waiting-banner {
-  position: relative;
-  z-index: 35;
+  position: fixed;
+  top: calc(10px + env(safe-area-inset-top, 0px));
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(calc(100vw / var(--zoom, 1) - 24px), 680px);
+  z-index: 45;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -848,7 +876,6 @@ html.simple-mode .channel-name {
   background: color-mix(in srgb, var(--surface) 96%, #000);
   border: 1px solid var(--speaking);
   box-shadow: var(--shadow-pop);
-  flex: none;
 }
 
 .ch-waiting-text {
@@ -880,6 +907,10 @@ html.simple-mode .channel-name {
   background: var(--speaking);
   color: #08120c;
   border-color: transparent;
+}
+
+button.ch-waiting-answer:hover {
+  background: color-mix(in srgb, var(--speaking) 86%, #000);
 }
 
 /* Полноэкранная сцена 1-на-1 звонка внутри #channel-view */
@@ -994,7 +1025,12 @@ html.simple-mode .channel-name {
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.52);
   z-index: 24;
   cursor: pointer;
-  transition: top 200ms ease, right 200ms ease, bottom 200ms ease, left 200ms ease;
+  transition: top 200ms ease, right 200ms ease, bottom 200ms ease, left 200ms ease, border-color 140ms;
+}
+
+button.ch-call-self-pip:hover {
+  background: #141821;
+  border-color: rgba(255, 255, 255, 0.45);
 }
 
 .ch-call-self-pip.pos-br {
@@ -1076,6 +1112,10 @@ html.simple-mode .channel-name {
   font-weight: 600;
 }
 
+button.ch-call-top-btn:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+
 .ch-call-top-btn .icon {
   width: 18px;
   height: 18px;
@@ -1129,6 +1169,10 @@ html.simple-mode .channel-name {
   background: rgba(255, 255, 255, 0.14);
   border: 1px solid rgba(255, 255, 255, 0.14);
   color: #fff;
+}
+
+button.ch-call-icon-btn:hover {
+  background: rgba(255, 255, 255, 0.24);
 }
 
 .ch-call-icon-btn .icon {
@@ -1249,6 +1293,10 @@ html.simple-mode .channel-name {
   transition: background 140ms, transform 100ms, color 140ms;
 }
 
+button.ch-ctrl-btn:hover {
+  background: rgba(255, 255, 255, 0.26);
+}
+
 .ch-ctrl-btn:active {
   transform: scale(0.94);
 }
@@ -1264,16 +1312,30 @@ html.simple-mode .channel-name {
   border-color: transparent;
 }
 
+button.ch-ctrl-btn.active:hover {
+  background: #ffffff;
+  color: #0b0d12;
+}
+
 .ch-ctrl-btn.muted {
   background: rgba(229, 72, 77, 0.28);
   border-color: rgba(255, 107, 120, 0.55);
   color: #ffd4d8;
 }
 
+button.ch-ctrl-btn.muted:hover {
+  background: rgba(229, 72, 77, 0.42);
+  color: #fff;
+}
+
 .ch-ctrl-btn.danger {
   background: #e5484d;
   border-color: transparent;
   color: #fff;
+}
+
+button.ch-ctrl-btn.danger:hover {
+  background: #f04858;
 }
 
 .ch-ctrl-label {

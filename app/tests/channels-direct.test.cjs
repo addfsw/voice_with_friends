@@ -37,9 +37,26 @@ function makeClassList() {
   };
 }
 
+function makeChildrenCollection(items) {
+  return new Proxy(
+    {},
+    {
+      get(_target, prop) {
+        if (prop === "length") return items.length;
+        if (prop === Symbol.iterator) return () => items[Symbol.iterator]();
+        if (prop === "item") return (i) => items[i] ?? null;
+        if (typeof prop === "string" && /^\d+$/.test(prop)) return items[Number(prop)];
+        return undefined;
+      },
+    },
+  );
+}
+
 function makeEl(tag = "div", id = "") {
   const listeners = new Map();
   let _innerHTML = "";
+  const childItems = [];
+  const children = makeChildrenCollection(childItems);
   const el = {
     tagName: tag.toUpperCase(),
     id,
@@ -60,7 +77,9 @@ function makeEl(tag = "div", id = "") {
       },
     },
     attributes: new Map(),
-    children: [],
+    get children() {
+      return children;
+    },
     parentElement: null,
     classList: makeClassList(),
     get innerHTML() {
@@ -68,22 +87,22 @@ function makeEl(tag = "div", id = "") {
     },
     set innerHTML(val) {
       _innerHTML = String(val);
-      if (_innerHTML === "") this.children = [];
+      if (_innerHTML === "") childItems.length = 0;
     },
     append(...nodes) {
       for (const node of nodes) {
         if (node && typeof node === "object") node.parentElement = this;
-        this.children.push(node);
+        childItems.push(node);
       }
     },
     prepend(...nodes) {
       for (const node of nodes) {
         if (node && typeof node === "object") node.parentElement = this;
       }
-      this.children.unshift(...nodes);
+      childItems.unshift(...nodes);
     },
     replaceChildren(...nodes) {
-      this.children = [];
+      childItems.length = 0;
       this.append(...nodes);
     },
     addEventListener(type, fn) {
@@ -232,6 +251,7 @@ function createHarness(options = {}) {
     DirectCallHost: {
       async start(joined, opts) {
         directStartCalls.push({ joined, opts });
+        if (options.onDirectStart) await options.onDirectStart(joined, opts, directStartCalls.length);
         context.call.mode = "direct";
         context.call.me = joined.me;
         context.call.directChannelId = opts.channelId;
@@ -745,6 +765,24 @@ test("повторное сообщение и channel-ack не дергают s
   assert.equal(box.children[0], row1Before, "старые DOM-узлы не должны пересоздаваться");
   assert.equal(box.children[1], row2Before, "старые DOM-узлы не должны пересоздаваться");
 
+  // Повторное сообщение с тем же id=3 не дублируется и не пересоздаёт DOM.
+  await h.emit("channel-message", {
+    id: 3,
+    channelId: "ch-a",
+    senderId: "u-mom",
+    deviceId: "d-phone",
+    senderName: "Мама",
+    deviceLabel: "",
+    timeMs: 3000,
+    text: "Привет!",
+    status: "delivered",
+  });
+  await h.flush();
+  assert.equal(h.presenceSyncs.length, initialSyncs, "повторный channel-message не должен дёргать syncAndroidPresence");
+  assert.equal(box.children.length, 3, "дубликат сообщения не должен добавляться в ленту");
+  assert.equal(box.children[0], row1Before);
+  assert.equal(box.children[1], row2Before);
+
   const status1Before = row1Before.querySelector(".ch-msg-status");
   const status2Before = row2Before.querySelector(".ch-msg-status");
   assert(status1Before && status2Before, "у исходящих сообщений должен быть контейнер .ch-msg-status");
@@ -759,4 +797,186 @@ test("повторное сообщение и channel-ack не дергают s
   assert.equal(status1Before.children[0].dataset.iconName, "checks", "у сообщения 1 должна стать двойная галочка");
   assert.equal(status2Before.children[0].dataset.iconName, "check", "у сообщения 2 должна остаться одна галочка");
   assert.equal(status2Before.children[0].dataset.seq, icon2SeqBefore, "иконка сообщения 2 не должна перерисовываться");
+});
+
+test("glare-join во время медленного start_channel_call не вызывает end_channel_call поверх нового звонка", async () => {
+  let resolveSlowStart;
+  const endCalls = [];
+  const h = createHarness({
+    onInvoke: async (cmd, args) => {
+      if (cmd === "get_profile") {
+        return { userId: "u-bbb", deviceId: "d-pc", name: "Иван", simpleMode: false, backgroundEnabled: true };
+      }
+      if (cmd === "list_channels") {
+        return [{ id: "ch-a", name: "Мама", unread: 0, lastText: null, lastTimeMs: null, activeCall: null }];
+      }
+      if (cmd === "get_channel_messages") return [];
+      if (cmd === "channels_presence_config") return "{}";
+      if (cmd === "start_channel_call") {
+        return new Promise((resolve) => {
+          resolveSlowStart = resolve;
+        });
+      }
+      if (cmd === "answer_channel_call") {
+        return {
+          callId: args.callId,
+          channelId: args.channelId,
+          channelName: "Мама",
+          video: Boolean(args.video),
+          hosting: false,
+          joined: {
+            me: { id: 1, name: "Иван", muted: false, deafened: false, camera: Boolean(args.video) },
+            peers: [{ id: 2, name: "Мама", muted: false, deafened: false, camera: Boolean(args.video) }],
+            eventToken: 2,
+          },
+        };
+      }
+      if (cmd === "end_channel_call") {
+        endCalls.push(args);
+        return undefined;
+      }
+      return undefined;
+    },
+  });
+  await h.flush();
+
+  h.getEl("channel-list").children[0].children[0].click();
+  await h.flush();
+
+  // Начинаем медленный исходящий вызов.
+  h.getEl("ch-audio-btn").click();
+  await h.flush();
+  assert.equal(typeof resolveSlowStart, "function");
+
+  // Пока start_channel_call ещё висит, приходит glare-join и полностью завершается (включая finally).
+  await h.emit("channel-call-glare-join", {
+    callId: 888,
+    channelId: "ch-a",
+    channelName: "Мама",
+    video: true,
+    hostInvite: "poi-mom",
+    callerId: "u-aaa",
+    callerName: "Мама",
+    symmetricNat: false,
+    onWifi: true,
+    startedMs: 1000,
+    answered: false,
+  });
+  await h.flush();
+  assert.equal(h.win.DirectCallHost.isActive(), true);
+  assert.equal(h.getEl("ch-call-stage").hidden, false);
+
+  // Теперь медленный start_channel_call наконец завершается — он НЕ должен звать end_channel_call.
+  resolveSlowStart({
+    callId: 555,
+    channelId: "ch-a",
+    channelName: "Мама",
+    video: false,
+    hosting: true,
+    joined: { me: { id: 1, name: "Иван", muted: false, deafened: false }, peers: [], eventToken: 1 },
+  });
+  await h.flush();
+
+  assert.deepEqual(endCalls, [], "поздний start_channel_call не должен вызывать end_channel_call поверх glare-звонка");
+  assert.equal(h.win.DirectCallHost.isActive(), true);
+  assert.equal(h.getEl("ch-call-stage").hidden, false);
+});
+
+test("ошибка DirectCallHost.start и channel-call-ended во время запуска освобождают callBusy и показывают ошибку", async () => {
+  // Случай A: DirectCallHost.start падает с ошибкой — должен показаться toast и callBusy должен сброситься.
+  let startAttempt = 0;
+  const h1 = createHarness({
+    onDirectStart: async (_joined, _opts, n) => {
+      if (n === 1) throw new Error("сбой аудиоустройства");
+    },
+    onInvoke: async (cmd, args) => {
+      if (cmd === "get_profile") {
+        return { userId: "u-ivan", deviceId: "d-pc", name: "Иван", simpleMode: false, backgroundEnabled: true };
+      }
+      if (cmd === "list_channels") {
+        return [{ id: "ch-a", name: "Мама", unread: 0, lastText: null, lastTimeMs: null, activeCall: null }];
+      }
+      if (cmd === "get_channel_messages") return [];
+      if (cmd === "channels_presence_config") return "{}";
+      if (cmd === "start_channel_call") {
+        startAttempt++;
+        return {
+          callId: 900 + startAttempt,
+          channelId: args.channelId,
+          channelName: "Мама",
+          video: Boolean(args.video),
+          hosting: true,
+          joined: { me: { id: 1, name: "Иван", muted: false, deafened: false }, peers: [], eventToken: startAttempt },
+        };
+      }
+      return undefined;
+    },
+  });
+  await h1.flush();
+
+  h1.getEl("channel-list").children[0].children[0].click();
+  await h1.flush();
+
+  h1.getEl("ch-audio-btn").click();
+  await h1.flush();
+  assert.equal(h1.getEl("ch-call-stage").hidden, true, "при ошибке DirectCallHost.start сцена должна закрыться");
+  assert(h1.toasts.some((t) => t.includes("сбой аудиоустройства")), "должен показаться русский toast с ошибкой");
+
+  // Следующий звонок обязан запуститься (callBusy не залип).
+  h1.getEl("ch-video-btn").click();
+  await h1.flush();
+  assert.equal(startAttempt, 2, "после ошибки DirectCallHost.start callBusy должен освободиться");
+  assert.equal(h1.getEl("ch-call-stage").hidden, false);
+
+  // Случай B: channel-call-ended приходит во время DirectCallHost.start (переход прерван) — callBusy освобождается.
+  let resolveSecondDirect;
+  let callsB = 0;
+  const h2 = createHarness({
+    onDirectStart: async (_joined, _opts, n) => {
+      if (n === 1) {
+        return new Promise((resolve) => {
+          resolveSecondDirect = resolve;
+        });
+      }
+    },
+    onInvoke: async (cmd, args) => {
+      if (cmd === "get_profile") {
+        return { userId: "u-ivan", deviceId: "d-pc", name: "Иван", simpleMode: false, backgroundEnabled: true };
+      }
+      if (cmd === "list_channels") {
+        return [{ id: "ch-a", name: "Мама", unread: 0, lastText: null, lastTimeMs: null, activeCall: null }];
+      }
+      if (cmd === "get_channel_messages") return [];
+      if (cmd === "channels_presence_config") return "{}";
+      if (cmd === "start_channel_call") {
+        callsB++;
+        return {
+          callId: 950 + callsB,
+          channelId: args.channelId,
+          channelName: "Мама",
+          video: false,
+          hosting: true,
+          joined: { me: { id: 1, name: "Иван", muted: false, deafened: false }, peers: [], eventToken: callsB },
+        };
+      }
+      return undefined;
+    },
+  });
+  await h2.flush();
+
+  h2.getEl("channel-list").children[0].children[0].click();
+  await h2.flush();
+  h2.getEl("ch-audio-btn").click();
+  await h2.flush();
+  assert.equal(typeof resolveSecondDirect, "function");
+
+  await h2.emit("channel-call-ended", { channelId: "ch-a", callId: 951, reason: "отклонён" });
+  resolveSecondDirect();
+  await h2.flush();
+
+  assert.equal(h2.getEl("ch-call-stage").hidden, true);
+  h2.getEl("ch-audio-btn").click();
+  await h2.flush();
+  assert.equal(callsB, 2, "после channel-call-ended во время запуска следующий звонок должен стартовать");
+  assert.equal(h2.getEl("ch-call-stage").hidden, false);
 });

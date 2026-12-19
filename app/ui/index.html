@@ -191,17 +191,6 @@
         </div>
       </div>
 
-      <div id="ch-waiting-banner" class="ch-waiting-banner" role="alert" hidden>
-        <div class="ch-waiting-text">
-          <div id="ch-waiting-title" class="ch-waiting-title">Входящий звонок</div>
-          <div class="ch-waiting-sub">Завершить текущий и ответить?</div>
-        </div>
-        <div class="ch-waiting-actions">
-          <button type="button" id="ch-waiting-decline" class="btn-sm">Отклонить</button>
-          <button type="button" id="ch-waiting-answer" class="btn-sm ch-waiting-answer">Ответить</button>
-        </div>
-      </div>
-
       <div id="ch-active-call" class="channel-active-call" hidden>
         <span>В чате идёт звонок</span>
         <button type="button" id="ch-join-call-btn" class="btn-sm primary">Присоединиться</button>
@@ -860,6 +849,18 @@
           </ul>
         </div>
       </section>
+    </div>
+
+    <!-- Баннер второго входящего 1-на-1 звонка (виден поверх чата, сцены звонка и главного экрана) -->
+    <div id="ch-waiting-banner" class="ch-waiting-banner" role="alert" hidden>
+      <div class="ch-waiting-text">
+        <div id="ch-waiting-title" class="ch-waiting-title">Входящий звонок</div>
+        <div class="ch-waiting-sub">Завершить текущий и ответить?</div>
+      </div>
+      <div class="ch-waiting-actions">
+        <button type="button" id="ch-waiting-decline" class="btn-sm">Отклонить</button>
+        <button type="button" id="ch-waiting-answer" class="btn-sm ch-waiting-answer">Ответить</button>
+      </div>
     </div>
 
     <!-- Входящий звонок из личного чата -->
