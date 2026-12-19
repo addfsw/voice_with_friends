@@ -3,8 +3,7 @@ name = "vwf-app"
 description = "Поигрулькины: графический клиент (Tauri)"
 version.workspace = true
 edition.workspace = true
-# Tauri 2 требует Rust новее, чем остальной проект.
-rust-version = "1.90"
+rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
@@ -14,13 +13,13 @@ path = "src/main.rs"
 # На Android программа — библиотека, которую загружает Android-обёртка.
 [lib]
 name = "vwf_app_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-vwf-client.workspace = true
+vwf-client = { workspace = true, default-features = false }
 vwf-proto.workspace = true
 vwf-server.workspace = true
 vwf-nat.workspace = true
@@ -28,6 +27,7 @@ anyhow.workspace = true
 quinn.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile = "3"
 base64.workspace = true
 qrcode.workspace = true
 tokio.workspace = true

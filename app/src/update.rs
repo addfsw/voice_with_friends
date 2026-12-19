@@ -54,6 +54,10 @@ pub struct UpdateInfo {
     apk: Option<String>,
 }
 
+pub(crate) fn http_client(custom_source: bool) -> anyhow::Result<reqwest::Client> {
+    if custom_source { vwf_nat::http_client() } else { vwf_nat::http_client_https_only() }
+}
+
 /// Версия новее установленной: что показать и откуда скачать.
 #[derive(Debug, Clone, PartialEq)]
 struct Release {
@@ -61,6 +65,7 @@ struct Release {
     notes: String,
     url: String,
     signature: String,
+    custom_source: bool,
 }
 
 /// Найденное, но ещё не установленное обновление.
@@ -104,7 +109,8 @@ async fn fetch(current: &str) -> anyhow::Result<Option<Release>> {
         bail!("обновление из программы есть только на Windows и Android");
     };
     let source = latest_url();
-    let response = vwf_nat::http_client()?
+    let custom_source = source != LATEST_JSON;
+    let response = http_client(custom_source)?
         .get(&source)
         .timeout(std::time::Duration::from_secs(20))
         .send()
@@ -114,7 +120,7 @@ async fn fetch(current: &str) -> anyhow::Result<Option<Release>> {
         bail!("на GitHub пока нет опубликованных обновлений");
     }
     let text = response.error_for_status()?.text().await?;
-    find_release(&text, key, current, source != LATEST_JSON)
+    find_release(&text, key, current, custom_source)
 }
 
 /// Разбирает `latest.json` (его пишет workflow, задача `release`): есть ли
@@ -159,6 +165,7 @@ fn find_release(
         notes: latest.notes,
         url: file.url.clone(),
         signature: file.signature.clone(),
+        custom_source,
     }))
 }
 
@@ -198,15 +205,25 @@ pub async fn install_update(
         .ok_or("в программе нет ключа для проверки обновлений")?
         .to_string();
     let progress_app = app.clone();
-    let data = crate::selfupdate::download(&release.url, move |downloaded, total| {
-        let _ = progress_app.emit("update-progress", Progress { downloaded, total });
-    })
+    let data = crate::selfupdate::download(
+        &release.url,
+        release.custom_source,
+        move |downloaded, total| {
+            let _ = progress_app.emit("update-progress", Progress { downloaded, total });
+        },
+    )
     .await
     .map_err(|e| format!("не удалось скачать обновление: {e:#}"))?;
-    crate::selfupdate::verify(&data, &release.signature, &pubkey).map_err(|e| format!("{e:#}"))?;
-    crate::selfupdate::replace_self(&data).map_err(|e| format!("{e:#}"))?;
+    let signature = release.signature.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::selfupdate::verify(&data, &signature, &pubkey)?;
+        crate::selfupdate::replace_self(&data)
+    })
+    .await
+    .map_err(|e| format!("ошибка установки обновления: {e}"))?
+    .map_err(|e| format!("{e:#}"))?;
     crate::shutdown(&app).await;
-    crate::selfupdate::restart()
+    crate::selfupdate::restart().map_err(|e| format!("{e:#}"))
 }
 
 /// Android: APK ставит MainActivity.kt (`installUpdate` из окна). Linux:
@@ -284,5 +301,30 @@ mod tests {
         let old = &json["platforms"]["windows-x86_64"];
         assert!(old["url"].as_str().unwrap().ends_with("Poigrulkiny-setup.exe"));
         assert!(!old["signature"].as_str().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn https_client_rejects_downgrade() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{addr}/downgraded\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let err = super::http_client(false)
+            .unwrap()
+            .get(format!("http://{addr}/start"))
+            .send()
+            .await
+            .expect_err("должно отклонять редирект на HTTP");
+        server.abort();
+        assert!(err.to_string().contains("redirect") || format!("{err:#}").contains("HTTP"));
     }
 }

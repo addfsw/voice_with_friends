@@ -26,11 +26,19 @@ struct Slot {
 
 impl Latest {
     fn close(&self) {
-        let mut slot = self.state.lock().unwrap();
-        slot.closed = true;
-        slot.frame = None;
+        let evicted = {
+            let mut slot = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            slot.closed = true;
+            slot.frame.take()
+        };
         self.changed.notify_all();
+        drop(evicted);
     }
+}
+
+/// Открыта ли сейчас камера Android (чтобы JNI не копировал кадры впустую).
+pub fn is_active() -> bool {
+    SINK.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
 pub fn cameras() -> Vec<CameraInfo> {
@@ -42,7 +50,8 @@ pub fn cameras() -> Vec<CameraInfo> {
 
 pub fn open(_id: &str) -> anyhow::Result<Box<dyn CameraSource>> {
     let latest = Arc::new(Latest::default());
-    if let Some(previous) = SINK.lock().unwrap().replace(latest.clone()) {
+    let previous = SINK.lock().unwrap_or_else(|e| e.into_inner()).replace(latest.clone());
+    if let Some(previous) = previous {
         previous.close();
     }
     Ok(Box::new(AndroidCamera(latest)))
@@ -50,35 +59,48 @@ pub fn open(_id: &str) -> anyhow::Result<Box<dyn CameraSource>> {
 
 /// Новый кадр вытесняет предыдущий, чтобы кодер не копил задержку.
 pub fn push_frame(frame: I420) {
-    if let Some(latest) = SINK.lock().unwrap().as_ref() {
-        latest.state.lock().unwrap().frame = Some(frame);
+    let Some(latest) = SINK.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return;
+    };
+    let (notify, evicted) = {
+        let mut slot = latest.state.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.closed { (false, Some(frame)) } else { (true, slot.frame.replace(frame)) }
+    };
+    if notify {
         latest.changed.notify_one();
     }
+    drop(evicted);
 }
 
 struct AndroidCamera(Arc<Latest>);
 
 impl CameraSource for AndroidCamera {
     fn frame(&mut self, deadline: Instant) -> anyhow::Result<Option<I420>> {
-        let guard = self.0.state.lock().unwrap();
+        let guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         let (mut slot, _) = self
             .0
             .changed
             .wait_timeout_while(guard, deadline.saturating_duration_since(Instant::now()), |slot| {
                 slot.frame.is_none() && !slot.closed
             })
-            .unwrap();
+            .unwrap_or_else(|e| e.into_inner());
         anyhow::ensure!(!slot.closed, "камера отключилась");
         Ok(slot.frame.take())
+    }
+
+    fn waker(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let latest = Arc::clone(&self.0);
+        Some(Arc::new(move || latest.close()))
     }
 }
 
 impl Drop for AndroidCamera {
     fn drop(&mut self) {
-        let mut sink = SINK.lock().unwrap();
+        let mut sink = SINK.lock().unwrap_or_else(|e| e.into_inner());
         if sink.as_ref().is_some_and(|latest| Arc::ptr_eq(latest, &self.0)) {
             *sink = None;
         }
+        drop(sink);
         self.0.close();
     }
 }
@@ -101,5 +123,8 @@ mod tests {
         let frame = current.frame(Instant::now()).unwrap().unwrap();
         assert_eq!(frame.data[0], 5);
         assert!(current.frame(Instant::now()).unwrap().is_none());
+        assert!(is_active());
+        drop(current);
+        assert!(!is_active());
     }
 }

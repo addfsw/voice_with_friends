@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,8 +26,14 @@ use vwf_proto::{
 const MAX_NAME_CHARS: usize = 32;
 const MAX_HANDSHAKES: usize = 32;
 const MAX_HELLO_BYTES: usize = 4096;
+const MAX_CLIENT_MSG: usize = vwf_proto::MAX_AVATAR_BYTES + 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
 const LOGIN_WINDOW: Duration = Duration::from_secs(10);
 const MAX_LOGIN_FAILURES: u32 = 5;
+const COMMAND_WINDOW: Duration = Duration::from_secs(2);
+const MAX_COMMANDS: u32 = 128;
+const WATCH_WINDOW: Duration = Duration::from_secs(2);
+const MAX_WATCH_UPDATES: u32 = 64;
 
 pub struct Config {
     pub bind: SocketAddr,
@@ -301,12 +307,107 @@ fn transport_config() -> quinn::TransportConfig {
 const CAMERA_PRIORITY: i32 = -1;
 const SCREEN_PRIORITY: i32 = -2;
 
+/// Готовый видеопакет для пересылки: заголовок и исходные чанки Quinn
+/// хранятся по ссылкам, чтобы не копировать кадр для каждого зрителя.
+#[derive(Clone)]
+struct VideoPacket {
+    prefix: Bytes,
+    chunks: Arc<[Bytes]>,
+    total_bytes: usize,
+}
+
+struct QueuedVideo {
+    packet: VideoPacket,
+    tracked: Arc<AtomicUsize>,
+}
+
+impl Drop for QueuedVideo {
+    fn drop(&mut self) {
+        self.tracked.fetch_sub(self.packet.total_bytes, Ordering::AcqRel);
+    }
+}
+
+struct VideoQueue {
+    tx: mpsc::Sender<QueuedVideo>,
+    bytes: Arc<AtomicUsize>,
+    limit: usize,
+}
+
+impl VideoQueue {
+    fn try_send(&self, packet: VideoPacket) -> Result<(), mpsc::error::TrySendError<()>> {
+        if self.tx.is_closed() {
+            return Err(mpsc::error::TrySendError::Closed(()));
+        }
+        let size = packet.total_bytes;
+        let mut current = self.bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(size).filter(|&n| n <= self.limit) else {
+                return Err(mpsc::error::TrySendError::Full(()));
+            };
+            match self.bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+        let queued = QueuedVideo { packet, tracked: self.bytes.clone() };
+        match self.tx.try_send(queued) {
+            Ok(()) => Ok(()),
+            // При ошибке `queued` уничтожается здесь и сам уменьшает счётчик байтов.
+            Err(mpsc::error::TrySendError::Full(_)) => Err(mpsc::error::TrySendError::Full(())),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(mpsc::error::TrySendError::Closed(())),
+        }
+    }
+}
+
+fn video_queues(
+    video_cap: usize,
+    camera_cap: usize,
+) -> (VideoQueue, mpsc::Receiver<QueuedVideo>, VideoQueue, mpsc::Receiver<QueuedVideo>) {
+    let bytes = Arc::new(AtomicUsize::new(0));
+    let (video_tx, video_rx) = mpsc::channel(video_cap);
+    let (camera_tx, camera_rx) = mpsc::channel(camera_cap);
+    (
+        VideoQueue { tx: video_tx, bytes: bytes.clone(), limit: MAX_PEER_VIDEO_BYTES },
+        video_rx,
+        VideoQueue { tx: camera_tx, bytes, limit: MAX_PEER_VIDEO_BYTES },
+        camera_rx,
+    )
+}
+
+struct LaneState {
+    prev: Option<tokio::sync::oneshot::Receiver<()>>,
+    last_forwarded: Option<u64>,
+}
+
+impl LaneState {
+    const fn new() -> Self {
+        Self { prev: None, last_forwarded: None }
+    }
+}
+
 /// Отправляет зрителю кадры из очереди: каждый — отдельным потоком, по порядку.
-async fn send_video(conn: quinn::Connection, mut queue: mpsc::Receiver<Bytes>, priority: i32) {
-    while let Some(packet) = queue.recv().await {
+async fn send_video(
+    conn: quinn::Connection,
+    mut queue: mpsc::Receiver<QueuedVideo>,
+    priority: i32,
+) {
+    let mut bufs = Vec::new();
+    while let Some(queued) = queue.recv().await {
         let Ok(mut stream) = conn.open_uni().await else { break };
         let _ = stream.set_priority(priority);
-        match stream.write_all(&packet).await {
+        bufs.reserve(1 + queued.packet.chunks.len());
+        bufs.push(queued.packet.prefix.clone());
+        bufs.extend(queued.packet.chunks.iter().cloned());
+        let result = stream.write_all_chunks(&mut bufs).await;
+        // Освобождаем ссылки на чанки сразу, даже при ошибке записи потока,
+        // иначе они останутся в памяти до следующего кадра.
+        bufs.clear();
+        match result {
             Ok(()) => {}
             Err(quinn::WriteError::ConnectionLost(_)) => break,
             Err(_) => continue, // Закрыт только поток этого кадра.
@@ -315,12 +416,13 @@ async fn send_video(conn: quinn::Connection, mut queue: mpsc::Receiver<Bytes>, p
     }
 }
 
-/// Заголовки классифицируем в порядке открытия потоков. Тело одного слоя
-/// не задерживает другую камеру или экран, а внутри слоя сохраняется порядок H.264.
+/// Чтение заголовка и тела каждого потока вынесено из цикла `accept_uni()`,
+/// чтобы один подвисший поток не морозил остальные дорожки. Внутри дорожки
+/// тела скачиваются параллельно, а пересылка идёт строго по порядку.
 async fn receive_video(conn: quinn::Connection, room: Arc<Mutex<Room>>, id: PeerId) {
     const MAX_IN_FLIGHT: usize = 8;
     let mut tasks = tokio::task::JoinSet::new();
-    let mut previous = [const { None }; CAMERA_LAYERS + 1];
+    let lanes = Arc::new(Mutex::new([const { LaneState::new() }; CAMERA_LAYERS + 1]));
     loop {
         let mut stream = tokio::select! {
             stream = conn.accept_uni(), if tasks.len() < MAX_IN_FLIGHT => {
@@ -330,52 +432,69 @@ async fn receive_video(conn: quinn::Connection, room: Arc<Mutex<Room>>, id: Peer
             _ = tasks.join_next(), if !tasks.is_empty() => continue,
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let mut head = [0; VideoHeader::LEN];
-        if !matches!(
-            tokio::time::timeout_at(deadline, stream.read_exact(&mut head)).await,
-            Ok(Ok(()))
-        ) {
-            continue;
-        }
-        let Some((header, _)) = VideoHeader::decode(&head) else { continue };
-        let lane = match header.kind {
-            VideoKind::Screen => 0,
-            VideoKind::Camera => 1 + usize::from(header.layer),
-        };
-        let needed = {
-            let room = room.lock().unwrap();
-            room.peers.get(&id).is_some_and(|peer| {
-                !peer.kicked
-                    && match header.kind {
-                        VideoKind::Screen => {
-                            peer.info.sharing
-                                && room.peers.values().any(|p| p.watching.contains(&id))
-                        }
-                        VideoKind::Camera => {
-                            header.layer < peer.camera_layers
-                                && peer.camera_viewers[usize::from(header.layer)] > 0
-                        }
-                    }
-            })
-        };
-        if !needed {
-            let _ = stream.stop(0u32.into());
-            continue;
-        }
-        let (done, next) = tokio::sync::oneshot::channel::<()>();
-        let preceding = previous[lane].replace(next);
+        let stream_id = stream.id().index();
         let room = room.clone();
+        let lanes = lanes.clone();
         tasks.spawn(async move {
+            let mut head = [0; VideoHeader::LEN];
+            if !matches!(
+                tokio::time::timeout_at(deadline, stream.read_exact(&mut head)).await,
+                Ok(Ok(()))
+            ) {
+                return;
+            }
+            let Some((header, _)) = VideoHeader::decode(&head) else { return };
+            let (lane, max_bytes) = match header.kind {
+                VideoKind::Screen => (0, vwf_proto::MAX_VIDEO_FRAME),
+                VideoKind::Camera => (1 + usize::from(header.layer), MAX_CAMERA_FRAME),
+            };
+            let needed = {
+                let room = room.lock().unwrap();
+                room.peers.get(&id).is_some_and(|peer| {
+                    !peer.kicked
+                        && match header.kind {
+                            VideoKind::Screen => {
+                                peer.info.sharing
+                                    && room.peers.values().any(|p| p.watching.contains(&id))
+                            }
+                            VideoKind::Camera => {
+                                header.layer < peer.camera_layers
+                                    && peer.camera_viewers[usize::from(header.layer)] > 0
+                            }
+                        }
+                })
+            };
+            if !needed {
+                let _ = stream.stop(0u32.into());
+                return;
+            }
+            let (done, next) = tokio::sync::oneshot::channel::<()>();
+            let preceding = lanes.lock().unwrap()[lane].prev.replace(next);
+            let read = read_video_packet(&mut stream, id, head, max_bytes);
+            let packet = tokio::time::timeout_at(deadline, read).await.ok().flatten();
             if let Some(preceding) = preceding {
                 let _ = preceding.await;
             }
-            let read = read_video_packet(&mut stream, id, head);
-            if let Ok(Some(packet)) = tokio::time::timeout_at(deadline, read).await {
-                let mut room = room.lock().unwrap();
-                match header.kind {
-                    VideoKind::Screen => room.forward_video(id, header.keyframe, packet),
-                    VideoKind::Camera => {
-                        room.forward_camera(id, header.layer, header.keyframe, packet)
+            if let Some(packet) = packet {
+                let should_forward = {
+                    let mut lanes = lanes.lock().unwrap();
+                    let state = &mut lanes[lane];
+                    if !header.keyframe && state.last_forwarded.is_some_and(|last| stream_id < last)
+                    {
+                        false
+                    } else {
+                        state.last_forwarded =
+                            Some(state.last_forwarded.map_or(stream_id, |l| l.max(stream_id)));
+                        true
+                    }
+                };
+                if should_forward {
+                    let mut room = room.lock().unwrap();
+                    match header.kind {
+                        VideoKind::Screen => room.forward_video(id, header.keyframe, packet),
+                        VideoKind::Camera => {
+                            room.forward_camera(id, header.layer, header.keyframe, packet)
+                        }
                     }
                 }
             }
@@ -384,20 +503,22 @@ async fn receive_video(conn: quinn::Connection, room: Arc<Mutex<Room>>, id: Peer
     }
 }
 
-/// Храним обычные сетевые сегменты по ссылке, чтобы после FIN выделить
-/// итоговый пакет ровно один раз. Мелкие фрагменты объединяем: на них
-/// приходится не больше двух дескрипторов Bytes на каждую полную 1 КиБ.
+/// Храним обычные сетевые сегменты по ссылке без повторного копирования кадра.
+/// Мелкие фрагменты объединяем: на них приходится не больше двух дескрипторов
+/// Bytes на каждую полную 1 КиБ.
 async fn read_video_packet(
     stream: &mut quinn::RecvStream,
     id: PeerId,
     head: [u8; VideoHeader::LEN],
-) -> Option<Bytes> {
+    max_bytes: usize,
+) -> Option<VideoPacket> {
     let mut blocks = Vec::new();
     let mut small = Vec::new();
     let mut size = 0;
     while let Some(chunk) = stream.read_chunk(64 * 1024, true).await.ok()? {
         size += chunk.bytes.len();
-        if size > vwf_proto::MAX_VIDEO_FRAME {
+        if size > max_bytes {
+            let _ = stream.stop(0u32.into());
             return None;
         }
         if chunk.bytes.len() < 1024 {
@@ -415,21 +536,22 @@ async fn read_video_packet(
     if size == 0 {
         return None;
     }
-    let mut packet = Vec::with_capacity(4 + head.len() + size);
-    packet.extend_from_slice(&id.to_le_bytes());
-    packet.extend_from_slice(&head);
-    for block in blocks {
-        packet.extend_from_slice(&block);
+    if !small.is_empty() {
+        blocks.push(Bytes::from(small));
     }
-    packet.extend_from_slice(&small);
-    Some(Bytes::from(packet))
+    let mut prefix = [0u8; 4 + VideoHeader::LEN];
+    prefix[..4].copy_from_slice(&id.to_le_bytes());
+    prefix[4..].copy_from_slice(&head);
+    let prefix = Bytes::copy_from_slice(&prefix);
+    let total_bytes = prefix.len() + size;
+    Some(VideoPacket { prefix, chunks: Arc::from(blocks), total_bytes })
 }
 
 struct Room {
     next_id: PeerId,
     peers: HashMap<PeerId, Peer>,
-    /// На время обрыва связи запоминаем адрес входа вместе с именем участника.
-    recently_left: HashMap<String, (IpAddr, Instant)>,
+    /// На время обрыва связи запоминаем имя и адрес входа участника.
+    recently_left: HashMap<(String, IpAddr), Instant>,
     /// Последние сообщения чата (старые — первыми).
     chat: VecDeque<ChatMessage>,
     next_message_id: u64,
@@ -525,16 +647,18 @@ impl Access {
 }
 
 /// Отказывает в подключении с понятной причиной и закрывает соединение.
-async fn reject(
-    send: &mut quinn::SendStream,
-    conn: &quinn::Connection,
-    reason: &str,
-) -> anyhow::Result<()> {
-    vwf_proto::write_msg(send, &ServerMsg::Rejected { reason: reason.to_string() }).await?;
-    let _ = send.finish();
-    // Даём сообщению дойти, прежде чем рвать соединение.
-    let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
-    Ok(())
+async fn reject(send: &mut quinn::SendStream, conn: &quinn::Connection, reason: &str) {
+    let sent = tokio::time::timeout(Duration::from_secs(2), async {
+        vwf_proto::write_msg(send, &ServerMsg::Rejected { reason: reason.to_string() }).await?;
+        let _ = send.finish();
+        // Даём сообщению дойти, прежде чем рвать соединение.
+        conn.closed().await;
+        anyhow::Ok(())
+    })
+    .await;
+    if !matches!(sent, Ok(Ok(()))) {
+        conn.close(1u32.into(), reason.as_bytes());
+    }
 }
 
 /// Кто ушёл из комнаты не дольше этого назад, может вернуться и в закрытую:
@@ -547,18 +671,20 @@ struct Peer {
     ip: IpAddr,
     conn: quinn::Connection,
     /// Очередь управляющих сообщений этому участнику (пишет отдельная задача).
-    control: mpsc::Sender<ServerMsg>,
+    control: mpsc::Sender<Arc<ServerMsg>>,
     /// Когда участник отправлял последние сообщения в чат — против флуда.
     recent_chat: VecDeque<Instant>,
+    commands: RateWindow,
     status_updates: RateWindow,
     avatar_updates: RateWindow,
+    watch_updates: RateWindow,
     /// Чьи экраны он смотрит.
     watching: HashSet<PeerId>,
     /// Чьи кадры ему сейчас нельзя слать до опорного: он пропустил кадр,
     /// и без опорного картинка у него развалится.
     waiting_keyframe: HashSet<PeerId>,
     /// Очередь кадров демонстрации ему (пишет отдельная задача).
-    video: mpsc::Sender<Bytes>,
+    video: VideoQueue,
     /// Когда у него последний раз просили опорный кадр (если он показывает экран).
     keyframe_asked: Option<Instant>,
     /// Его выгнал хост: в закрытую комнату он не вернётся.
@@ -569,7 +695,7 @@ struct Peer {
     cameras: HashMap<PeerId, CameraSub>,
     /// Очередь кадров камер ему — отдельно от экрана, чтобы тяжёлая
     /// демонстрация не забивала камеры.
-    camera_video: mpsc::Sender<Bytes>,
+    camera_video: VideoQueue,
     /// Сколько слоёв отдаёт его камера (0 — выключена).
     camera_layers: u8,
     /// Когда у его камеры последний раз просили опорный кадр каждого слоя.
@@ -580,14 +706,18 @@ struct Peer {
 
 impl Peer {
     /// Клиент с закрытым или переполненным каналом больше не получит согласованное состояние.
-    fn send_control(&self, message: ServerMsg) {
+    fn send_control(&self, message: Arc<ServerMsg>) {
         enqueue_control(&self.control, message, || {
             self.conn.close(1u32.into(), "не удалось доставить события комнаты".as_bytes());
         });
     }
 }
 
-fn enqueue_control(queue: &mpsc::Sender<ServerMsg>, message: ServerMsg, close: impl FnOnce()) {
+fn enqueue_control(
+    queue: &mpsc::Sender<Arc<ServerMsg>>,
+    message: Arc<ServerMsg>,
+    close: impl FnOnce(),
+) {
     if queue.try_send(message).is_err() {
         close();
     }
@@ -640,6 +770,12 @@ const VIDEO_QUEUE: usize = 6;
 /// То же для кадров камер (их маленькие, но много: до 7 камер по 15–30 к/с).
 const CAMERA_QUEUE: usize = 24;
 
+/// Максимальный размер одного кадра камеры.
+const MAX_CAMERA_FRAME: usize = 1024 * 1024;
+
+/// Общий лимит байтов в видеоочередях (экран + камеры) на одного зрителя.
+const MAX_PEER_VIDEO_BYTES: usize = 16 * 1024 * 1024;
+
 /// Через столько без переполнений очереди зрителю пробуют качество выше.
 const CAMERA_RAISE_AFTER: Duration = Duration::from_secs(10);
 
@@ -667,7 +803,7 @@ impl Room {
 
     fn send_to(&self, id: PeerId, msg: ServerMsg) {
         if let Some(peer) = self.peers.get(&id) {
-            peer.send_control(msg);
+            peer.send_control(Arc::new(msg));
         }
     }
 
@@ -678,7 +814,7 @@ impl Room {
             return;
         }
         peer.keyframe_asked = Some(Instant::now());
-        peer.send_control(ServerMsg::KeyframeNeeded);
+        peer.send_control(Arc::new(ServerMsg::KeyframeNeeded));
     }
 
     /// Сообщает показывающему, сколько у него зрителей.
@@ -717,7 +853,7 @@ impl Room {
 
     /// Рассылает кадр демонстрации от `from` его зрителям. `packet` — уже
     /// готовый поток для зрителя: `[from][заголовок][H.264]`.
-    fn forward_video(&mut self, from: PeerId, keyframe: bool, packet: Bytes) {
+    fn forward_video(&mut self, from: PeerId, keyframe: bool, packet: VideoPacket) {
         if !self.peers.get(&from).is_some_and(|p| p.info.sharing) {
             return;
         }
@@ -762,7 +898,7 @@ impl Room {
             return;
         }
         *asked = Some(Instant::now());
-        peer.send_control(ServerMsg::CameraKeyframeNeeded { layer });
+        peer.send_control(Arc::new(ServerMsg::CameraKeyframeNeeded { layer }));
     }
 
     /// Пересчитывает, сколько зрителей у каждого слоя камеры `sharer`, и
@@ -782,7 +918,7 @@ impl Room {
         let Some(peer) = self.peers.get_mut(&sharer) else { return };
         if peer.camera_viewers != counts {
             peer.camera_viewers = counts;
-            peer.send_control(ServerMsg::CameraViewers { layers: counts });
+            peer.send_control(Arc::new(ServerMsg::CameraViewers { layers: counts }));
         }
     }
 
@@ -824,19 +960,23 @@ impl Room {
     /// Рассылает кадр слоя `layer` камеры `from` тем зрителям, которым нужен
     /// этот слой. Переключение слоя — только на опорном кадре нового: до тех
     /// пор зритель получает прежний, так картинка не пропадает.
-    fn forward_camera(&mut self, from: PeerId, layer: u8, keyframe: bool, packet: Bytes) {
+    fn forward_camera(&mut self, from: PeerId, layer: u8, keyframe: bool, packet: VideoPacket) {
         let layers = self.peers.get(&from).map_or(0, |p| p.camera_layers);
         if layer >= layers {
             return;
         }
+        let now = Instant::now();
+        let max_layer = layers.saturating_sub(1);
         let mut ask = Vec::new();
         let mut changed = false;
         for peer in self.peers.values_mut() {
             let Some(sub) = peer.cameras.get_mut(&from) else { continue };
             // Давно без переполнений — пробуем качество на ступень выше.
-            if sub.cap < sub.wanted && sub.cap_changed.elapsed() >= CAMERA_RAISE_AFTER {
+            if sub.cap < sub.wanted.min(max_layer)
+                && now.duration_since(sub.cap_changed) >= CAMERA_RAISE_AFTER
+            {
                 sub.cap += 1;
-                sub.cap_changed = Instant::now();
+                sub.cap_changed = now;
                 ask.push(sub.target(layers));
                 changed = true;
             }
@@ -864,11 +1004,14 @@ impl Room {
                 }
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     // Канал зрителя не успевает: качество на ступень ниже.
-                    sub.waiting_keyframe = true;
+                    // Если не удалось отправить новый слой, текущий продолжает идти.
+                    if sub.current == Some(layer) {
+                        sub.waiting_keyframe = true;
+                    }
                     let lower = layer.saturating_sub(1);
                     if sub.cap > lower || layer == 0 {
                         sub.cap = sub.cap.min(lower);
-                        sub.cap_changed = Instant::now();
+                        sub.cap_changed = now;
                         changed = true;
                     }
                     ask.push(sub.target(layers));
@@ -888,6 +1031,7 @@ impl Room {
         let locked = settings.locked.load(Ordering::Relaxed);
         let max = settings.access.max_peers.load(Ordering::Relaxed) as usize;
         let full = max > 0 && self.peers.len() >= max;
+        let mut replacing = None;
         if locked || full {
             let active = self.peers.values().find(|p| {
                 !p.kicked
@@ -906,19 +1050,21 @@ impl Room {
                 return Err(vwf_proto::ROOM_FULL_REASON);
             }
             if let Some(old) = active {
-                let id = old.info.id;
-                peer.info.server_muted = old.info.server_muted;
-                old.conn.close(0u32.into(), "соединение заменено при переподключении".as_bytes());
-                self.remove_peer(id, false);
+                replacing = Some((old.info.id, old.info.server_muted));
             }
         }
-        if self.recently_left.get(&peer.info.name).is_some_and(|(ip, _)| *ip == peer.ip) {
-            self.recently_left.remove(&peer.info.name);
+        let replaced_id = replacing.map(|(id, _)| id);
+        if let Some((_, server_muted)) = replacing {
+            peer.info.server_muted = server_muted;
         }
         let id = self.next_id;
-        self.next_id += 1;
         peer.info.id = id;
-        let mut peers: Vec<PeerInfo> = self.peers.values().map(|p| p.info.clone()).collect();
+        let mut peers: Vec<PeerInfo> = self
+            .peers
+            .values()
+            .filter(|p| Some(p.info.id) != replaced_id)
+            .map(|p| p.info.clone())
+            .collect();
         peers.sort_by_key(|p| p.id);
         // Welcome должен дойти до любых событий об участниках.
         let chat = self.chat.iter().cloned().collect();
@@ -926,32 +1072,51 @@ impl Room {
         if !vwf_proto::fits_control_message(&welcome) {
             return Err("список участников слишком велик");
         }
-        // Писатель запускается после входа. Проверяем место до объявления PeerJoined.
-        let avatars = self.peers.iter().filter(|(_, p)| !p.avatar.is_empty());
-        if avatars.clone().count() >= peer.control.capacity() {
+        // Писатель запускается после входа. Проверяем место до объявления PeerJoined
+        // и до закрытия старого соединения.
+        let avatar_count = self
+            .peers
+            .iter()
+            .filter(|(pid, p)| Some(**pid) != replaced_id && !p.avatar.is_empty())
+            .count();
+        if avatar_count >= peer.control.capacity() {
             return Err("слишком много аватарок для подключения");
         }
-        peer.send_control(welcome);
-        for (&id, other) in avatars {
-            peer.send_control(ServerMsg::Avatar { id, data: other.avatar.clone() });
+        if let Some(old_id) = replaced_id {
+            if let Some(old) = self.peers.get(&old_id) {
+                old.conn.close(0u32.into(), "соединение заменено при переподключении".as_bytes());
+            }
+            self.remove_peer(old_id, false);
         }
-        self.broadcast(id, &ServerMsg::PeerJoined(peer.info.clone()));
+        self.recently_left.remove(&(peer.info.name.clone(), peer.ip));
+        self.next_id += 1;
+        peer.send_control(Arc::new(welcome));
+        for (&other_id, other) in &self.peers {
+            if !other.avatar.is_empty() {
+                peer.send_control(Arc::new(ServerMsg::Avatar {
+                    id: other_id,
+                    data: other.avatar.clone(),
+                }));
+            }
+        }
+        let joined = Arc::new(ServerMsg::PeerJoined(peer.info.clone()));
+        self.broadcast(id, &joined);
         self.peers.insert(id, peer);
         Ok(id)
     }
 
     fn may_rejoin(&self, name: &str, ip: IpAddr) -> bool {
         self.recently_left
-            .get(name)
-            .is_some_and(|&(known_ip, at)| known_ip == ip && at.elapsed() < REJOIN_WINDOW)
+            .get(&(name.to_string(), ip))
+            .is_some_and(|at| at.elapsed() < REJOIN_WINDOW)
     }
 
     fn remember_departure(&mut self, name: String, ip: IpAddr) {
         let now = Instant::now();
-        self.recently_left.retain(|_, (_, at)| now.duration_since(*at) < REJOIN_WINDOW);
-        self.recently_left.insert(name, (ip, now));
+        self.recently_left.retain(|_, at| now.duration_since(*at) < REJOIN_WINDOW);
+        self.recently_left.insert((name, ip), now);
         if self.recently_left.len() > MAX_RECENTLY_LEFT
-            && let Some((oldest, _)) = self.recently_left.iter().min_by_key(|(_, (_, at))| *at)
+            && let Some((oldest, _)) = self.recently_left.iter().min_by_key(|(_, at)| **at)
         {
             let oldest = oldest.clone();
             self.recently_left.remove(&oldest);
@@ -972,22 +1137,22 @@ impl Room {
         }
         self.stop_sharing(id);
         self.stop_camera(id);
-        self.broadcast(id, &ServerMsg::PeerLeft { id });
+        let left = Arc::new(ServerMsg::PeerLeft { id });
+        self.broadcast(id, &left);
     }
 
     /// Принимает сообщение в чат от участника `from` и рассылает всем.
     fn chat(&mut self, from: PeerId, text: &str) {
         let Some(peer) = self.peers.get_mut(&from) else { return };
-        let text = sanitize_chat(text);
-        if text.is_empty() {
-            return;
-        }
         let now = Instant::now();
-        while peer.recent_chat.front().is_some_and(|t| now - *t > CHAT_WINDOW) {
+        while peer.recent_chat.front().is_some_and(|t| now.duration_since(*t) > CHAT_WINDOW) {
             peer.recent_chat.pop_front();
         }
         if peer.recent_chat.len() >= CHAT_BURST {
-            warn!("id {from}: слишком много сообщений в чат, пропускаю");
+            return;
+        }
+        let text = sanitize_chat(text);
+        if text.is_empty() {
             return;
         }
         peer.recent_chat.push_back(now);
@@ -1006,16 +1171,16 @@ impl Room {
             self.chat.pop_front();
         }
         self.chat.push_back(message.clone());
-        let msg = ServerMsg::Chat(message);
+        let msg = Arc::new(ServerMsg::Chat(message));
         for peer in self.peers.values() {
-            peer.send_control(msg.clone());
+            peer.send_control(Arc::clone(&msg));
         }
     }
 
-    fn broadcast(&self, except: PeerId, msg: &ServerMsg) {
+    fn broadcast(&self, except: PeerId, msg: &Arc<ServerMsg>) {
         for (id, peer) in &self.peers {
             if *id != except {
-                peer.send_control(msg.clone());
+                peer.send_control(Arc::clone(msg));
             }
         }
     }
@@ -1026,31 +1191,38 @@ impl Room {
         let before = peer.info.clone();
         change(&mut peer.info);
         if peer.info != before {
-            let msg = ServerMsg::PeerUpdated(peer.info.clone());
+            let msg = Arc::new(ServerMsg::PeerUpdated(peer.info.clone()));
             for peer in self.peers.values() {
-                peer.send_control(msg.clone());
+                peer.send_control(Arc::clone(&msg));
             }
         }
     }
 
-    /// Выполняет управляющую команду участника `from`.
-    fn handle_command(&mut self, from: PeerId, msg: ClientMsg) {
-        let Some(peer) = self.peers.get_mut(&from) else { return };
+    /// Выполняет управляющую команду участника `from`. Возвращает `false`,
+    /// если участник отключён за спам или уже покинул комнату.
+    fn handle_command(&mut self, from: PeerId, msg: ClientMsg) -> bool {
+        let Some(peer) = self.peers.get_mut(&from) else { return false };
         let from_admin = peer.info.admin;
         let now = Instant::now();
-        let allowed = match &msg {
-            ClientMsg::SetAvatar { .. } => peer.avatar_updates.take(now, Duration::from_secs(5), 6),
-            ClientMsg::SetStatus { .. }
-            | ClientMsg::SetSharing { .. }
-            | ClientMsg::SetCamera { .. }
-            | ClientMsg::SetServerMute { .. } => {
-                peer.status_updates.take(now, Duration::from_secs(2), 32)
-            }
-            _ => true,
-        };
+        let allowed = peer.commands.take(now, COMMAND_WINDOW, MAX_COMMANDS)
+            && match &msg {
+                ClientMsg::SetAvatar { .. } => {
+                    peer.avatar_updates.take(now, Duration::from_secs(5), 6)
+                }
+                ClientMsg::SetStatus { .. }
+                | ClientMsg::SetSharing { .. }
+                | ClientMsg::SetCamera { .. }
+                | ClientMsg::SetServerMute { .. } => {
+                    peer.status_updates.take(now, Duration::from_secs(2), 32)
+                }
+                ClientMsg::Watch { .. } | ClientMsg::WatchCamera { .. } => {
+                    peer.watch_updates.take(now, WATCH_WINDOW, MAX_WATCH_UPDATES)
+                }
+                _ => true,
+            };
         if !allowed {
-            peer.conn.close(1u32.into(), "слишком частые изменения профиля или статуса".as_bytes());
-            return;
+            peer.conn.close(1u32.into(), "слишком частые команды".as_bytes());
+            return false;
         }
         match msg {
             ClientMsg::Hello { .. } | ClientMsg::Auth { .. } => {}
@@ -1073,10 +1245,11 @@ impl Room {
             }
             ClientMsg::Watch { id, watch } => self.watch(from, id, watch),
             ClientMsg::SetAvatar { data } if data.len() <= vwf_proto::MAX_AVATAR_BYTES => {
-                let Some(peer) = self.peers.get_mut(&from) else { return };
+                let Some(peer) = self.peers.get_mut(&from) else { return false };
                 if peer.avatar != data {
                     peer.avatar = data.clone();
-                    self.broadcast(from, &ServerMsg::Avatar { id: from, data });
+                    let msg = Arc::new(ServerMsg::Avatar { id: from, data });
+                    self.broadcast(from, &msg);
                 }
             }
             ClientMsg::RequestKeyframe { id } => {
@@ -1130,7 +1303,7 @@ impl Room {
             ClientMsg::Kick { id } if from_admin && id != from => {
                 if let Some(peer) = self.peers.get_mut(&id) {
                     peer.kicked = true;
-                    self.recently_left.remove(&peer.info.name);
+                    self.recently_left.remove(&(peer.info.name.clone(), peer.ip));
                     info!("хост выгнал {} (id {id})", peer.info.name);
                     // Остальное (удаление из комнаты, PeerLeft) сделает
                     // обработчик соединения этого участника, когда оно закроется.
@@ -1140,6 +1313,7 @@ impl Room {
             ClientMsg::SetAvatar { .. } => {} // Размер уже проверен; содержимое не пишем в журнал.
             ClientMsg::Kick { .. } | ClientMsg::SetServerMute { .. } => {}
         }
+        true
     }
 }
 
@@ -1158,105 +1332,102 @@ async fn handle_connection(
     settings: Arc<RoomSettings>,
     permit: OwnedSemaphorePermit,
 ) -> anyhow::Result<()> {
-    let conn = tokio::time::timeout(Duration::from_secs(10), incoming)
+    let (conn, remote, mut send, mut recv, mut control_rx, video_rx, camera_rx, id, name, admin) =
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            let conn = incoming.await.context("не удалось установить соединение вовремя")?;
+            let remote = conn.remote_address();
+
+            // Клиент открывает управляющий поток и первым делом шлёт Hello.
+            let (mut send, mut recv) =
+                conn.accept_bi().await.context("клиент не представился вовремя")?;
+            let hello = vwf_proto::read_msg_limited::<_, ClientMsg>(&mut recv, MAX_HELLO_BYTES)
+                .await
+                .context("клиент не представился вовремя")?;
+            let Some(ClientMsg::Hello { protocol, name, admin_token }) = hello else {
+                anyhow::bail!("клиент закрыл поток, не представившись");
+            };
+
+            if protocol != PROTOCOL_VERSION {
+                // Подсказываем, у кого брать новую программу: у хоста или ему.
+                let advice = if protocol < PROTOCOL_VERSION {
+                    "у хоста программа новее — попросите у него новую версию"
+                } else {
+                    "у хоста программа старее — отправьте ему новую версию"
+                };
+                let reason = format!(
+                    "версия протокола клиента {protocol}, а сервера {PROTOCOL_VERSION}: {advice}"
+                );
+                reject(&mut send, &conn, &reason).await;
+                anyhow::bail!(reason);
+            }
+            // Сразу за Hello клиент присылает пароль комнаты (пустой, если не знает).
+            let auth = vwf_proto::read_msg_limited(&mut recv, MAX_HELLO_BYTES)
+                .await
+                .context("клиент не прислал пароль")?;
+            let Some(ClientMsg::Auth { password, app }) = auth else {
+                anyhow::bail!("клиент не прислал пароль");
+            };
+
+            let name = sanitize_name(&name);
+            if settings.login_limited(remote.ip()) {
+                let reason = "слишком много попыток входа, попробуйте через несколько секунд";
+                reject(&mut send, &conn, reason).await;
+                anyhow::bail!("{name}: {reason}");
+            }
+            let admin = settings.admin_token.as_deref().zip(admin_token.as_deref()).is_some_and(
+                |(expected, supplied)| vwf_proto::constant_time_eq(expected, supplied),
+            );
+            let password_ok = admin || settings.access.admits(&password);
+            if !password_ok || (!admin && admin_token.as_deref().is_some_and(|s| !s.is_empty())) {
+                settings.record_failure(remote.ip());
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            if !password_ok {
+                let reason = if password.is_empty() {
+                    vwf_proto::PASSWORD_REQUIRED_REASON
+                } else {
+                    vwf_proto::WRONG_PASSWORD_REASON
+                };
+                reject(&mut send, &conn, reason).await;
+                anyhow::bail!("{name}: {reason}");
+            }
+            let (control, control_rx) = mpsc::channel(256);
+            let (video, video_rx, camera_video, camera_rx) =
+                video_queues(VIDEO_QUEUE, CAMERA_QUEUE);
+            let peer = Peer {
+                info: PeerInfo { admin, app: sanitize_app(&app), ..PeerInfo::new(0, name.clone()) },
+                ip: remote.ip(),
+                conn: conn.clone(),
+                control,
+                recent_chat: VecDeque::new(),
+                commands: RateWindow::default(),
+                status_updates: RateWindow::default(),
+                avatar_updates: RateWindow::default(),
+                watch_updates: RateWindow::default(),
+                watching: HashSet::new(),
+                waiting_keyframe: HashSet::new(),
+                video,
+                keyframe_asked: None,
+                kicked: false,
+                avatar: Vec::new(),
+                cameras: HashMap::new(),
+                camera_video,
+                camera_layers: 0,
+                camera_keyframe_asked: [None; CAMERA_LAYERS],
+                camera_viewers: [0; CAMERA_LAYERS],
+            };
+            let joined = room.lock().unwrap().join(peer, &settings);
+            let id = match joined {
+                Ok(id) => id,
+                Err(reason) => {
+                    reject(&mut send, &conn, reason).await;
+                    anyhow::bail!("{name}: {reason}");
+                }
+            };
+            anyhow::Ok((conn, remote, send, recv, control_rx, video_rx, camera_rx, id, name, admin))
+        })
         .await
-        .context("не удалось установить соединение вовремя")??;
-    let remote = conn.remote_address();
-
-    // Клиент открывает управляющий поток и первым делом шлёт Hello.
-    let (mut send, mut recv, hello) = tokio::time::timeout(Duration::from_secs(10), async {
-        let (send, mut recv) = conn.accept_bi().await?;
-        let hello = vwf_proto::read_msg_limited::<_, ClientMsg>(&mut recv, MAX_HELLO_BYTES).await?;
-        anyhow::Ok((send, recv, hello))
-    })
-    .await
-    .context("клиент не представился вовремя")??;
-    let Some(ClientMsg::Hello { protocol, name, admin_token }) = hello else {
-        anyhow::bail!("клиент закрыл поток, не представившись");
-    };
-
-    if protocol != PROTOCOL_VERSION {
-        // Подсказываем, у кого брать новую программу: у хоста или ему.
-        let advice = if protocol < PROTOCOL_VERSION {
-            "у хоста программа новее — попросите у него новую версию"
-        } else {
-            "у хоста программа старее — отправьте ему новую версию"
-        };
-        let reason =
-            format!("версия протокола клиента {protocol}, а сервера {PROTOCOL_VERSION}: {advice}");
-        vwf_proto::write_msg(&mut send, &ServerMsg::Rejected { reason: reason.clone() }).await?;
-        let _ = send.finish();
-        // Даём сообщению дойти, прежде чем рвать соединение.
-        let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
-        anyhow::bail!(reason);
-    }
-    // Сразу за Hello клиент присылает пароль комнаты (пустой, если не знает).
-    let auth = tokio::time::timeout(
-        Duration::from_secs(10),
-        vwf_proto::read_msg_limited(&mut recv, MAX_HELLO_BYTES),
-    )
-    .await
-    .context("клиент не прислал пароль")??;
-    let Some(ClientMsg::Auth { password, app }) = auth else {
-        anyhow::bail!("клиент не прислал пароль");
-    };
-
-    let name = sanitize_name(&name);
-    if settings.login_limited(remote.ip()) {
-        let reason = "слишком много попыток входа, попробуйте через несколько секунд";
-        reject(&mut send, &conn, reason).await?;
-        anyhow::bail!("{name}: {reason}");
-    }
-    let admin = settings
-        .admin_token
-        .as_deref()
-        .zip(admin_token.as_deref())
-        .is_some_and(|(expected, supplied)| vwf_proto::constant_time_eq(expected, supplied));
-    let password_ok = admin || settings.access.admits(&password);
-    if !password_ok || (!admin && admin_token.as_deref().is_some_and(|s| !s.is_empty())) {
-        settings.record_failure(remote.ip());
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    if !password_ok {
-        let reason = if password.is_empty() {
-            vwf_proto::PASSWORD_REQUIRED_REASON
-        } else {
-            vwf_proto::WRONG_PASSWORD_REASON
-        };
-        reject(&mut send, &conn, reason).await?;
-        anyhow::bail!("{name}: {reason}");
-    }
-    let (control, mut control_rx) = mpsc::channel(256);
-    let (video, video_rx) = mpsc::channel::<Bytes>(VIDEO_QUEUE);
-    let (camera_video, camera_rx) = mpsc::channel::<Bytes>(CAMERA_QUEUE);
-    let peer = Peer {
-        info: PeerInfo { admin, app: sanitize_app(&app), ..PeerInfo::new(0, name.clone()) },
-        ip: remote.ip(),
-        conn: conn.clone(),
-        control,
-        recent_chat: VecDeque::new(),
-        status_updates: RateWindow::default(),
-        avatar_updates: RateWindow::default(),
-        watching: HashSet::new(),
-        waiting_keyframe: HashSet::new(),
-        video,
-        keyframe_asked: None,
-        kicked: false,
-        avatar: Vec::new(),
-        cameras: HashMap::new(),
-        camera_video,
-        camera_layers: 0,
-        camera_keyframe_asked: [None; CAMERA_LAYERS],
-        camera_viewers: [0; CAMERA_LAYERS],
-    };
-    let joined = room.lock().unwrap().join(peer, &settings);
-    let id = match joined {
-        Ok(id) => id,
-        Err(reason) => {
-            reject(&mut send, &conn, reason).await?;
-            anyhow::bail!("{name}: {reason}");
-        }
-    };
+        .context("время подключения истекло")??;
     let role = if admin { ", хост" } else { "" };
     drop(permit);
     info!("+ {name} (id {id}, {remote}{role})");
@@ -1265,7 +1436,7 @@ async fn handle_connection(
     let writer_conn = conn.clone();
     tokio::spawn(async move {
         while let Some(msg) = control_rx.recv().await {
-            if vwf_proto::write_msg(&mut send, &msg).await.is_err() {
+            if vwf_proto::write_msg(&mut send, msg.as_ref()).await.is_err() {
                 writer_conn.close(1u32.into(), "не удалось доставить события комнаты".as_bytes());
                 break;
             }
@@ -1283,13 +1454,30 @@ async fn handle_connection(
     let reader_conn = conn.clone();
     let reader_room = room.clone();
     tokio::spawn(async move {
-        while let Ok(Some(msg)) = vwf_proto::read_msg::<_, ClientMsg>(&mut recv).await {
-            reader_room.lock().unwrap().handle_command(id, msg);
+        loop {
+            match vwf_proto::read_msg_limited::<_, ClientMsg>(&mut recv, MAX_CLIENT_MSG).await {
+                Ok(Some(msg)) => {
+                    if !reader_room.lock().unwrap().handle_command(id, msg) {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    reader_conn.close(0u32.into(), b"bye");
+                    break;
+                }
+                Err(_) => {
+                    reader_conn.close(
+                        1u32.into(),
+                        "некорректное или слишком большое сообщение".as_bytes(),
+                    );
+                    break;
+                }
+            }
         }
-        reader_conn.close(0u32.into(), b"bye");
     });
 
     // Основной цикл: голосовые датаграммы.
+    let mut targets: Vec<quinn::Connection> = Vec::new();
     let reason = loop {
         let data = match conn.read_datagram().await {
             Ok(data) => data,
@@ -1298,21 +1486,26 @@ async fn handle_connection(
         if vwf_proto::decode_client_voice(&data).is_none() {
             continue;
         }
-        let packet = Bytes::from(vwf_proto::encode_server_voice(id, &data));
-        let targets: Vec<quinn::Connection> = {
+        targets.clear();
+        {
             let room = room.lock().unwrap();
             // Заглушённого хостом не пересылаем никому.
             if room.peers.get(&id).is_none_or(|p| p.info.server_muted) {
                 continue;
             }
             let echo = settings.echo.load(Ordering::Relaxed);
-            room.peers
-                .iter()
-                .filter(|(pid, _)| echo || **pid != id)
-                .map(|(_, p)| p.conn.clone())
-                .collect()
-        };
-        for target in targets {
+            targets.extend(
+                room.peers
+                    .iter()
+                    .filter(|(pid, _)| echo || **pid != id)
+                    .map(|(_, p)| p.conn.clone()),
+            );
+        }
+        if targets.is_empty() {
+            continue;
+        }
+        let packet = Bytes::from(vwf_proto::encode_server_voice(id, &data));
+        for target in targets.drain(..) {
             // Ошибку игнорируем: если у получателя проблемы, это его соединение,
             // и оно само закроется по таймауту.
             let _ = target.send_datagram(packet.clone());
@@ -1397,6 +1590,91 @@ pub fn reachable_addresses(port: u16) -> Vec<(String, SocketAddr)> {
 mod tests {
     use super::*;
 
+    async fn loopback_connection() -> (quinn::Connection, quinn::Connection, Vec<quinn::Endpoint>) {
+        let (cert, key) = generate_cert().unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut server_tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key)
+            .unwrap();
+        server_tls.alpn_protocols = vec![vwf_proto::ALPN.to_vec()];
+        let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(
+            QuicServerConfig::try_from(server_tls).unwrap(),
+        ));
+        let server_ep =
+            quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server_ep.local_addr().unwrap();
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let mut client_tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client_tls.alpn_protocols = vec![vwf_proto::ALPN.to_vec()];
+        let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client_ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap(),
+        )));
+
+        let (server_conn, client_conn) =
+            tokio::join!(async { server_ep.accept().await.unwrap().await.unwrap() }, async {
+                client_ep.connect(addr, "vwf-server").unwrap().await.unwrap()
+            },);
+        (server_conn, client_conn, vec![server_ep, client_ep])
+    }
+
+    fn test_video_packet(body: &'static [u8]) -> VideoPacket {
+        let prefix = Bytes::from_static(&[0; 4 + VideoHeader::LEN]);
+        let chunk = Bytes::from_static(body);
+        let total_bytes = prefix.len() + chunk.len();
+        VideoPacket { prefix, chunks: Arc::from([chunk]), total_bytes }
+    }
+
+    async fn test_peer(
+        id: PeerId,
+        name: &str,
+        ip: IpAddr,
+        admin: bool,
+    ) -> (
+        Peer,
+        mpsc::Receiver<Arc<ServerMsg>>,
+        mpsc::Receiver<QueuedVideo>,
+        mpsc::Receiver<QueuedVideo>,
+        quinn::Connection,
+        Vec<quinn::Endpoint>,
+    ) {
+        let (server_conn, client_conn, eps) = loopback_connection().await;
+        let (control, control_rx) = mpsc::channel(256);
+        let (video, video_rx, camera_video, camera_rx) = video_queues(VIDEO_QUEUE, CAMERA_QUEUE);
+        let peer = Peer {
+            info: PeerInfo { admin, ..PeerInfo::new(id, name) },
+            ip,
+            conn: server_conn,
+            control,
+            recent_chat: VecDeque::new(),
+            commands: RateWindow::default(),
+            status_updates: RateWindow::default(),
+            avatar_updates: RateWindow::default(),
+            watch_updates: RateWindow::default(),
+            watching: HashSet::new(),
+            waiting_keyframe: HashSet::new(),
+            video,
+            keyframe_asked: None,
+            kicked: false,
+            avatar: Vec::new(),
+            cameras: HashMap::new(),
+            camera_video,
+            camera_layers: 0,
+            camera_keyframe_asked: [None; CAMERA_LAYERS],
+            camera_viewers: [0; CAMERA_LAYERS],
+        };
+        (peer, control_rx, video_rx, camera_rx, client_conn, eps)
+    }
+
     #[test]
     fn rate_window_restores_budget_at_boundary() {
         let start = Instant::now();
@@ -1410,11 +1688,12 @@ mod tests {
     #[test]
     fn stalled_control_reader_triggers_close() {
         let (queue, mut reader) = mpsc::channel(1);
-        enqueue_control(&queue, ServerMsg::KeyframeNeeded, || panic!("очередь пуста"));
+        let msg = Arc::new(ServerMsg::KeyframeNeeded);
+        enqueue_control(&queue, Arc::clone(&msg), || panic!("очередь пуста"));
         let mut closed = false;
-        enqueue_control(&queue, ServerMsg::KeyframeNeeded, || closed = true);
+        enqueue_control(&queue, msg, || closed = true);
         assert!(closed);
-        assert_eq!(reader.try_recv().unwrap(), ServerMsg::KeyframeNeeded);
+        assert_eq!(reader.try_recv().unwrap().as_ref(), &ServerMsg::KeyframeNeeded);
         assert!(reader.try_recv().is_err());
     }
 
@@ -1423,14 +1702,150 @@ mod tests {
         let mut room = Room::new();
         let ip = IpAddr::from([127, 0, 0, 1]);
         // Записи появляются и чистятся также в открытой комнате.
-        room.recently_left.insert("Старый".into(), (ip, Instant::now() - REJOIN_WINDOW));
+        room.recently_left.insert(("Старый".into(), ip), Instant::now() - REJOIN_WINDOW);
         room.remember_departure("Новый".into(), ip);
-        assert!(!room.recently_left.contains_key("Старый"));
+        assert!(!room.recently_left.contains_key(&("Старый".into(), ip)));
         assert!(room.may_rejoin("Новый", ip));
         assert!(!room.may_rejoin("Новый", IpAddr::from([127, 0, 0, 2])));
         for i in 0..MAX_RECENTLY_LEFT {
             room.remember_departure(i.to_string(), ip);
         }
         assert_eq!(room.recently_left.len(), MAX_RECENTLY_LEFT);
+    }
+
+    #[test]
+    fn video_queue_enforces_byte_budget_and_tracks_drops() {
+        let (video, mut video_rx, camera, mut camera_rx) = video_queues(VIDEO_QUEUE, CAMERA_QUEUE);
+        let shared = video.bytes.clone();
+        let half = MAX_PEER_VIDEO_BYTES / 2;
+        let pkt = |size| VideoPacket {
+            prefix: Bytes::new(),
+            chunks: Arc::from([Bytes::from(vec![0u8; size])]),
+            total_bytes: size,
+        };
+        video.try_send(pkt(half)).unwrap();
+        camera.try_send(pkt(half)).unwrap();
+        assert_eq!(shared.load(Ordering::Acquire), MAX_PEER_VIDEO_BYTES);
+        assert!(matches!(camera.try_send(pkt(1)), Err(mpsc::error::TrySendError::Full(()))));
+        assert_eq!(shared.load(Ordering::Acquire), MAX_PEER_VIDEO_BYTES);
+        drop(video_rx.try_recv().unwrap());
+        assert_eq!(shared.load(Ordering::Acquire), half);
+        drop(camera_rx.try_recv().unwrap());
+        assert_eq!(shared.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn watch_spam_is_rate_limited_and_keeps_sharer_connected() {
+        let mut room = Room::new();
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let (mut sharer, _sharer_ctrl, _sv, _sc, _sharer_client, _e1) =
+            test_peer(0, "Ведущий", ip, false).await;
+        sharer.info.sharing = true;
+        sharer.camera_layers = 3;
+        let (guest, _guest_ctrl, _gv, _gc, _guest_client, _e2) =
+            test_peer(1, "Гость", ip, false).await;
+        room.peers.insert(0, sharer);
+        room.peers.insert(1, guest);
+
+        for i in 0..350u32 {
+            let watch = i % 2 == 0;
+            room.handle_command(1, ClientMsg::Watch { id: 0, watch });
+            room.handle_command(1, ClientMsg::WatchCamera { id: 0, layer: watch.then_some(0) });
+        }
+
+        assert!(
+            room.peers[&0].conn.close_reason().is_none(),
+            "спам Watch/WatchCamera не должен отключать показывающего"
+        );
+        assert!(
+            room.peers[&1].conn.close_reason().is_some(),
+            "спамящего гостя должно отключить ограничение частоты"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_camera_layer_upgrade_keeps_current_layer_flowing() {
+        let mut room = Room::new();
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let (mut sharer, _sharer_ctrl, _sv, _sc, _sharer_client, _e1) =
+            test_peer(0, "Камера", ip, false).await;
+        sharer.camera_layers = 3;
+        let (mut viewer, _viewer_ctrl, _vv, _viewer_cam_rx, _viewer_client, _e2) =
+            test_peer(1, "Зритель", ip, false).await;
+        viewer.cameras.insert(
+            0,
+            CameraSub {
+                wanted: 2,
+                cap: 2,
+                current: Some(0),
+                waiting_keyframe: false,
+                cap_changed: Instant::now(),
+            },
+        );
+        for _ in 0..CAMERA_QUEUE {
+            viewer.camera_video.try_send(test_video_packet(b"fill")).unwrap();
+        }
+        room.peers.insert(0, sharer);
+        room.peers.insert(1, viewer);
+
+        room.forward_camera(0, 2, true, test_video_packet(b"layer2-idr"));
+
+        let sub = &room.peers[&1].cameras[&0];
+        assert!(
+            !sub.waiting_keyframe,
+            "неудачное повышение до слоя 2 не должно останавливать текущий слой 0"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_layer_camera_does_not_request_spurious_keyframes() {
+        let mut room = Room::new();
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let (mut sharer, mut sharer_ctrl, _sv, _sc, _sharer_client, _e1) =
+            test_peer(0, "Камера", ip, false).await;
+        sharer.camera_layers = 1;
+        let (mut viewer, _viewer_ctrl, _vv, _vc, _viewer_client, _e2) =
+            test_peer(1, "Зритель", ip, false).await;
+        viewer.cameras.insert(
+            0,
+            CameraSub {
+                wanted: 2,
+                cap: 0,
+                current: Some(0),
+                waiting_keyframe: false,
+                cap_changed: Instant::now() - CAMERA_RAISE_AFTER - Duration::from_secs(1),
+            },
+        );
+        room.peers.insert(0, sharer);
+        room.peers.insert(1, viewer);
+
+        room.forward_camera(0, 0, false, test_video_packet(b"frame"));
+
+        assert_eq!(room.peers[&1].cameras[&0].cap, 0);
+        assert!(sharer_ctrl.try_recv().is_err(), "однослойная камера не должна получать запрос");
+    }
+
+    #[tokio::test]
+    async fn recently_left_tracks_name_and_ip_separately() {
+        let mut room = Room::new();
+        let ip1 = IpAddr::from([10, 0, 0, 1]);
+        let ip2 = IpAddr::from([10, 0, 0, 2]);
+        let (admin, _ac, _av, _aca, _admin_client, _e0) =
+            test_peer(0, "Хост", IpAddr::from([10, 0, 0, 9]), true).await;
+        let (peer1, _p1c, _p1v, _p1ca, _p1_client, _e1) = test_peer(1, "Аноним", ip1, false).await;
+        room.peers.insert(0, admin);
+        room.peers.insert(1, peer1);
+
+        room.remember_departure("Аноним".into(), ip1);
+        room.remember_departure("Аноним".into(), ip2);
+        assert!(room.may_rejoin("Аноним", ip1));
+        assert!(room.may_rejoin("Аноним", ip2));
+
+        room.handle_command(0, ClientMsg::Kick { id: 1 });
+        assert!(!room.may_rejoin("Аноним", ip1));
+        assert!(
+            room.may_rejoin("Аноним", ip2),
+            "выгон участника с другого IP не должен удалять запись второго"
+        );
     }
 }

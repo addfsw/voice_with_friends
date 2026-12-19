@@ -9,12 +9,13 @@
 //! набрался, а микшер доливает звук сразу, как только карта его забрала.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use bytes::Bytes;
 use ringbuf::traits::{Consumer, Observer, Producer};
 use ringbuf::{HeapCons, HeapProd};
 use vwf_proto::{FRAME_MS, FRAME_SAMPLES, PeerId, SAMPLE_RATE};
@@ -36,6 +37,17 @@ const MONITOR_MAX_SAMPLES: usize = FRAME_SAMPLES * 2;
 /// Сколько звука собеседников может ждать эхоподавителя. Обычно он забирает
 /// его каждые 20 мс; копится, только если кодер не работает.
 const ECHO_REF_MAX_SAMPLES: usize = SAMPLE_RATE as usize / 2;
+/// Предел очереди входящих голосовых пакетов до разбора микшером.
+const MAX_INBOX_PACKETS: usize = 2048;
+
+/// Заменяет `NaN` и бесконечности нулями, чтобы не отравить DSP (и не вызвать UB в FFT).
+fn sanitize_frame(frame: &mut [f32; FRAME_SAMPLES]) {
+    for s in frame.iter_mut() {
+        if !s.is_finite() {
+            *s = 0.0;
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Передача
@@ -271,12 +283,12 @@ impl NoiseSuppressor {
         let mut voice = 0f32;
         for chunk in frame.as_chunks_mut::<{ DenoiseState::FRAME_SIZE }>().0 {
             // RNNoise ждёт сэмплы в масштабе 16-битного звука, а не [-1, 1].
-            for (dst, s) in self.input.iter_mut().zip(chunk.iter()) {
-                *dst = s * 32768.0;
+            for (dst, &s) in self.input.iter_mut().zip(chunk.iter()) {
+                *dst = if s.is_finite() { s * 32768.0 } else { 0.0 };
             }
             voice = voice.max(self.state.process_frame(&mut self.output, &self.input));
-            for (s, out) in chunk.iter_mut().zip(self.output.iter()) {
-                *s = out / 32768.0;
+            for (s, &out) in chunk.iter_mut().zip(self.output.iter()) {
+                *s = if out.is_finite() { out / 32768.0 } else { 0.0 };
             }
         }
         voice
@@ -340,15 +352,19 @@ impl EchoCanceller {
             let mut buf = state.echo_ref.lock().unwrap();
             let n = buf.len() / AEC_FRAME * AEC_FRAME;
             self.render.clear();
-            self.render.extend(buf.drain(..n));
+            self.render.extend(buf.drain(..n).map(|s| if s.is_finite() { s } else { 0.0 }));
         }
         for chunk in self.render.as_chunks::<AEC_FRAME>().0 {
             let _ = self.apm.process_render_f32(&[chunk], &mut [&mut self.output]);
         }
         for chunk in frame.as_chunks_mut::<AEC_FRAME>().0 {
-            self.input.copy_from_slice(chunk);
+            for (dst, &s) in self.input.iter_mut().zip(chunk.iter()) {
+                *dst = if s.is_finite() { s } else { 0.0 };
+            }
             if self.apm.process_capture_f32(&[&self.input], &mut [&mut self.output]).is_ok() {
-                chunk.copy_from_slice(&self.output);
+                for (dst, &s) in chunk.iter_mut().zip(self.output.iter()) {
+                    *dst = if s.is_finite() { s } else { 0.0 };
+                }
             }
         }
     }
@@ -393,8 +409,9 @@ impl Vad {
 }
 
 fn level_db(frame: &[f32]) -> f32 {
-    let mean_square = frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32;
-    10.0 * mean_square.max(1e-12).log10()
+    let mean_square = frame.iter().map(|&s| if s.is_finite() { s * s } else { 0.0 }).sum::<f32>()
+        / frame.len() as f32;
+    if mean_square.is_finite() { 10.0 * mean_square.max(1e-12).log10() } else { 0.0 }
 }
 
 /// Автоусиление голоса (AGC): тихий микрофон подтягивается к нормальной
@@ -448,10 +465,12 @@ impl Agc {
             self.gain_db = self.gain_db.min(limit_db.max(AGC_MIN_GAIN_DB));
         }
         // Внутри кадра усиление меняется плавно — без щелчков на стыках.
+        // При снижении усиления (ограничение пика) реагируем быстро — за 2 мс (96 сэмплов).
         let (from, to) = (db_to_gain(start), db_to_gain(self.gain_db));
-        let n = frame.len() as f32;
+        let ramp_len = if to < from { FRAME_SAMPLES.min(96) } else { FRAME_SAMPLES } as f32;
         for (i, s) in frame.iter_mut().enumerate() {
-            let gain = from + (to - from) * (i as f32 / n);
+            let t = (i as f32 / ramp_len).min(1.0);
+            let gain = from + (to - from) * t;
             *s = (*s * gain).clamp(-1.0, 1.0);
         }
     }
@@ -467,23 +486,12 @@ pub struct Transmitter {
     /// Номер следующего кадра — чтобы новый кодер (после смены микрофона)
     /// продолжил нумерацию, а не начал с нуля.
     next_seq: Arc<AtomicU32>,
+    /// Счётчик ошибок кодирования Opus (вместо блокирующего `eprintln!` в потоке звука).
+    encode_errors: Arc<AtomicU64>,
 }
 
 impl Transmitter {
-    /// Запускает поток кодирования. `send(seq, opus)` вызывается для каждого
-    /// готового пакета. `seq` — номер 20-мс кадра: он растёт с каждым кадром
-    /// с микрофона, даже если кадр не отправлен (тишина, mute). Так получатель
-    /// по номеру знает, когда кадр был записан, и может измерять джиттер.
-    /// `wakeup` — тот же, что передан в `audio::start_capture`; `first_seq` —
-    /// номер первого кадра.
-    pub fn spawn(
-        mut capture: HeapCons<f32>,
-        wakeup: Arc<Wakeup>,
-        state: Arc<TxState>,
-        settings: TxSettings,
-        first_seq: u32,
-        mut send: impl FnMut(u32, &[u8]) + Send + 'static,
-    ) -> anyhow::Result<Self> {
+    pub(crate) fn build_encoder(settings: &TxSettings) -> anyhow::Result<opus::Encoder> {
         let mut encoder =
             opus::Encoder::new(SAMPLE_RATE, opus::Channels::Mono, opus::Application::Voip)
                 .context("не удалось создать кодер Opus")?;
@@ -492,16 +500,46 @@ impl Transmitter {
         // и одиночную потерю получатель может восстановить по следующему пакету.
         encoder.set_inband_fec(true)?;
         encoder.set_packet_loss_perc(10)?;
+        Ok(encoder)
+    }
 
+    /// Запускает поток кодирования. `send(seq, opus)` вызывается для каждого
+    /// готового пакета. `seq` — номер 20-мс кадра: он растёт с каждым кадром
+    /// с микрофона, даже если кадр не отправлен (тишина, mute). Так получатель
+    /// по номеру знает, когда кадр был записан, и может измерять джиттер.
+    /// `wakeup` — тот же, что передан в `audio::start_capture`; `first_seq` —
+    /// номер первого кадра.
+    pub fn spawn(
+        capture: HeapCons<f32>,
+        wakeup: Arc<Wakeup>,
+        state: Arc<TxState>,
+        settings: TxSettings,
+        first_seq: u32,
+        send: impl FnMut(u32, &[u8]) + Send + 'static,
+    ) -> anyhow::Result<Self> {
+        let encoder = Self::build_encoder(&settings)?;
+        Self::spawn_with_encoder(capture, wakeup, state, encoder, first_seq, send)
+    }
+
+    pub(crate) fn spawn_with_encoder(
+        mut capture: HeapCons<f32>,
+        wakeup: Arc<Wakeup>,
+        state: Arc<TxState>,
+        mut encoder: opus::Encoder,
+        first_seq: u32,
+        mut send: impl FnMut(u32, &[u8]) + Send + 'static,
+    ) -> anyhow::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
         let next_seq = Arc::new(AtomicU32::new(first_seq));
         let thread_next_seq = next_seq.clone();
+        let encode_errors = Arc::new(AtomicU64::new(0));
+        let thread_encode_errors = encode_errors.clone();
         let thread = thread::Builder::new().name("vwf-encoder".into()).spawn(move || {
             let mut vad = Vad::default();
             #[cfg(not(target_os = "android"))]
             let mut echo: Option<EchoCanceller> = None;
-            let mut denoiser = NoiseSuppressor::new();
+            let mut denoiser: Option<NoiseSuppressor> = None;
             let mut agc = Agc::default();
             let mut frame = [0f32; FRAME_SAMPLES];
             let mut packet = [0u8; MAX_PACKET];
@@ -512,12 +550,13 @@ impl Transmitter {
             // Это старый звук: отправлять его — значит начать разговор с задержкой.
             capture.clear();
             state.echo_ref.lock().unwrap().clear();
-            while !thread_stop.load(Ordering::Relaxed) {
+            while !thread_stop.load(Ordering::Acquire) {
                 if capture.occupied_len() < FRAME_SAMPLES {
                     wakeup.wait(WAKE_TIMEOUT);
                     continue;
                 }
                 capture.pop_slice(&mut frame);
+                sanitize_frame(&mut frame);
                 let seq = next_seq.fetch_add(1, Ordering::Relaxed);
 
                 // Эхо убираем первым: шумодаву и детектору речи нужен уже
@@ -531,8 +570,13 @@ impl Transmitter {
                 }
                 // Шум убираем до детектора речи: тогда гул комнаты не включает
                 // передачу, и индикатор громкости показывает то, что услышат другие.
-                let voice_probability =
-                    if state.noise_suppression() { denoiser.process(&mut frame) } else { 0.0 };
+                let voice_probability = if state.noise_suppression() {
+                    denoiser.get_or_insert_with(NoiseSuppressor::new).process(&mut frame)
+                } else {
+                    denoiser = None;
+                    0.0
+                };
+                sanitize_frame(&mut frame);
                 let level = level_db(&frame);
                 state.level_db_bits.store(level.to_bits(), Ordering::Relaxed);
                 let speech = is_speech(level, state.vad_threshold_db(), voice_probability);
@@ -550,18 +594,25 @@ impl Transmitter {
 
                 match encoder.encode_float(&frame, &mut packet) {
                     Ok(len) => send(seq, &packet[..len]),
-                    Err(e) => eprintln!("ошибка кодирования Opus: {e}"),
+                    Err(_) => {
+                        thread_encode_errors.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
             state.transmitting.store(false, Ordering::Relaxed);
         })?;
-        Ok(Self { stop, thread: Some(thread), next_seq })
+        Ok(Self { stop, thread: Some(thread), next_seq, encode_errors })
+    }
+
+    pub fn encode_errors(&self) -> u64 {
+        self.encode_errors.load(Ordering::Relaxed)
     }
 
     /// Останавливает кодер и возвращает номер кадра, который был бы следующим.
     pub fn stop(&mut self) -> u32 {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
+            t.thread().unpark();
             let _ = t.join();
         }
         self.next_seq.load(Ordering::Relaxed)
@@ -586,6 +637,8 @@ const FADE_IN_SAMPLES: usize = (SAMPLE_RATE / 1000 * 5) as usize; // 5 мс
 struct Speaker {
     jitter: JitterBuffer,
     decoder: opus::Decoder,
+    /// Громкость этого собеседника (хранится прямо на `Speaker`, без клона карты 50 Гц).
+    volume: f32,
     /// Играл ли звук этого собеседника в прошлом кадре.
     active: bool,
     /// До какого момента считать, что человек говорит (для индикатора).
@@ -604,15 +657,23 @@ impl Speaker {
     /// Резкий переход между тишиной и звуком слышен как щелчок, поэтому начало
     /// фразы плавно нарастает, а в конце фразы декодер «договаривает» один кадр
     /// (PLC), который плавно затухает до нуля.
-    fn next_frame(&mut self, out: &mut [f32; FRAME_SAMPLES], now: Instant) -> bool {
+    fn next_frame(
+        &mut self,
+        out: &mut [f32; FRAME_SAMPLES],
+        now: Instant,
+        decode_errors: &AtomicU64,
+    ) -> bool {
         let result = match self.jitter.pop(now) {
             Pop::Idle => {
                 if !std::mem::take(&mut self.active) {
                     return false;
                 }
-                if self.decoder.decode_float(&[], out, false).is_err() {
+                let Ok(decoded) = self.decoder.decode_float(&[], out, false) else {
+                    decode_errors.fetch_add(1, Ordering::Relaxed);
                     return false;
-                }
+                };
+                let decoded = decoded.min(out.len());
+                out[decoded..].fill(0.0);
                 let n = out.len() as f32;
                 for (i, s) in out.iter_mut().enumerate() {
                     *s *= 1.0 - i as f32 / n;
@@ -625,10 +686,14 @@ impl Speaker {
             // ...или, если его нет, просим декодер «додумать» звук (packet loss concealment).
             Pop::Lost { next: None } => self.decoder.decode_float(&[], out, false),
         };
-        if let Err(e) = result {
-            eprintln!("ошибка декодирования Opus: {e}");
-            return false;
-        }
+        let decoded = match result {
+            Ok(n) => n.min(out.len()),
+            Err(_) => {
+                decode_errors.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+        };
+        out[decoded..].fill(0.0);
         if !std::mem::replace(&mut self.active, true) {
             for (i, s) in out.iter_mut().take(FADE_IN_SAMPLES).enumerate() {
                 *s *= i as f32 / FADE_IN_SAMPLES as f32;
@@ -638,9 +703,17 @@ impl Speaker {
     }
 }
 
+struct SpeakerTable {
+    map: HashMap<PeerId, Speaker>,
+    /// Переиспользуемый буфер для переноса пакетов из `inbox` без аллокаций.
+    batch: Vec<(PeerId, u32, Bytes, Instant)>,
+}
+
 /// Принимает пакеты от всех собеседников и сводит их в один поток.
 pub struct Mixer {
-    speakers: Mutex<HashMap<PeerId, Speaker>>,
+    speakers: Mutex<SpeakerTable>,
+    /// Короткая очередь входящих пакетов: сетевой поток не ждёт декодирования Opus.
+    inbox: Mutex<Vec<(PeerId, u32, Bytes, Instant)>>,
     /// Громкость каждого собеседника (1.0 — как есть). Хранится отдельно от
     /// `speakers`, чтобы её можно было задать ещё до того, как человек заговорил.
     volumes: Mutex<HashMap<PeerId, f32>>,
@@ -656,13 +729,16 @@ pub struct Mixer {
     tx: OnceLock<Arc<TxState>>,
     /// Накопилось ли своего голоса с запасом (см. `mix_monitor`).
     monitor_primed: AtomicBool,
+    /// Счётчик ошибок декодирования / создания декодера Opus.
+    decode_errors: AtomicU64,
 }
 
 impl Mixer {
     /// `delay` — как джиттер-буферы выбирают задержку.
     pub fn new(delay: Delay) -> Self {
         Self {
-            speakers: Mutex::new(HashMap::new()),
+            speakers: Mutex::new(SpeakerTable { map: HashMap::new(), batch: Vec::new() }),
+            inbox: Mutex::new(Vec::new()),
             volumes: Mutex::new(HashMap::new()),
             deafened: AtomicBool::new(false),
             delay,
@@ -670,7 +746,12 @@ impl Mixer {
             cue: Mutex::new(VecDeque::new()),
             tx: OnceLock::new(),
             monitor_primed: AtomicBool::new(false),
+            decode_errors: AtomicU64::new(0),
         }
+    }
+
+    pub fn decode_errors(&self) -> u64 {
+        self.decode_errors.load(Ordering::Relaxed)
     }
 
     /// Связывает микшер с передачей того же звонка:
@@ -700,7 +781,7 @@ impl Mixer {
         }
         let mut queue = self.cue.lock().unwrap();
         // Если предыдущий звук ещё играет, новый накладывается на него.
-        for (i, s) in cue.render().into_iter().enumerate() {
+        for (i, &s) in cue.render().iter().enumerate() {
             match queue.get_mut(i) {
                 Some(q) => *q += s,
                 None => queue.push_back(s),
@@ -708,42 +789,74 @@ impl Mixer {
         }
     }
 
-    /// Кладёт пришедший голосовой пакет в джиттер-буфер отправителя.
-    pub fn push_packet(&self, from: PeerId, seq: u32, opus: &[u8]) {
+    /// Кладёт пришедший голосовой пакет в очередь микшера без ожидания декодирования.
+    pub fn push_packet(&self, from: PeerId, seq: u32, opus: Bytes) {
         self.push_packet_at(from, seq, opus, Instant::now());
     }
 
-    fn push_packet_at(&self, from: PeerId, seq: u32, opus: &[u8], now: Instant) {
-        let mut speakers = self.speakers.lock().unwrap();
-        let speaker = match speakers.entry(from) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                match opus::Decoder::new(SAMPLE_RATE, opus::Channels::Mono) {
-                    Ok(decoder) => e.insert(Speaker {
-                        jitter: JitterBuffer::new(self.delay, now),
-                        decoder,
-                        active: false,
-                        speaking_until: None,
-                    }),
-                    Err(err) => {
-                        eprintln!("не удалось создать декодер Opus: {err}");
-                        return;
+    fn push_packet_at(&self, from: PeerId, seq: u32, opus: Bytes, now: Instant) {
+        let mut inbox = self.inbox.lock().unwrap();
+        if inbox.len() >= MAX_INBOX_PACKETS {
+            return;
+        }
+        inbox.push((from, seq, opus, now));
+    }
+
+    /// Перекладывает накопленные пакеты из короткой очереди в джиттер-буферы.
+    /// Вызывается при уже захваченном `self.speakers` (единый порядок блокировок:
+    /// `speakers` → `inbox`, `speakers` → `volumes`).
+    fn drain_inbox(&self, table: &mut SpeakerTable) {
+        table.batch.clear();
+        {
+            let mut inbox = self.inbox.lock().unwrap();
+            if inbox.is_empty() {
+                return;
+            }
+            std::mem::swap(&mut table.batch, &mut *inbox);
+        }
+        for (from, seq, opus, now) in table.batch.drain(..) {
+            let speaker = match table.map.entry(from) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    match opus::Decoder::new(SAMPLE_RATE, opus::Channels::Mono) {
+                        Ok(decoder) => {
+                            let volume =
+                                self.volumes.lock().unwrap().get(&from).copied().unwrap_or(1.0);
+                            e.insert(Speaker {
+                                jitter: JitterBuffer::new(self.delay, now),
+                                decoder,
+                                volume,
+                                active: false,
+                                speaking_until: None,
+                            })
+                        }
+                        Err(_) => {
+                            self.decode_errors.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                     }
                 }
-            }
-        };
-        speaker.jitter.push(seq, opus.to_vec(), now);
+            };
+            speaker.jitter.push(seq, opus, now);
+        }
     }
 
     /// Собеседник ушёл — забываем его состояние.
     pub fn remove_speaker(&self, id: PeerId) {
-        self.speakers.lock().unwrap().remove(&id);
+        let mut table = self.speakers.lock().unwrap();
+        table.map.remove(&id);
+        self.inbox.lock().unwrap().retain(|(from, ..)| *from != id);
         self.volumes.lock().unwrap().remove(&id);
     }
 
     /// Громкость конкретного собеседника (1.0 — как есть, 0 — не слышно).
     pub fn set_volume(&self, id: PeerId, volume: f32) {
-        self.volumes.lock().unwrap().insert(id, volume.clamp(0.0, 4.0));
+        let volume = volume.clamp(0.0, 4.0);
+        let mut table = self.speakers.lock().unwrap();
+        if let Some(speaker) = table.map.get_mut(&id) {
+            speaker.volume = volume;
+        }
+        self.volumes.lock().unwrap().insert(id, volume);
     }
 
     pub fn set_deafened(&self, deafened: bool) {
@@ -757,8 +870,9 @@ impl Mixer {
     /// Кто сейчас говорит.
     pub fn speaking(&self) -> Vec<PeerId> {
         let now = Instant::now();
-        let speakers = self.speakers.lock().unwrap();
-        speakers
+        let table = self.speakers.lock().unwrap();
+        table
+            .map
             .iter()
             .filter(|(_, s)| s.speaking_until.is_some_and(|until| until > now))
             .map(|(id, _)| *id)
@@ -767,14 +881,16 @@ impl Mixer {
 
     /// Счётчики джиттер-буфера и его задержка, мс, — для диагностики.
     pub fn stats(&self) -> Vec<(PeerId, JitterStats, f64)> {
-        let speakers = self.speakers.lock().unwrap();
-        speakers.iter().map(|(id, s)| (*id, s.jitter.stats(), s.jitter.delay_ms())).collect()
+        let mut table = self.speakers.lock().unwrap();
+        self.drain_inbox(&mut table);
+        table.map.iter_mut().map(|(id, s)| (*id, s.jitter.stats(), s.jitter.delay_ms())).collect()
     }
 
     /// Текущая задержка джиттер-буфера каждого собеседника, мс.
     pub fn delays_ms(&self) -> Vec<(PeerId, f64)> {
-        let speakers = self.speakers.lock().unwrap();
-        speakers.iter().map(|(id, s)| (*id, s.jitter.delay_ms())).collect()
+        let mut table = self.speakers.lock().unwrap();
+        self.drain_inbox(&mut table);
+        table.map.iter_mut().map(|(id, s)| (*id, s.jitter.delay_ms())).collect()
     }
 
     /// Сводит по одному кадру от каждого собеседника.
@@ -785,13 +901,13 @@ impl Mixer {
     fn mix_frame_at(&self, out: &mut [f32; FRAME_SAMPLES], now: Instant) {
         out.fill(0.0);
         let mut voice = [0f32; FRAME_SAMPLES];
-        let volumes = self.volumes.lock().unwrap().clone();
         let deafened = self.deafened();
-        let mut speakers = self.speakers.lock().unwrap();
-        for (id, speaker) in speakers.iter_mut() {
+        let mut table = self.speakers.lock().unwrap();
+        self.drain_inbox(&mut table);
+        for speaker in table.map.values_mut() {
             // Кадры достаём и при выключенном звуке: иначе джиттер-буфер
             // переполнится, а после включения зазвучит старое.
-            if !speaker.next_frame(&mut voice, now) {
+            if !speaker.next_frame(&mut voice, now, &self.decode_errors) {
                 continue;
             }
             if level_db(&voice) > SPEAKING_THRESHOLD_DB {
@@ -800,18 +916,23 @@ impl Mixer {
             if deafened {
                 continue;
             }
-            let volume = volumes.get(id).copied().unwrap_or(1.0);
+            let volume = speaker.volume;
             for (o, v) in out.iter_mut().zip(voice.iter()) {
                 *o += v * volume;
             }
         }
-        drop(speakers);
+        drop(table);
         let mut cue = self.cue.lock().unwrap();
         let n = cue.len().min(FRAME_SAMPLES);
         for (o, s) in out.iter_mut().zip(cue.drain(..n)) {
             *o += s;
         }
         drop(cue);
+        // Ограничиваем сумму до отправки в эхоподавитель, чтобы он видел реальный
+        // сигнал в [-1, 1], как его воспроизводит звуковая карта.
+        for s in out.iter_mut() {
+            *s = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+        }
         // Свой голос эхоподавителю не показываем: он звучит в динамиках
         // почти одновременно с микрофоном, и AEC3 начал бы глушить сам голос.
         if let Some(tx) = self.tx.get() {
@@ -820,7 +941,7 @@ impl Mixer {
         self.mix_monitor(out, deafened);
         // Если несколько человек кричат одновременно, сумма может выйти за [-1, 1].
         for s in out.iter_mut() {
-            *s = s.clamp(-1.0, 1.0);
+            *s = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
         }
     }
 
@@ -829,6 +950,10 @@ impl Mixer {
     /// микшер то и дело заставал бы очередь пустой и голос шёл бы с щелчками.
     fn mix_monitor(&self, out: &mut [f32; FRAME_SAMPLES], deafened: bool) {
         let Some(state) = self.tx.get() else { return };
+        if !state.monitor() {
+            self.monitor_primed.store(false, Ordering::Relaxed);
+            return;
+        }
         let mut buf = state.monitor_buf.lock().unwrap();
         if deafened {
             buf.clear();
@@ -887,19 +1012,33 @@ impl Mixer {
         let thread = thread::Builder::new().name("vwf-mixer".into()).spawn(move || {
             let mut resampler = Resampler::new(SAMPLE_RATE, device_rate.load(Ordering::Relaxed));
             let mut frame = [0f32; FRAME_SAMPLES];
+            let mut batch = [0.0f32; 256];
             crate::audio::raise_thread_priority();
             wakeup.register();
-            while !thread_stop.load(Ordering::Relaxed) {
+            while !thread_stop.load(Ordering::Acquire) {
                 let rate = device_rate.load(Ordering::Relaxed);
                 resampler.set_rates(SAMPLE_RATE, rate);
                 let lead = (u64::from(rate) * u64::from(lead_ms) / 1000)
                     .min(playback.capacity().get() as u64) as usize;
-                while playback.occupied_len() < lead && !thread_stop.load(Ordering::Relaxed) {
+                while playback.occupied_len() < lead && !thread_stop.load(Ordering::Acquire) {
                     mixer.mix_frame(&mut frame);
-                    for &s in &frame {
-                        resampler.push(s, |x| {
-                            let _ = playback.try_push(x);
-                        });
+                    if rate == SAMPLE_RATE {
+                        let _ = playback.push_slice(&frame);
+                    } else {
+                        let mut n = 0usize;
+                        for &s in &frame {
+                            resampler.push(s, |x| {
+                                batch[n] = x;
+                                n += 1;
+                                if n == batch.len() {
+                                    let _ = playback.push_slice(&batch);
+                                    n = 0;
+                                }
+                            });
+                        }
+                        if n > 0 {
+                            let _ = playback.push_slice(&batch[..n]);
+                        }
                     }
                 }
                 wakeup.wait(WAKE_TIMEOUT);
@@ -918,8 +1057,9 @@ pub struct MixerOutput {
 impl MixerOutput {
     /// Останавливает поток микшера (повторный вызов ничего не делает).
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
+            t.thread().unpark();
             let _ = t.join();
         }
     }
@@ -1291,7 +1431,7 @@ mod tests {
                 .encode_vec_float(&sine_frame(seq as usize * FRAME_SAMPLES), MAX_PACKET)
                 .unwrap();
             if seq != 10 {
-                mixer.push_packet_at(1, seq, &packet, at(seq));
+                mixer.push_packet_at(1, seq, Bytes::from(packet), at(seq));
             }
             mixer.mix_frame_at(&mut out, at(seq));
             let level = level_db(&out);
@@ -1332,7 +1472,7 @@ mod tests {
             let packet = encoder
                 .encode_vec_float(&sine_frame(seq as usize * FRAME_SAMPLES), MAX_PACKET)
                 .unwrap();
-            mixer.push_packet_at(1, seq, &packet, at(seq));
+            mixer.push_packet_at(1, seq, Bytes::from(packet), at(seq));
             mixer.mix_frame_at(&mut out, at(seq));
             levels.push(level_db(&out));
         }
@@ -1341,5 +1481,110 @@ mod tests {
         // Звук выключен — тишина, но собеседник по-прежнему «говорит».
         assert_eq!(levels[25], -120.0);
         assert_eq!(mixer.speaking(), vec![1]);
+    }
+
+    #[test]
+    fn non_finite_capture_sample_does_not_poison_dsp() {
+        let mut ns = NoiseSuppressor::new();
+        #[cfg(not(target_os = "android"))]
+        let mut echo = EchoCanceller::new();
+        #[cfg(not(target_os = "android"))]
+        let state = TxState::default();
+        let mut agc = Agc::default();
+
+        let mut bad = sine_frame(0);
+        bad[0] = f32::NAN;
+        bad[1] = f32::INFINITY;
+        bad[2] = f32::NEG_INFINITY;
+
+        #[cfg(not(target_os = "android"))]
+        {
+            state.push_echo_ref(&[0.0; FRAME_SAMPLES]);
+            echo.process(&state, &mut bad);
+        }
+        let _ = ns.process(&mut bad);
+        let bad_level = level_db(&bad);
+        assert!(bad_level.is_finite(), "level_db poisoned: {bad_level}");
+        agc.process(&mut bad, bad_level, true);
+        assert!(bad.iter().all(|s| s.is_finite()), "bad frame still non-finite");
+
+        for k in 0..10 {
+            let mut frame = sine_frame((k + 1) * FRAME_SAMPLES);
+            #[cfg(not(target_os = "android"))]
+            {
+                state.push_echo_ref(&[0.0; FRAME_SAMPLES]);
+                echo.process(&state, &mut frame);
+            }
+            let _ = ns.process(&mut frame);
+            let lvl = level_db(&frame);
+            assert!(lvl.is_finite() && lvl > -40.0, "frame {k} poisoned level: {lvl}");
+            agc.process(&mut frame, lvl, true);
+            assert!(frame.iter().all(|s| s.is_finite()), "frame {k} non-finite after AGC");
+        }
+    }
+
+    #[test]
+    fn short_opus_frame_does_not_bleed_previous_speaker() {
+        let mut encoder =
+            opus::Encoder::new(SAMPLE_RATE, opus::Channels::Mono, opus::Application::Voip).unwrap();
+        let short_samples = [0.0f32; FRAME_SAMPLES / 2]; // 10 ms = 480 samples
+        let short_packet = encoder.encode_vec_float(&short_samples, MAX_PACKET).unwrap();
+
+        let now = Instant::now();
+        let mut speaker_b = Speaker {
+            jitter: JitterBuffer::new(Delay::Fixed(0.0), now),
+            decoder: opus::Decoder::new(SAMPLE_RATE, opus::Channels::Mono).unwrap(),
+            volume: 1.0,
+            active: true,
+            speaking_until: None,
+        };
+        speaker_b.jitter.push(0, Bytes::from(short_packet), now);
+
+        // Simulate Speaker A having left a full 20 ms tone in the shared decode buffer.
+        let mut out = sine_frame(0);
+        let errors = AtomicU64::new(0);
+        assert!(speaker_b.next_frame(&mut out, now, &errors));
+        assert!(
+            out[FRAME_SAMPLES / 2..].iter().all(|&s| s == 0.0),
+            "tail bled from previous speaker: max={}",
+            out[FRAME_SAMPLES / 2..].iter().fold(0.0f32, |m, s| m.max(s.abs()))
+        );
+    }
+
+    #[test]
+    fn echo_ref_receives_clamped_audio() {
+        let mut enc1 =
+            opus::Encoder::new(SAMPLE_RATE, opus::Channels::Mono, opus::Application::Voip).unwrap();
+        let mut enc2 =
+            opus::Encoder::new(SAMPLE_RATE, opus::Channels::Mono, opus::Application::Voip).unwrap();
+        let state = Arc::new(TxState::default());
+        let mixer = Mixer::new(Delay::Fixed(0.0));
+        mixer.attach_tx(state.clone());
+        mixer.set_volume(1, 2.0);
+        mixer.set_volume(2, 2.0);
+
+        let loud: [f32; FRAME_SAMPLES] = std::array::from_fn(|i| {
+            let t = i as f32 / SAMPLE_RATE as f32;
+            0.9 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+        });
+        let start = Instant::now();
+        let mut out = [0.0f32; FRAME_SAMPLES];
+        for seq in 0..3u32 {
+            let at = start + Duration::from_millis(seq as u64 * FRAME_MS as u64);
+            let p1 = enc1.encode_vec_float(&loud, MAX_PACKET).unwrap();
+            let p2 = enc2.encode_vec_float(&loud, MAX_PACKET).unwrap();
+            mixer.push_packet_at(1, seq, Bytes::from(p1), at);
+            mixer.push_packet_at(2, seq, Bytes::from(p2), at);
+            mixer.mix_frame_at(&mut out, at);
+        }
+
+        let echo_buf = state.echo_ref.lock().unwrap();
+        assert!(!echo_buf.is_empty(), "echo_ref should receive mixed audio");
+        let max_abs = echo_buf.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(max_abs > 0.5, "expected loud mixed audio in echo_ref, got {max_abs}");
+        assert!(
+            echo_buf.iter().all(|s| (-1.0..=1.0).contains(s)),
+            "echo_ref received unclamped sample: max_abs={max_abs}"
+        );
     }
 }

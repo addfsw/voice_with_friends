@@ -62,13 +62,27 @@ pub struct Closer {
 impl Closer {
     /// Почему соединение закрылось, если оно уже закрыто.
     pub fn close_reason(&self) -> Option<String> {
-        Some(match self.conn.close_reason()? {
+        match self.conn.close_reason()? {
             quinn::ConnectionError::ApplicationClosed(close) => {
-                String::from_utf8_lossy(&close.reason).into_owned()
+                let reason = String::from_utf8_lossy(&close.reason).into_owned();
+                if reason.is_empty() { None } else { Some(reason) }
             }
-            quinn::ConnectionError::TimedOut => "сервер перестал отвечать".to_string(),
-            other => other.to_string(),
-        })
+            quinn::ConnectionError::TimedOut => Some("сервер перестал отвечать".to_string()),
+            quinn::ConnectionError::Reset => Some("соединение сброшено сервером".to_string()),
+            quinn::ConnectionError::ConnectionClosed(_) => {
+                Some("соединение закрыто сервером".to_string())
+            }
+            quinn::ConnectionError::VersionMismatch => {
+                Some("несовместимая версия протокола".to_string())
+            }
+            quinn::ConnectionError::TransportError(_) => {
+                Some("ошибка транспорта при передаче данных".to_string())
+            }
+            quinn::ConnectionError::LocallyClosed => Some("соединение закрыто".to_string()),
+            quinn::ConnectionError::CidsExhausted => {
+                Some("ошибка идентификаторов соединения".to_string())
+            }
+        }
     }
 
     /// Сервер сам закрыл соединение (остановился, выгнал нас), а не связь
@@ -119,20 +133,50 @@ const CAMERA_SEND_QUEUE: usize = 6;
 #[derive(Clone)]
 pub struct VideoSender(tokio::sync::mpsc::Sender<crate::screen::VideoFrame>);
 
+fn encode_video_header(header: &VideoHeader) -> [u8; VideoHeader::LEN] {
+    let mut head = [0u8; VideoHeader::LEN];
+    head[0..4].copy_from_slice(&header.frame.to_le_bytes());
+    head[4] = u8::from(header.keyframe);
+    head[5..7].copy_from_slice(&header.width.to_le_bytes());
+    head[7..9].copy_from_slice(&header.height.to_le_bytes());
+    head[9] = match header.kind {
+        vwf_proto::VideoKind::Screen => 0,
+        vwf_proto::VideoKind::Camera => 1,
+    };
+    head[10] = header.layer;
+    head
+}
+
 impl VideoSender {
     fn spawn(conn: quinn::Connection, queue: usize, priority: i32) -> Self {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::screen::VideoFrame>(queue);
         tokio::spawn(async move {
-            while let Some(frame) = rx.recv().await {
-                let mut packet = Vec::with_capacity(VideoHeader::LEN + frame.data.len());
-                frame.header.encode(&mut packet);
-                packet.extend_from_slice(&frame.data);
-                let Ok(mut stream) = conn.open_uni().await else { break };
+            loop {
+                let frame = tokio::select! {
+                    _ = conn.closed() => break,
+                    frame = rx.recv() => match frame {
+                        Some(frame) => frame,
+                        None => break,
+                    },
+                };
+                let head = encode_video_header(&frame.header);
+                let mut stream = tokio::select! {
+                    _ = conn.closed() => break,
+                    res = conn.open_uni() => match res {
+                        Ok(stream) => stream,
+                        Err(_) => break,
+                    },
+                };
                 // Голос (датаграммы) QUIC и так кладёт в пакет раньше потоков,
                 // а приоритет ниже обычного пропускает вперёд управляющие
                 // сообщения (чат, статусы). Камера важнее экрана.
                 let _ = stream.set_priority(priority);
-                match stream.write_all(&packet).await {
+                let mut chunks = [Bytes::copy_from_slice(&head), Bytes::from(frame.data)];
+                let result = tokio::select! {
+                    _ = conn.closed() => break,
+                    res = stream.write_all_chunks(&mut chunks) => res,
+                };
+                match result {
                     Ok(()) => {}
                     Err(quinn::WriteError::ConnectionLost(_)) => break,
                     Err(_) => continue, // Закрыт только поток этого кадра.
@@ -188,16 +232,70 @@ fn normalize_server_key(server: &str) -> String {
 }
 
 /// Добавляет порт по умолчанию, если он не указан, и резолвит имя.
-async fn resolve(server: &str) -> anyhow::Result<SocketAddr> {
+async fn resolve(server: &str) -> anyhow::Result<Vec<SocketAddr>> {
     let with_port = normalize_server_key(server);
     if let Ok(addr) = with_port.parse::<SocketAddr>() {
-        return Ok(addr);
+        return Ok(vec![addr]);
     }
-    tokio::net::lookup_host(&with_port)
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(&with_port)
         .await
         .with_context(|| format!("не удалось найти адрес {with_port}"))?
-        .next()
-        .with_context(|| format!("у {with_port} нет IP-адресов"))
+        .collect();
+    if addrs.is_empty() {
+        bail!("у {with_port} нет IP-адресов");
+    }
+    Ok(addrs)
+}
+
+async fn connect_first(
+    addrs: &[SocketAddr],
+    config: quinn::ClientConfig,
+    wait: Duration,
+) -> anyhow::Result<(quinn::Endpoint, quinn::Connection, SocketAddr)> {
+    let mut attempts = tokio::task::JoinSet::new();
+    for &addr in addrs {
+        let config = config.clone();
+        attempts.spawn(async move {
+            let bind: SocketAddr = if addr.is_ipv6() {
+                "[::]:0".parse().unwrap()
+            } else {
+                "0.0.0.0:0".parse().unwrap()
+            };
+            let endpoint = quinn::Endpoint::client(bind)
+                .with_context(|| format!("не удалось открыть сокет для {addr}"))?;
+            let connecting = endpoint
+                .connect_with(config, addr, SERVER_NAME)
+                .with_context(|| format!("не удалось подключиться к {addr}"))?;
+            let conn = tokio::time::timeout(wait, connecting)
+                .await
+                .with_context(|| {
+                    format!(
+                        "сервер {addr} не отвечает. Проверьте, что сервер запущен (комната создана \
+                         или работает poigrulkiny-server) и что UDP-порт {} не закрыт брандмауэром",
+                        addr.port()
+                    )
+                })?
+                .with_context(|| format!("не удалось подключиться к {addr}"))?;
+            anyhow::Ok((endpoint, conn, addr))
+        });
+    }
+    let mut last_err = None;
+    while let Some(joined) = attempts.join_next().await {
+        match joined {
+            Ok(Ok(winner)) => {
+                attempts.abort_all();
+                while let Some(extra) = attempts.try_join_next() {
+                    if let Ok(Ok((_, conn, _))) = extra {
+                        conn.close(vwf_proto::PROBE_CLOSE_CODE.into(), b"cancelled");
+                    }
+                }
+                return Ok(winner);
+            }
+            Ok(Err(e)) => last_err = Some(e),
+            Err(_) => {}
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("не удалось подключиться к серверу")))
 }
 
 /// Как проверять сертификат сервера.
@@ -289,24 +387,8 @@ pub async fn connect_as(
         let mailbox = vwf_nat::mailbox::Mailbox::from_env()?;
         return connect_invite_as(server, name, credentials, &mailbox).await;
     }
-    let addr = resolve(server).await?;
-    let bind: SocketAddr =
-        if addr.is_ipv6() { "[::]:0".parse().unwrap() } else { "0.0.0.0:0".parse().unwrap() };
-    let endpoint = quinn::Endpoint::client(bind)?;
-
-    let conn = tokio::time::timeout(
-        CONNECT_WAIT,
-        endpoint.connect_with(client_config()?, addr, SERVER_NAME)?,
-    )
-    .await
-    .with_context(|| {
-        format!(
-            "сервер {addr} не отвечает. Проверьте, что сервер запущен (комната создана \
-             или работает poigrulkiny-server) и что UDP-порт {} не закрыт брандмауэром",
-            addr.port()
-        )
-    })?
-    .with_context(|| format!("не удалось подключиться к {addr}"))?;
+    let addrs = resolve(server).await?;
+    let (endpoint, conn, _addr) = connect_first(&addrs, client_config()?, CONNECT_WAIT).await?;
 
     handshake(endpoint, conn, normalize_server_key(server), name, credentials, trust).await
 }
@@ -322,6 +404,12 @@ pub async fn connect_invite(
     mailbox: &vwf_nat::mailbox::Mailbox,
 ) -> anyhow::Result<Session> {
     connect_invite_as(code, name, Credentials { admin_token, password: None }, mailbox).await
+}
+
+const MAX_INVITE_CANDIDATES: usize = 16;
+
+fn is_valid_candidate(addr: SocketAddr) -> bool {
+    addr.port() != 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast()
 }
 
 async fn connect_invite_as(
@@ -340,20 +428,33 @@ async fn connect_invite_as(
         vwf_nat::rendezvous::find_host(&socket, mailbox, &invite.topic(), FIND_HOST_WAIT).await?;
 
     let config = client_config()?;
+    let expected_fp = invite.fingerprint.clone();
     let mut attempts = tokio::task::JoinSet::new();
     let mut tried = std::collections::HashSet::new();
     let mut attempt = |attempts: &mut tokio::task::JoinSet<_>, addr: SocketAddr| {
-        if !tried.insert(addr) {
+        if !is_valid_candidate(addr) || tried.len() >= MAX_INVITE_CANDIDATES || !tried.insert(addr)
+        {
             return;
         }
         let endpoint = endpoint.clone();
         let config = config.clone();
+        let expected_fp = expected_fp.clone();
         attempts.spawn(async move {
             let attempt = async {
                 let connecting = endpoint.connect_with(config, addr, SERVER_NAME)?;
                 let conn = tokio::time::timeout(Duration::from_secs(10), connecting)
                     .await
                     .context("нет ответа")??;
+                let presented = presented_fingerprint(&conn)?;
+                if !vwf_proto::constant_time_eq(&presented, &expected_fp) {
+                    conn.close(0u32.into(), b"certificate changed");
+                    return Err(CertificateChanged {
+                        address: addr.to_string(),
+                        known: expected_fp,
+                        presented,
+                    }
+                    .into());
+                }
                 anyhow::Ok(conn)
             };
             (addr, attempt.await)
@@ -363,6 +464,7 @@ async fn connect_invite_as(
         attempt(&mut attempts, addr);
     }
     let mut failures = Vec::new();
+    let mut cert_error: Option<CertificateChanged> = None;
     let (conn, addr) = loop {
         let joined = tokio::select! {
             joined = attempts.join_next() => joined,
@@ -375,20 +477,32 @@ async fn connect_invite_as(
         };
         match joined {
             Some(Ok((addr, Ok(conn)))) => break (conn, addr),
-            Some(Ok((addr, Err(e)))) => failures.push(format!("{addr}: {e:#}")),
+            Some(Ok((addr, Err(e)))) => {
+                if let Some(changed) = e.downcast_ref::<CertificateChanged>() {
+                    cert_error = Some(changed.clone());
+                }
+                failures.push(format!("{addr}: {e:#}"));
+            }
             Some(Err(_)) => {}
-            None if found.me.symmetric => bail!(
-                "не удалось пробить NAT: ваш роутер или оператор выдаёт для каждого \
-                 собеседника новый внешний порт («симметричный» NAT, так бывает у мобильного \
-                 интернета). Попробуйте другую сеть (например, домашний Wi-Fi) или Tailscale"
-            ),
-            None => bail!(
-                "не удалось пробить NAT до хоста ({}). Похоже, роутер хоста или ваш \
-                 такого не позволяет. Если у вас или у хоста включён VPN (на компьютере, \
-                 телефоне или роутере), исключите из него Поигрулькины. Иначе остаётся \
-                 Tailscale или сервер на VPS",
-                failures.join("; ")
-            ),
+            None => {
+                if let Some(changed) = cert_error {
+                    return Err(changed.into());
+                }
+                if found.me.symmetric {
+                    bail!(
+                        "не удалось пробить NAT: ваш роутер или оператор выдаёт для каждого \
+                         собеседника новый внешний порт («симметричный» NAT, так бывает у мобильного \
+                         интернета). Попробуйте другую сеть (например, домашний Wi-Fi) или Tailscale"
+                    );
+                }
+                bail!(
+                    "не удалось пробить NAT до хоста ({}). Похоже, роутер хоста или ваш \
+                     такого не позволяет. Если у вас или у хоста включён VPN (на компьютере, \
+                     телефоне или роутере), исключите из него Поигрулькины. Иначе остаётся \
+                     Tailscale или сервер на VPS",
+                    failures.join("; ")
+                );
+            }
         }
     };
     // Остальные попытки больше не нужны.
@@ -441,17 +555,10 @@ pub async fn probe(server: &str, ask: bool) -> Availability {
 }
 
 pub async fn probe_address(server: &str, wait: Duration) -> Availability {
-    let Ok(addr) = resolve(server).await else { return Availability::Unknown };
-    let bind: SocketAddr =
-        if addr.is_ipv6() { "[::]:0".parse().unwrap() } else { "0.0.0.0:0".parse().unwrap() };
-    let Ok(endpoint) = quinn::Endpoint::client(bind) else { return Availability::Unknown };
-    let Ok(connecting) = client_config()
-        .and_then(|config| endpoint.connect_with(config, addr, SERVER_NAME).map_err(Into::into))
-    else {
-        return Availability::Unknown;
-    };
-    match tokio::time::timeout(wait, connecting).await {
-        Ok(Ok(conn)) => {
+    let Ok(addrs) = resolve(server).await else { return Availability::Unknown };
+    let Ok(config) = client_config() else { return Availability::Unknown };
+    match connect_first(&addrs, config, wait).await {
+        Ok((endpoint, conn, _)) => {
             conn.close(vwf_proto::PROBE_CLOSE_CODE.into(), b"probe");
             // Даём закрытию дойти до сервера, но ответ не задерживаем.
             tokio::spawn(async move {
@@ -459,7 +566,7 @@ pub async fn probe_address(server: &str, wait: Duration) -> Availability {
             });
             Availability::Online
         }
-        _ => Availability::Offline,
+        Err(_) => Availability::Offline,
     }
 }
 
@@ -517,43 +624,62 @@ async fn handshake(
         }
     };
     if let Some(known) = expected
-        && known != fingerprint
+        && !vwf_proto::constant_time_eq(&known, &fingerprint)
     {
         conn.close(0u32.into(), b"certificate changed");
         return Err(CertificateChanged { address, known, presented: fingerprint }.into());
     }
 
-    let (mut send, mut recv) = conn.open_bi().await?;
-    vwf_proto::write_msg(
-        &mut send,
-        &ClientMsg::Hello {
-            protocol: PROTOCOL_VERSION,
-            name: name.to_string(),
-            admin_token: credentials.admin_token.map(str::to_string),
-        },
-    )
-    .await?;
-    let password = credentials.password.unwrap_or_default().to_string();
-    vwf_proto::write_msg(&mut send, &ClientMsg::Auth { password, app: app_version() }).await?;
-
-    let reply = tokio::time::timeout(Duration::from_secs(10), vwf_proto::read_msg(&mut recv))
+    let exchange = async {
+        let (mut send, mut recv) = conn.open_bi().await?;
+        vwf_proto::write_msg(
+            &mut send,
+            &ClientMsg::Hello {
+                protocol: PROTOCOL_VERSION,
+                name: name.to_string(),
+                admin_token: credentials.admin_token.map(str::to_string),
+            },
+        )
+        .await?;
+        let password = credentials.password.unwrap_or_default().to_string();
+        vwf_proto::write_msg(&mut send, &ClientMsg::Auth { password, app: app_version() }).await?;
+        let reply = vwf_proto::read_msg(&mut recv)
+            .await
+            // Не разобрали ответ — у сервера почти наверняка другая версия
+            // программы (новее или старее, чем у нас).
+            .map_err(|e| {
+                if e.root_cause().is::<postcard::Error>() {
+                    anyhow::anyhow!(
+                        "у сервера другая версия программы: обновите «Поигрулькиных» у всех \
+                         до одной версии ({e})"
+                    )
+                } else {
+                    e
+                }
+            })?;
+        anyhow::Ok((send, recv, reply))
+    };
+    let (mut send, recv, reply) = tokio::time::timeout(Duration::from_secs(10), exchange)
         .await
-        .context("сервер не ответил на приветствие")?
-        // Не разобрали ответ — у сервера почти наверняка другая версия
-        // программы (новее или старее, чем у нас).
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "у сервера другая версия программы: обновите «Поигрулькиных» у всех \
-                 до одной версии ({e})"
-            )
-        })?;
+        .context("сервер не ответил на приветствие")??;
     match reply {
         Some(ServerMsg::Welcome { you, peers, chat }) => {
             let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel();
+            let closed_conn = conn.clone();
             tokio::spawn(async move {
-                while let Some(msg) = control_rx.recv().await {
-                    if vwf_proto::write_msg(&mut send, &msg).await.is_err() {
-                        break;
+                loop {
+                    let msg = tokio::select! {
+                        _ = closed_conn.closed() => return,
+                        msg = control_rx.recv() => msg,
+                    };
+                    let Some(msg) = msg else { break };
+                    tokio::select! {
+                        _ = closed_conn.closed() => return,
+                        res = vwf_proto::write_msg(&mut send, &msg) => {
+                            if res.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
                 let _ = send.finish();
@@ -629,6 +755,15 @@ fn presented_fingerprint(conn: &quinn::Connection) -> anyhow::Result<String> {
 }
 
 fn client_config() -> anyhow::Result<quinn::ClientConfig> {
+    static CONFIG: std::sync::OnceLock<quinn::ClientConfig> = std::sync::OnceLock::new();
+    if let Some(config) = CONFIG.get() {
+        return Ok(config.clone());
+    }
+    let config = build_client_config()?;
+    Ok(CONFIG.get_or_init(|| config).clone())
+}
+
+fn build_client_config() -> anyhow::Result<quinn::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -715,7 +850,7 @@ mod server_key_tests {
         for ip in ["::1", "2001:db8::abcd"] {
             assert_eq!(
                 resolve(ip).await.unwrap(),
-                SocketAddr::new(ip.parse().unwrap(), vwf_proto::DEFAULT_PORT)
+                vec![SocketAddr::new(ip.parse().unwrap(), vwf_proto::DEFAULT_PORT)]
             );
         }
     }

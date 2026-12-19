@@ -63,16 +63,7 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
                 });
             }
             "quit" => {
-                let app = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Some(mgr) =
-                        app.try_state::<std::sync::Arc<crate::channels::ChannelManager>>()
-                    {
-                        mgr.stop_all();
-                    }
-                    crate::shutdown(&app).await;
-                    app.exit(0);
-                });
+                crate::begin_exit(app.clone());
             }
             _ => {}
         })
@@ -96,6 +87,9 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
 
 /// Показывает главное окно (из трея или при повторном запуске программы).
 pub fn show_window(app: &AppHandle) {
+    if let Some(state) = app.try_state::<crate::AppState>() {
+        state.main_hidden.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();

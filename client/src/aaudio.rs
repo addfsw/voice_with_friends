@@ -18,9 +18,8 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
-use crate::aaudio_state::{Reopen, ReopenState};
+use crate::aaudio_state::{Reopen, ReopenFailure, ReopenState, next_reopen_retry};
 use crate::audio::Wakeup;
 use anyhow::Context;
 use ndk::audio::{
@@ -107,7 +106,14 @@ impl Stream {
         let slot = self.shared.stream.lock().unwrap();
         *self.shared.process.lock().unwrap() = Some(process);
         if let Some(stream) = slot.as_ref() {
-            stream.0.request_start().context("не удалось запустить звук")?;
+            match stream.0.request_start() {
+                Ok(()) => {}
+                Err(AudioError::Disconnected) => {
+                    self.shared.reopen.disconnected();
+                    self.shared.wakeup.wake();
+                }
+                Err(e) => return Err(e).context("не удалось запустить звук"),
+            }
         }
         Ok(())
     }
@@ -166,6 +172,10 @@ fn open_stream(shared: &Arc<Shared>) -> Result<AudioStream, AudioError> {
         }
         // SAFETY: AAudio передаёт буфер ровно на `frames` кадров в формате потока.
         match stream.format() {
+            AudioFormat::PCM_Float if channels == 1 => {
+                let data = unsafe { std::slice::from_raw_parts_mut(data as *mut f32, len) };
+                run_mono(&shared, input, data);
+            }
             AudioFormat::PCM_Float => {
                 if !input {
                     unsafe { std::ptr::write_bytes(data.cast::<f32>(), 0, len) };
@@ -221,6 +231,23 @@ fn open_stream(shared: &Arc<Shared>) -> Result<AudioStream, AudioError> {
     Ok(stream)
 }
 
+/// Прямой путь для моно `PCM_Float`: без промежуточного обнуления и копирования.
+fn run_mono(shared: &Shared, input: bool, data: &mut [f32]) {
+    let Ok(mut guard) = shared.process.try_lock() else {
+        if !input {
+            data.fill(0.0);
+        }
+        return;
+    };
+    let Some(process) = guard.as_mut() else {
+        if !input {
+            data.fill(0.0);
+        }
+        return;
+    };
+    process(data);
+}
+
 /// Перекладывает звук между буфером AAudio (`data`, `channels` каналов) и
 /// обработчиком (моно, `mono`).
 fn run<T: Copy>(
@@ -262,7 +289,7 @@ fn run<T: Copy>(
 fn reopen(shared: &Arc<Shared>) {
     shared.wakeup.register();
     let mut handled = 0;
-    let mut failures = 0;
+    let mut failures: u32 = 0;
     loop {
         let mut slot = shared.stream.lock().unwrap();
         let epoch = match shared.reopen.next(handled) {
@@ -290,14 +317,12 @@ fn reopen(shared: &Arc<Shared>) {
             }
             Err(e) => {
                 drop(slot);
-                failures += 1;
-                eprintln!("звук: не удалось открыть заново (попытка {failures}): {e:?}");
-                if failures == 20 {
-                    handled = epoch;
-                    failures = 0;
-                } else {
-                    shared.wakeup.wait(Duration::from_millis(150 * failures.min(6)));
+                failures = failures.saturating_add(1);
+                if failures <= 3 || failures.is_multiple_of(10) {
+                    eprintln!("звук: не удалось открыть заново (попытка {failures}): {e:?}");
                 }
+                let ReopenFailure::Retry(delay) = next_reopen_retry(failures);
+                shared.wakeup.wait(delay);
             }
         }
     }

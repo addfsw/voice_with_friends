@@ -40,7 +40,9 @@ enum Sink {
 /// Всё о просмотре чужих экранов.
 #[derive(Default)]
 pub struct Screens {
-    sinks: Mutex<HashMap<PeerId, Sink>>,
+    sinks: Mutex<HashMap<PeerId, (u64, Sink)>>,
+    /// Монотонный номер подписки (защита от позднего закрытия старого окна).
+    next_token: AtomicU64,
     /// Последний JPEG-кадр каждого, кого смотрим через JPEG.
     frames: Mutex<HashMap<PeerId, Arc<Vec<u8>>>>,
     /// Номер кадра для адреса картинки: каждый адрес новый, и окно не берёт
@@ -50,6 +52,18 @@ pub struct Screens {
     jpeg: Mutex<Option<Viewer>>,
     /// Как попросить опорный кадр у показывающего (у текущего звонка).
     requests: Arc<KeyframeRequests>,
+}
+
+fn drop_viewer_in_background(viewer: Option<Viewer>) {
+    let Some(viewer) = viewer else { return };
+    #[cfg(not(test))]
+    {
+        tauri::async_runtime::spawn_blocking(move || drop(viewer));
+    }
+    #[cfg(test)]
+    {
+        drop(viewer);
+    }
 }
 
 type SendKeyframeRequest = Box<dyn Fn(PeerId) + Send + Sync>;
@@ -69,10 +83,61 @@ impl Screens {
         *self.requests.send.lock().unwrap() = Some(Box::new(send));
     }
 
-    fn request_keyframe(&self, id: PeerId) {
+    pub(crate) fn request_keyframe(&self, id: PeerId) {
         if let Some(send) = self.requests.send.lock().unwrap().as_ref() {
             send(id);
         }
+    }
+
+    #[cfg(mobile)]
+    pub(crate) fn active_peers(&self) -> Vec<PeerId> {
+        self.sinks.lock().unwrap().keys().copied().collect()
+    }
+
+    fn has_sink(&self, id: PeerId) -> bool {
+        self.sinks.lock().unwrap().contains_key(&id)
+    }
+
+    fn allocate_token(&self) -> u64 {
+        self.next_token.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn subscribe(&self, id: PeerId, sink: Sink, token: u64) -> bool {
+        self.next_token.fetch_max(token, Ordering::Relaxed);
+        let unused = {
+            let mut jpeg = self.jpeg.lock().unwrap();
+            let mut sinks = self.sinks.lock().unwrap();
+            if sinks.get(&id).is_some_and(|(current, _)| *current > token) {
+                return false;
+            }
+            sinks.insert(id, (token, sink));
+            if !sinks.values().any(|(_, s)| matches!(s, Sink::Jpeg)) { jpeg.take() } else { None }
+        };
+        drop_viewer_in_background(unused);
+        true
+    }
+
+    fn unsubscribe(&self, id: PeerId, token: u64) -> bool {
+        let (removed, unused) = {
+            let mut jpeg = self.jpeg.lock().unwrap();
+            let mut sinks = self.sinks.lock().unwrap();
+            if !sinks.get(&id).is_some_and(|(current, _)| *current == token) {
+                return false;
+            }
+            sinks.remove(&id);
+            self.frames.lock().unwrap().remove(&id);
+            if let Some(viewer) = jpeg.as_ref() {
+                viewer.forget(id);
+            }
+            let unused = if !sinks.values().any(|(_, s)| matches!(s, Sink::Jpeg)) {
+                jpeg.take()
+            } else {
+                None
+            };
+            (true, unused)
+        };
+        drop_viewer_in_background(unused);
+        removed
     }
 
     fn jpeg_requester(&self, generation: u64) -> impl Fn(PeerId) + Send + 'static + use<> {
@@ -88,11 +153,17 @@ impl Screens {
     }
 
     fn forget(&self, id: PeerId) {
-        self.sinks.lock().unwrap().remove(&id);
-        self.frames.lock().unwrap().remove(&id);
-        if let Some(viewer) = self.jpeg.lock().unwrap().as_ref() {
-            viewer.forget(id);
-        }
+        let unused = {
+            let mut jpeg = self.jpeg.lock().unwrap();
+            let mut sinks = self.sinks.lock().unwrap();
+            sinks.remove(&id);
+            self.frames.lock().unwrap().remove(&id);
+            if let Some(viewer) = jpeg.as_ref() {
+                viewer.forget(id);
+            }
+            if !sinks.values().any(|(_, s)| matches!(s, Sink::Jpeg)) { jpeg.take() } else { None }
+        };
+        drop_viewer_in_background(unused);
     }
 
     fn clear(&self) {
@@ -115,12 +186,42 @@ impl Screens {
             self.frames.lock().unwrap().clear();
             jpeg.take()
         };
-        drop(decoder);
+        drop_viewer_in_background(decoder);
+    }
+
+    fn push_jpeg_if_subscribed(
+        &self,
+        generation: u64,
+        from: PeerId,
+        header: VideoHeader,
+        data: Vec<u8>,
+        start: impl FnOnce() -> Option<Viewer>,
+    ) -> bool {
+        let mut jpeg = self.jpeg.lock().unwrap();
+        if self.generation() != generation {
+            return false;
+        }
+        // Перепроверяем подписку под замком jpeg (порядок jpeg -> sinks), чтобы
+        // не поднять осиротевший поток декодера после отписки или смены на Direct.
+        let subscribed = matches!(self.sinks.lock().unwrap().get(&from), Some((_, Sink::Jpeg)));
+        if !subscribed {
+            return false;
+        }
+        if jpeg.is_none() {
+            *jpeg = start();
+        }
+        if let Some(viewer) = jpeg.as_ref() {
+            // Не успевает — кадр выброшен; декодер заметит пропуск и попросит
+            // опорный кадр.
+            viewer.push(from, header, data);
+            return true;
+        }
+        false
     }
 
     fn save_jpeg(&self, generation: u64, id: PeerId, jpeg: Vec<u8>) -> bool {
         let sinks = self.sinks.lock().unwrap();
-        if self.generation() != generation || !matches!(sinks.get(&id), Some(Sink::Jpeg)) {
+        if self.generation() != generation || !matches!(sinks.get(&id), Some((_, Sink::Jpeg))) {
             return false;
         }
         self.frames.lock().unwrap().insert(id, Arc::new(jpeg));
@@ -146,42 +247,55 @@ pub fn peer_of_window(label: &str) -> Option<PeerId> {
 
 /// Пришёл кадр экрана, который мы смотрим.
 pub fn on_packet(app: &AppHandle, from: PeerId, header: VideoHeader, data: Vec<u8>) {
+    #[cfg(desktop)]
+    if app.state::<AppState>().is_window_hidden(&window_label(from)) {
+        return;
+    }
+    #[cfg(mobile)]
+    if app.state::<AppState>().main_hidden.load(Ordering::Relaxed) {
+        return;
+    }
+    let call_generation = app.state::<AppState>().generation.load(Ordering::SeqCst);
     let screens = app.state::<Screens>();
     let (direct, generation) = {
         let sinks = screens.sinks.lock().unwrap();
         let channel = match sinks.get(&from) {
-            Some(Sink::Direct(channel)) => Some(channel.clone()),
-            Some(Sink::Jpeg) => None,
+            Some((tok, Sink::Direct(channel))) => Some((*tok, channel.clone())),
+            Some((_, Sink::Jpeg)) => None,
             // Окно ещё не открылось — подписавшись, оно само попросит опорный кадр.
             None => return,
         };
         (channel, screens.generation())
     };
-    if let Some(channel) = direct {
+    if let Some((tok, channel)) = direct {
         let mut packet = Vec::with_capacity(VideoHeader::LEN + data.len());
         header.encode(&mut packet);
         packet.extend_from_slice(&data);
-        let _ = channel.send(InvokeResponseBody::Raw(packet));
+        if channel.send(InvokeResponseBody::Raw(packet)).is_err() && screens.unsubscribe(from, tok)
+        {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let state = app.state::<AppState>();
+                let call = state.call.lock().await;
+                let screens = app.state::<Screens>();
+                if state.generation.load(Ordering::SeqCst) == call_generation
+                    && screens.generation() == generation
+                    && !screens.has_sink(from)
+                    && let Some(call) = call.as_ref()
+                {
+                    call.watch(from, false);
+                }
+            });
+        }
         return;
     }
-    let mut jpeg = screens.jpeg.lock().unwrap();
-    if screens.generation() != generation {
-        return;
-    }
-    if jpeg.is_none() {
-        let frames_app = app.clone();
-        *jpeg = Viewer::start(
-            move |frame| on_frame(&frames_app, generation, frame),
-            screens.jpeg_requester(generation),
-        )
-        .map_err(|e| eprintln!("{e:#}"))
-        .ok();
-    }
-    if let Some(viewer) = jpeg.as_ref() {
-        // Не успевает — кадр выброшен; декодер заметит пропуск и попросит
-        // опорный кадр.
-        viewer.push(from, header, data);
-    }
+    let frames_app = app.clone();
+    screens.push_jpeg_if_subscribed(generation, from, header, data, move || {
+        let requester = frames_app.state::<Screens>().jpeg_requester(generation);
+        Viewer::start(move |frame| on_frame(&frames_app, generation, frame), requester)
+            .map_err(|e| eprintln!("{e:#}"))
+            .ok()
+    });
 }
 
 #[derive(Serialize, Clone)]
@@ -194,16 +308,24 @@ struct FrameReady {
 
 /// Готов JPEG-кадр: запоминаем и сообщаем его окну.
 fn on_frame(app: &AppHandle, generation: u64, frame: ViewerFrame) {
+    #[cfg(desktop)]
+    let target = window_label(frame.from);
+    #[cfg(desktop)]
+    if app.state::<AppState>().is_window_hidden(&target) {
+        return;
+    }
+    #[cfg(mobile)]
+    let target = "main";
+    #[cfg(mobile)]
+    if app.state::<AppState>().main_hidden.load(Ordering::Relaxed) {
+        return;
+    }
     let screens = app.state::<Screens>();
     if !screens.save_jpeg(generation, frame.from, frame.jpeg) {
         return;
     }
     let n = screens.counter.fetch_add(1, Ordering::Relaxed) + 1;
     let event = FrameReady { id: frame.from, n, width: frame.width, height: frame.height };
-    #[cfg(desktop)]
-    let target = window_label(frame.from);
-    #[cfg(mobile)]
-    let target = "main";
     let _ = app.emit_to(target, "screen-frame", event);
 }
 
@@ -214,13 +336,17 @@ pub fn subscribe_screen(
     app: AppHandle,
     id: PeerId,
     direct: bool,
+    token: Option<u64>,
     channel: Channel<InvokeResponseBody>,
-) {
+) -> u64 {
     let screens = app.state::<Screens>();
+    let token = token.unwrap_or_else(|| screens.allocate_token());
     let sink = if direct { Sink::Direct(channel) } else { Sink::Jpeg };
-    screens.sinks.lock().unwrap().insert(id, sink);
-    // Декодеру нужно начать с опорного кадра.
-    screens.request_keyframe(id);
+    if screens.subscribe(id, sink, token) {
+        // Декодеру нужно начать с опорного кадра.
+        screens.request_keyframe(id);
+    }
+    token
 }
 
 /// Окно просмотра потеряло кадр — нужен опорный.
@@ -260,7 +386,7 @@ pub fn protocol(app: &AppHandle, request: Request<Vec<u8>>) -> Response<Vec<u8>>
         Some(jpeg) => Response::builder()
             .header("Content-Type", "image/jpeg")
             .header("Cache-Control", "no-store")
-            .body(jpeg.as_ref().clone())
+            .body(Arc::try_unwrap(jpeg).unwrap_or_else(|a| (*a).clone()))
             .unwrap_or_default(),
         None => {
             Response::builder().status(StatusCode::NOT_FOUND).body(Vec::new()).unwrap_or_default()
@@ -296,16 +422,22 @@ pub async fn start_share(
     max_height: u32,
     fps: u32,
 ) -> CmdResult<()> {
-    let call = state.call.lock().await;
-    let call = call.as_ref().ok_or("нет связи с комнатой")?;
+    let media = {
+        let call = state.call.lock().await;
+        call.as_ref().ok_or("нет связи с комнатой")?.media()
+    };
     let settings = ShareSettings { max_height, fps: fps.clamp(5, 60) };
-    call.start_share(&source, settings).map_err(|e| format!("не удалось начать показ: {e:#}"))
+    tauri::async_runtime::spawn_blocking(move || media.start_share(&source, settings))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("не удалось начать показ: {e:#}"))
 }
 
 #[tauri::command]
 pub async fn stop_share(state: State<'_, AppState>) -> CmdResult<()> {
-    if let Some(call) = state.call.lock().await.as_ref() {
-        call.stop_share();
+    let media = state.call.lock().await.as_ref().map(vwf_client::call::Call::media);
+    if let Some(media) = media {
+        let _ = tauri::async_runtime::spawn_blocking(move || media.stop_share()).await;
     }
     Ok(())
 }
@@ -338,18 +470,24 @@ async fn open_viewer_window(
 
 /// Просмотр закрыт (на телефоне — слой в главном окне): кадры больше не нужны.
 #[tauri::command]
-pub async fn stop_watching(app: AppHandle, id: PeerId) {
-    stop(&app, id, None).await;
+pub async fn stop_watching(app: AppHandle, id: PeerId, token: Option<u64>) {
+    stop(&app, id, None, token).await;
 }
 
-async fn stop(app: &AppHandle, id: PeerId, generation: Option<u64>) {
+async fn stop(app: &AppHandle, id: PeerId, generation: Option<u64>, token: Option<u64>) {
     let state = app.state::<AppState>();
     let call = state.call.lock().await;
     let screens = app.state::<Screens>();
     if generation.is_some_and(|generation| generation != screens.generation()) {
         return;
     }
-    screens.forget(id);
+    if let Some(token) = token {
+        if !screens.unsubscribe(id, token) {
+            return;
+        }
+    } else {
+        screens.forget(id);
+    }
     if let Some(call) = call.as_ref() {
         call.watch(id, false);
     }
@@ -391,7 +529,7 @@ async fn open_viewer_window(
                 if matches!(event, tauri::WindowEvent::Destroyed) {
                     let app = close_app.clone();
                     tauri::async_runtime::spawn(async move {
-                        stop(&app, id, Some(screen_generation)).await;
+                        stop(&app, id, Some(screen_generation), None).await;
                     });
                 }
             });
@@ -476,13 +614,51 @@ mod tests {
     #[test]
     fn clear_removes_subscriptions_and_rejects_old_jpeg() {
         let screens = Screens::default();
-        screens.sinks.lock().unwrap().insert(1, Sink::Jpeg);
+        assert!(screens.subscribe(1, Sink::Jpeg, 1));
         assert!(screens.save_jpeg(0, 1, vec![1]));
         screens.clear();
         assert!(screens.sinks.lock().unwrap().is_empty());
         assert!(screens.frames.lock().unwrap().is_empty());
-        screens.sinks.lock().unwrap().insert(1, Sink::Jpeg);
+        assert!(screens.subscribe(1, Sink::Jpeg, 2));
         assert!(!screens.save_jpeg(0, 1, vec![2]));
         assert!(screens.frames.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stale_viewer_token_cannot_close_reopened_viewer() {
+        let screens = Screens::default();
+        assert!(screens.subscribe(5, Sink::Jpeg, 1));
+        assert!(screens.subscribe(5, Sink::Jpeg, 2));
+        assert!(!screens.subscribe(5, Sink::Jpeg, 1));
+        assert!(!screens.unsubscribe(5, 1));
+        assert!(screens.has_sink(5));
+        assert!(screens.unsubscribe(5, 2));
+        assert!(!screens.has_sink(5));
+    }
+
+    #[test]
+    fn jpeg_push_does_not_start_decoder_without_jpeg_sink() {
+        let screens = Screens::default();
+        let header = VideoHeader {
+            frame: 1,
+            keyframe: true,
+            width: 16,
+            height: 16,
+            kind: vwf_proto::VideoKind::Screen,
+            layer: 0,
+        };
+        let mut started = false;
+        assert!(!screens.push_jpeg_if_subscribed(0, 5, header, vec![], || {
+            started = true;
+            None
+        }));
+        assert!(!started);
+
+        assert!(screens.subscribe(5, Sink::Direct(Channel::new(|_| Ok(()))), 1));
+        assert!(!screens.push_jpeg_if_subscribed(0, 5, header, vec![], || {
+            started = true;
+            None
+        }));
+        assert!(!started);
     }
 }

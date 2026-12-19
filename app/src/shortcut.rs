@@ -49,7 +49,22 @@ fn registry_exe() -> Option<PathBuf> {
     }
     let len = (size as usize / 2).saturating_sub(1).min(buf.len());
     let text = String::from_utf16_lossy(&buf[..len]);
-    let path = text.trim().trim_matches('"');
+    parse_display_icon(&text)
+}
+
+fn parse_display_icon(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    let path = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next()?
+    } else if let Some((head, tail)) = trimmed.rsplit_once(',')
+        && !tail.trim().is_empty()
+        && tail.trim().trim_start_matches('-').chars().all(|c| c.is_ascii_digit())
+    {
+        head
+    } else {
+        trimmed
+    };
+    let path = path.trim();
     (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
@@ -67,13 +82,13 @@ pub fn ensure_start_menu_shortcut() {
     if cfg!(debug_assertions) {
         return;
     }
-    let (Ok(current), Some(installed)) = (std::env::current_exe(), installed_exe()) else {
-        return;
-    };
-    if !same_file(&current, &installed) {
-        return;
-    }
-    std::thread::spawn(move || {
+    std::thread::spawn(|| {
+        let (Ok(current), Some(installed)) = (std::env::current_exe(), installed_exe()) else {
+            return;
+        };
+        if !same_file(&current, &installed) {
+            return;
+        }
         if let Err(e) = create_shortcut(&installed) {
             eprintln!("ярлык в «Пуске» не создан: {e}");
         }
@@ -81,8 +96,9 @@ pub fn ensure_start_menu_shortcut() {
 }
 
 fn create_shortcut(exe: &Path) -> windows::core::Result<()> {
-    // SAFETY: COM запускается в этом (отдельном) потоке и там же закрывается;
-    // строка из SHGetKnownFolderPath освобождается сразу после копирования.
+    // SAFETY: COM запускается в этом (отдельном) потоке и там же закрывается
+    // (только если CoInitializeEx вернул успех); строка из SHGetKnownFolderPath
+    // освобождается сразу после копирования.
     unsafe {
         let folder = SHGetKnownFolderPath(&FOLDERID_Programs, KF_FLAG_DEFAULT, None)?;
         let programs = PathBuf::from(folder.to_string().unwrap_or_default());
@@ -91,17 +107,46 @@ fn create_shortcut(exe: &Path) -> windows::core::Result<()> {
         if programs.as_os_str().is_empty() || lnk.exists() {
             return Ok(());
         }
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let result = (|| {
-            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-            link.SetPath(&HSTRING::from(exe.as_os_str()))?;
-            if let Some(dir) = exe.parent() {
-                link.SetWorkingDirectory(&HSTRING::from(dir.as_os_str()))?;
-            }
-            link.SetDescription(w!("Голосовой чат для своих"))?;
-            link.cast::<IPersistFile>()?.Save(&HSTRING::from(lnk.as_os_str()), true)
-        })();
-        CoUninitialize();
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let initialized = hr.is_ok();
+        let result = if initialized {
+            (|| {
+                let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+                link.SetPath(&HSTRING::from(exe.as_os_str()))?;
+                if let Some(dir) = exe.parent() {
+                    link.SetWorkingDirectory(&HSTRING::from(dir.as_os_str()))?;
+                }
+                link.SetDescription(w!("Голосовой чат для своих"))?;
+                link.cast::<IPersistFile>()?.Save(&HSTRING::from(lnk.as_os_str()), true)
+            })()
+        } else {
+            Err(windows::core::Error::from(hr))
+        };
+        if initialized {
+            CoUninitialize();
+        }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_display_icon;
+    use std::path::PathBuf;
+
+    #[test]
+    fn parse_display_icon_strips_quotes_and_index() {
+        assert_eq!(
+            parse_display_icon(r#""C:\Program Files\Поигрулькины\poigrulkiny.exe",0"#),
+            Some(PathBuf::from(r"C:\Program Files\Поигрулькины\poigrulkiny.exe"))
+        );
+        assert_eq!(
+            parse_display_icon(r"C:\App\poigrulkiny.exe,0"),
+            Some(PathBuf::from(r"C:\App\poigrulkiny.exe"))
+        );
+        assert_eq!(
+            parse_display_icon(r"C:\Dir,1\poigrulkiny.exe"),
+            Some(PathBuf::from(r"C:\Dir,1\poigrulkiny.exe"))
+        );
     }
 }

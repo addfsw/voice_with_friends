@@ -21,12 +21,16 @@
 #-renamesourcefileattribute SourceFile
 # Поигрулькины: методы MainActivity.AndroidBridge вызывает интерфейс
 # (window.PoigrulkinyAndroid) — оптимизатор не должен их удалять.
+-keepattributes InnerClasses
+-keep public class io.github.addfsw.poigrulkiny.MainActivity$AndroidBridge {
+    @android.webkit.JavascriptInterface public <methods>;
+}
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;
 }
 
-# JNI-методы (CameraCapture.nativeCameraFrame, PresenceService.nativeInspectEnvelope)
-# должны сохранять имена классов и методов в релизной сборке с R8.
--keepclasseswithmembernames,includedescriptorclasses class * {
+# JNI-методы (CameraCapture.nativeCameraFrame, PresenceService.nativeInspectEnvelope,
+# PresenceService.nativeDeclineChannelCall) должны сохранять классы и методы в R8.
+-keepclasseswithmembers,includedescriptorclasses class * {
     native <methods>;
 }

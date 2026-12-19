@@ -19,13 +19,29 @@ use base64::Engine;
 const WAIT_PID: &str = "VWF_WAIT_PID";
 
 const MAX_UPDATE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_INITIAL_CAPACITY: usize = 8 * 1024 * 1024;
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+fn check_content_length(actual: u64, expected: Option<u64>) -> anyhow::Result<()> {
+    if let Some(expected) = expected {
+        anyhow::ensure!(
+            actual == expected,
+            "файл обновления скачался не полностью ({actual} из {expected} байт)"
+        );
+    }
+    Ok(())
+}
 
 /// Скачивает файл, сообщая ход: `(скачано, всего)`.
 pub async fn download(
     url: &str,
+    custom_source: bool,
     mut progress: impl FnMut(u64, Option<u64>),
 ) -> anyhow::Result<Vec<u8>> {
-    let mut response = vwf_nat::http_client()?
+    if !custom_source && !url.starts_with("https://") {
+        bail!("ссылка на обновление должна использовать HTTPS");
+    }
+    let mut response = crate::update::http_client(custom_source)?
         .get(url)
         .timeout(Duration::from_secs(600))
         .send()
@@ -37,7 +53,9 @@ pub async fn download(
         total.is_none_or(|n| n <= MAX_UPDATE_BYTES as u64),
         "файл обновления слишком большой"
     );
-    let mut data = Vec::with_capacity(total.unwrap_or(0) as usize);
+    let mut data = Vec::with_capacity(total.unwrap_or(0).min(MAX_INITIAL_CAPACITY as u64) as usize);
+    let mut last_emit: Option<std::time::Instant> = None;
+    let mut last_pct: Option<u64> = None;
     while let Some(chunk) = response.chunk().await.context("скачивание прервалось")?
     {
         anyhow::ensure!(
@@ -45,8 +63,18 @@ pub async fn download(
             "файл обновления слишком большой"
         );
         data.extend_from_slice(&chunk);
-        progress(data.len() as u64, total);
+        let downloaded = data.len() as u64;
+        let pct = total.filter(|&t| t > 0).map(|t| downloaded.saturating_mul(100) / t);
+        let finished = total.is_some_and(|t| downloaded >= t);
+        let percent_changed = pct.is_some() && pct != last_pct;
+        if finished || percent_changed || last_emit.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL)
+        {
+            last_emit = Some(std::time::Instant::now());
+            last_pct = pct;
+            progress(downloaded, total);
+        }
     }
+    check_content_length(data.len() as u64, total)?;
     Ok(data)
 }
 
@@ -74,26 +102,27 @@ pub fn replace_self(data: &[u8]) -> anyhow::Result<()> {
     let current = std::env::current_exe().context("не знаю, где лежит программа")?;
     // Новый файл — рядом со старым: та же папка, тот же диск, права те же.
     let dir = current.parent().map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    let staged = dir.join(format!(".poigrulkiny-update-{}.exe", std::process::id()));
-    std::fs::write(&staged, data).with_context(|| {
+    let mut staged = tempfile::NamedTempFile::new_in(&dir).with_context(|| {
         format!(
             "нет прав записать в папку {} — переложите программу туда, где можно",
             dir.display()
         )
     })?;
-    let result =
-        self_replace::self_replace(&staged).context("не удалось заменить программу новой версией");
-    let _ = std::fs::remove_file(&staged);
+    std::io::Write::write_all(&mut staged, data).context("не удалось записать файл обновления")?;
+    staged.as_file().sync_all().context("не удалось сохранить файл обновления")?;
+    let staged_path = staged.into_temp_path();
+    let result = self_replace::self_replace(&staged_path)
+        .context("не удалось заменить программу новой версией");
+    let _ = staged_path.close();
     result
 }
 
 /// Запускает программу заново (уже новый exe) и выходит.
-pub fn restart() -> ! {
-    if let Ok(exe) = std::env::current_exe() {
-        let mut command = std::process::Command::new(exe);
-        command.args(std::env::args_os().skip(1)).env(WAIT_PID, std::process::id().to_string());
-        let _ = command.spawn();
-    }
+pub fn restart() -> anyhow::Result<()> {
+    let exe = std::env::current_exe().context("не знаю, где лежит программа")?;
+    let mut command = std::process::Command::new(exe);
+    command.args(std::env::args_os().skip(1)).env(WAIT_PID, std::process::id().to_string());
+    command.spawn().context("не удалось запустить обновлённую программу")?;
     std::process::exit(0);
 }
 
@@ -143,5 +172,12 @@ mod tests {
         let mut changed = DATA.to_vec();
         changed[0] ^= 1;
         assert!(verify(&changed, SIGNATURE, &pubkey()).is_err());
+    }
+
+    #[test]
+    fn verify_rejects_truncated_length() {
+        assert!(super::check_content_length(50, Some(100)).is_err());
+        assert!(super::check_content_length(100, Some(100)).is_ok());
+        assert!(super::check_content_length(50, None).is_ok());
     }
 }

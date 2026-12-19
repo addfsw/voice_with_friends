@@ -4,6 +4,8 @@
 //! затуханием. Их подмешивает микшер, поэтому они звучат в том же устройстве
 //! вывода, что и голоса.
 
+use std::sync::OnceLock;
+
 use vwf_proto::SAMPLE_RATE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,8 +49,30 @@ impl Cue {
         }
     }
 
-    /// Сам звук: моно, 48 кГц.
-    pub fn render(self) -> Vec<f32> {
+    /// Сам звук: моно, 48 кГц (кэшируется после первого синтеза).
+    pub fn render(self) -> &'static [f32] {
+        static CONNECTED: OnceLock<Vec<f32>> = OnceLock::new();
+        static PEER_JOINED: OnceLock<Vec<f32>> = OnceLock::new();
+        static PEER_LEFT: OnceLock<Vec<f32>> = OnceLock::new();
+        static MUTED: OnceLock<Vec<f32>> = OnceLock::new();
+        static UNMUTED: OnceLock<Vec<f32>> = OnceLock::new();
+        static DEAFENED: OnceLock<Vec<f32>> = OnceLock::new();
+        static UNDEAFENED: OnceLock<Vec<f32>> = OnceLock::new();
+        static MESSAGE: OnceLock<Vec<f32>> = OnceLock::new();
+        let slot = match self {
+            Cue::Connected => &CONNECTED,
+            Cue::PeerJoined => &PEER_JOINED,
+            Cue::PeerLeft => &PEER_LEFT,
+            Cue::Muted => &MUTED,
+            Cue::Unmuted => &UNMUTED,
+            Cue::Deafened => &DEAFENED,
+            Cue::Undeafened => &UNDEAFENED,
+            Cue::Message => &MESSAGE,
+        };
+        slot.get_or_init(|| self.synthesize())
+    }
+
+    fn synthesize(self) -> Vec<f32> {
         let rate = SAMPLE_RATE as f32;
         let attack = (rate * 0.005) as usize; // 5 мс
         let mut out = Vec::new();

@@ -19,6 +19,7 @@ pub mod android;
 #[cfg(windows)]
 mod windows;
 
+use std::sync::Arc;
 use std::time::Instant;
 
 pub use frame::I420;
@@ -75,6 +76,12 @@ pub struct CameraInfo {
 pub trait CameraSource {
     /// Ждёт следующий кадр не дольше `deadline`. `None` — кадр не успел прийти.
     fn frame(&mut self, deadline: Instant) -> anyhow::Result<Option<I420>>;
+
+    /// Потокобезопасный сигнал пробуждения: [`CameraSharer`] вызывает его при
+    /// остановке, чтобы поток камеры не ждал истечения `deadline`.
+    fn waker(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        None
+    }
 }
 
 /// Проверочная камера включена (`VWF_FAKE_CAMERA=1`): на компьютере без

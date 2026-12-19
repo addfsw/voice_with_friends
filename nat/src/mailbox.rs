@@ -28,6 +28,20 @@ pub const DEFAULT_URL: &str = "https://ntfy.sh";
 /// ntfy.sh присылает keep-alive раз в 45 секунд; если дольше тишина —
 /// соединение умерло, переподключаемся.
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(90);
+const HEALTHY_MIN_LIFETIME: Duration = Duration::from_secs(5);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Вычисляет `(пауза, следующий backoff)` по времени жизни потока **до** сна,
+/// чтобы сам сон не превращал короткий обрыв в «здоровое» соединение.
+fn reconnect_backoff(current: Duration, healthy: bool, lived: Duration) -> (Duration, Duration) {
+    let was_healthy = healthy && lived >= HEALTHY_MIN_LIFETIME;
+    if was_healthy {
+        let base = Duration::from_secs(1);
+        (base, base)
+    } else {
+        (current, (current * 2).min(MAX_BACKOFF))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MailboxEvent {
@@ -77,6 +91,16 @@ impl Mailbox {
 
     pub fn is_loopback_only(&self) -> bool {
         matches!(self, Self::Memory { loopback_only: true, .. })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn memory_receiver_count(&self, topic: &str) -> usize {
+        match self {
+            Mailbox::Memory { topics, .. } => {
+                topics.lock().unwrap().get(topic).map_or(0, |t| t.tx.receiver_count())
+            }
+            Mailbox::Ntfy { .. } => 0,
+        }
     }
 
     pub async fn publish(&self, topic: &str, text: &str) -> anyhow::Result<()> {
@@ -245,7 +269,8 @@ async fn ntfy_subscription(
                 continue;
             }
         };
-        backoff = Duration::from_secs(1);
+        let connected_at = Instant::now();
+        let mut healthy = false;
 
         let mut pending = Vec::new();
         let mut discard = false;
@@ -278,8 +303,12 @@ async fn ntfy_subscription(
                 pending.clear();
                 let Ok(line) = line else { continue };
                 let event = match line.event.as_str() {
-                    "open" => MailboxEvent::Open,
+                    "open" => {
+                        healthy = true;
+                        MailboxEvent::Open
+                    }
                     "message" => {
+                        healthy = true;
                         if line.id.is_some() {
                             last_id.clone_from(&line.id);
                         }
@@ -292,5 +321,87 @@ async fn ntfy_subscription(
                 }
             }
         }
+        let (sleep_for, next_backoff) = reconnect_backoff(backoff, healthy, connected_at.elapsed());
+        tokio::select! {
+            () = tx.closed() => return,
+            () = tokio::time::sleep(sleep_for) => {}
+        }
+        backoff = next_backoff;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn ntfy_200_eof_applies_backoff() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+                let _ = stream.flush().await;
+            }
+        });
+
+        let mailbox =
+            Mailbox::Ntfy { client: crate::http_client().unwrap(), base: format!("http://{addr}") };
+        let sub = mailbox.subscribe("test-topic");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        drop(sub);
+        server.abort();
+
+        let count = hits.load(Ordering::SeqCst);
+        assert!((1..=2).contains(&count), "ожидалось 1..=2 запросов за 400 мс, получено {count}");
+    }
+
+    #[test]
+    fn open_early_eof_backoff_progression() {
+        let mut backoff = Duration::from_secs(1);
+        let mut sleeps = Vec::new();
+        for _ in 0..7 {
+            let (sleep_for, next) = reconnect_backoff(backoff, true, Duration::from_millis(10));
+            sleeps.push(sleep_for);
+            backoff = next;
+        }
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+                Duration::from_secs(8),
+                Duration::from_secs(16),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+            ]
+        );
+
+        // Обрыв на 4.2 с (меньше 5 с) должен удваивать backoff, даже если сон перевалит за 5 с.
+        let (sleep_for, next) =
+            reconnect_backoff(Duration::from_secs(1), true, Duration::from_millis(4200));
+        assert_eq!(sleep_for, Duration::from_secs(1));
+        assert_eq!(next, Duration::from_secs(2));
+
+        // Поток без open/message не считается здоровым даже спустя 6 с.
+        let (sleep_for, next) =
+            reconnect_backoff(Duration::from_secs(4), false, Duration::from_secs(6));
+        assert_eq!(sleep_for, Duration::from_secs(4));
+        assert_eq!(next, Duration::from_secs(8));
+
+        // Здоровый поток, проживший не менее 5 с, сбрасывает backoff в 1 с.
+        let (sleep_for, next) =
+            reconnect_backoff(Duration::from_secs(16), true, Duration::from_secs(5));
+        assert_eq!(sleep_for, Duration::from_secs(1));
+        assert_eq!(next, Duration::from_secs(1));
     }
 }

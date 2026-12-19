@@ -138,6 +138,32 @@ impl ChannelSecret {
 
     /// Шифрует конверт канала в компактную строку `v1.<base64url>` для `ntfy.sh`.
     pub fn seal(&self, envelope: &ChannelEnvelope) -> anyhow::Result<String> {
+        ChannelCipher::new(self).seal(envelope)
+    }
+
+    /// Проверяет подлинность, расшифровывает и разбирает конверт канала.
+    pub fn open(&self, wire: &str) -> anyhow::Result<ChannelEnvelope> {
+        ChannelCipher::new(self).open(wire)
+    }
+}
+
+/// Кэшированные тема и AEAD-ключ канала для серии операций шифрования/расшифровки.
+pub struct ChannelCipher {
+    topic: String,
+    key: aead::LessSafeKey,
+}
+
+impl ChannelCipher {
+    pub fn new(secret: &ChannelSecret) -> Self {
+        Self { topic: secret.topic(), key: secret.aead_key() }
+    }
+
+    pub fn topic(&self) -> &str {
+        &self.topic
+    }
+
+    /// Шифрует конверт канала в компактную строку `v1.<base64url>` без лишних копий.
+    pub fn seal(&self, envelope: &ChannelEnvelope) -> anyhow::Result<String> {
         anyhow::ensure!(
             envelope.v == ENVELOPE_VERSION,
             "неподдерживаемая версия конверта канала: {}",
@@ -150,25 +176,21 @@ impl ChannelSecret {
             );
         }
 
-        let plaintext = serde_json::to_vec(envelope)?;
         let nonce_bytes = crate::random_bytes::<NONCE_BYTES>();
-        let topic = self.topic();
-        let aad = aead::Aad::from(topic.as_bytes());
-        let key = self.aead_key();
-
-        let mut buf =
-            Vec::with_capacity(NONCE_BYTES + plaintext.len() + aead::CHACHA20_POLY1305.tag_len());
+        let tag_len = aead::CHACHA20_POLY1305.tag_len();
+        let mut buf = Vec::with_capacity(NONCE_BYTES + 256 + tag_len);
         buf.extend_from_slice(&nonce_bytes);
-        buf.extend_from_slice(&plaintext);
+        serde_json::to_writer(&mut buf, envelope)?;
 
-        let mut cipher = buf.split_off(NONCE_BYTES);
-        key.seal_in_place_append_tag(
-            aead::Nonce::assume_unique_for_key(nonce_bytes),
-            aad,
-            &mut cipher,
-        )
-        .map_err(|_| anyhow::anyhow!("не удалось зашифровать сообщение канала"))?;
-        buf.extend_from_slice(&cipher);
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(
+                aead::Nonce::assume_unique_for_key(nonce_bytes),
+                aead::Aad::from(self.topic.as_bytes()),
+                &mut buf[NONCE_BYTES..],
+            )
+            .map_err(|_| anyhow::anyhow!("не удалось зашифровать сообщение канала"))?;
+        buf.extend_from_slice(tag.as_ref());
 
         let wire = format!("{WIRE_PREFIX}{}", URL_SAFE_NO_PAD.encode(&buf));
         anyhow::ensure!(
@@ -196,14 +218,11 @@ impl ChannelSecret {
 
         let nonce_bytes: [u8; NONCE_BYTES] =
             raw[..NONCE_BYTES].try_into().expect("длина nonce проверена");
-        let topic = self.topic();
-        let aad = aead::Aad::from(topic.as_bytes());
-        let key = self.aead_key();
-
-        let plaintext = key
+        let plaintext = self
+            .key
             .open_in_place(
                 aead::Nonce::assume_unique_for_key(nonce_bytes),
-                aad,
+                aead::Aad::from(self.topic.as_bytes()),
                 &mut raw[NONCE_BYTES..],
             )
             .map_err(|_| anyhow::anyhow!("не удалось расшифровать сообщение канала"))?;
@@ -310,16 +329,39 @@ pub enum ChannelPayload {
     },
 }
 
+/// Максимум байт JSON для `SyncBatch`, чтобы с `nonce` (12), тегом (16),
+/// base64url и префиксом `v1.` длина гарантированно не превысила `MAX_WIRE_BYTES`.
+const MAX_SYNC_JSON_BYTES: usize = 2819;
+const MAX_JS_ID: u64 = (1u64 << 53) - 1;
+
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_len<T: Serialize>(value: &T) -> anyhow::Result<usize> {
+    let mut writer = CountingWriter(0);
+    serde_json::to_writer(&mut writer, value)?;
+    Ok(writer.0)
+}
+
 /// Разбивает список сообщений `messages` на минимальное число конвертов `SyncBatch`,
 /// каждый из которых гарантированно проходит `secret.seal(...) <= MAX_WIRE_BYTES`.
 pub fn pack_sync_batches(
-    secret: &ChannelSecret,
+    _secret: &ChannelSecret,
     template: &ChannelEnvelope,
     messages: &[SyncMessage],
 ) -> anyhow::Result<Vec<ChannelEnvelope>> {
     let mut batches = Vec::new();
     let mut current = Vec::new();
-
     let make_envelope = |msgs: Vec<SyncMessage>| ChannelEnvelope {
         v: ENVELOPE_VERSION,
         id: random_js_id(),
@@ -331,20 +373,36 @@ pub fn pack_sync_batches(
         payload: ChannelPayload::SyncBatch { messages: msgs },
     };
 
+    // Считаем размер по наихудшему 16-значному `id`, чтобы случайный `id` никогда
+    // не вывел зашифрованную строку за `MAX_WIRE_BYTES`.
+    let base_len = json_len(&ChannelEnvelope {
+        v: ENVELOPE_VERSION,
+        id: MAX_JS_ID,
+        sender_id: template.sender_id.clone(),
+        device_id: template.device_id.clone(),
+        sender_name: template.sender_name.clone(),
+        device_label: template.device_label.clone(),
+        time_ms: template.time_ms,
+        payload: ChannelPayload::SyncBatch { messages: Vec::new() },
+    })?;
+    let mut current_len = base_len;
+
     for msg in messages {
-        current.push(msg.clone());
-        let candidate = make_envelope(current.clone());
-        if secret.seal(&candidate).is_ok() {
+        let msg_len = json_len(msg)?;
+        let sep = usize::from(!current.is_empty());
+        if current_len + sep + msg_len <= MAX_SYNC_JSON_BYTES {
+            current.push(msg.clone());
+            current_len += sep + msg_len;
             continue;
         }
-        current.pop();
         if !current.is_empty() {
             batches.push(make_envelope(std::mem::take(&mut current)));
+            current_len = base_len;
         }
-        // Проверяем сообщение поодиночке: если оно само по себе превышает лимит, пропускаем его.
-        let single = make_envelope(vec![msg.clone()]);
-        if secret.seal(&single).is_ok() {
+        // Если сообщение само по себе превышает лимит, пропускаем его.
+        if base_len + msg_len <= MAX_SYNC_JSON_BYTES {
             current.push(msg.clone());
+            current_len = base_len + msg_len;
         }
     }
 
@@ -367,7 +425,7 @@ pub struct ChannelInvite {
     pub secret: ChannelSecret,
     #[serde(default)]
     pub simple: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub group: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub inviter: String,
@@ -376,7 +434,9 @@ pub struct ChannelInvite {
 impl ChannelInvite {
     /// Кодирует приглашение в строку `poich-<base64url>`.
     pub fn encode(&self) -> String {
-        let json = serde_json::to_vec(self).expect("сериализация приглашения не падает");
+        let mut normalized = self.clone();
+        normalized.group = false;
+        let json = serde_json::to_vec(&normalized).expect("сериализация приглашения не падает");
         format!("{CHANNEL_INVITE_PREFIX}{}", URL_SAFE_NO_PAD.encode(json))
     }
 
@@ -387,8 +447,17 @@ impl ChannelInvite {
 
     /// Извлекает и проверяет приглашение из кода, диплинка или текста из мессенджера.
     pub fn decode(input: &str) -> anyhow::Result<Self> {
-        let token = extract_token(input, CHANNEL_INVITE_PREFIX)
-            .ok_or_else(|| anyhow::anyhow!("в тексте нет кода приглашения в канал"))?;
+        let mut last_err = None;
+        for token in extract_token(input, CHANNEL_INVITE_PREFIX) {
+            match Self::decode_token(token) {
+                Ok(invite) => return Ok(invite),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("в тексте нет кода приглашения в канал")))
+    }
+
+    fn decode_token(token: &str) -> anyhow::Result<Self> {
         let body = token
             .strip_prefix(CHANNEL_INVITE_PREFIX)
             .ok_or_else(|| anyhow::anyhow!("неверный формат приглашения в канал"))?;
@@ -403,23 +472,20 @@ impl ChannelInvite {
         );
         invite.name = clean_name(&invite.name)?;
         invite.inviter = clean_optional_name(&invite.inviter);
+        invite.group = false;
         Ok(invite)
     }
 
-    /// Название канала для принявшего приглашение: для личного 1-на-1 чата
-    /// подставляется имя пригласившего (например, «Иван» вместо «Мама»).
+    /// Название канала для принявшего приглашение: в 1-на-1 чатах всегда
+    /// предпочитается имя пригласившего (например, «Иван» вместо «Мама»).
     pub fn display_name_for_joiner(&self) -> String {
-        if !self.group && !self.inviter.is_empty() {
-            self.inviter.clone()
-        } else {
-            self.name.clone()
-        }
+        if !self.inviter.is_empty() { self.inviter.clone() } else { self.name.clone() }
     }
 }
 
 /// Проверяет, похоже ли содержимое текста или ссылки на приглашение в канал.
 pub fn looks_like_channel_invite(text: &str) -> bool {
-    extract_token(text, CHANNEL_INVITE_PREFIX).is_some()
+    extract_token(text, CHANNEL_INVITE_PREFIX).next().is_some()
 }
 
 /// Описание канала внутри переноса профиля на второе устройство.
@@ -427,7 +493,7 @@ pub fn looks_like_channel_invite(text: &str) -> bool {
 pub struct SyncedChannel {
     pub name: String,
     pub secret: ChannelSecret,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub group: bool,
 }
 
@@ -450,8 +516,17 @@ impl DeviceSyncInvite {
 
     /// Разбирает код переноса профиля на второе устройство.
     pub fn decode(input: &str) -> anyhow::Result<Self> {
-        let token = extract_token(input, DEVICE_SYNC_PREFIX)
-            .ok_or_else(|| anyhow::anyhow!("в тексте нет кода подключения устройства"))?;
+        let mut last_err = None;
+        for token in extract_token(input, DEVICE_SYNC_PREFIX) {
+            match Self::decode_token(token) {
+                Ok(invite) => return Ok(invite),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("в тексте нет кода подключения устройства")))
+    }
+
+    fn decode_token(token: &str) -> anyhow::Result<Self> {
         let body = token
             .strip_prefix(DEVICE_SYNC_PREFIX)
             .ok_or_else(|| anyhow::anyhow!("неверный формат кода устройства"))?;
@@ -476,7 +551,7 @@ impl DeviceSyncInvite {
 
 /// Проверяет, содержит ли текст код переноса профиля на второе устройство.
 pub fn looks_like_device_sync(text: &str) -> bool {
-    extract_token(text, DEVICE_SYNC_PREFIX).is_some()
+    extract_token(text, DEVICE_SYNC_PREFIX).next().is_some()
 }
 
 /// Событие подписки на зашифрованный канал.
@@ -492,8 +567,9 @@ pub async fn publish_envelope(
     secret: &ChannelSecret,
     envelope: &ChannelEnvelope,
 ) -> anyhow::Result<()> {
-    let wire = secret.seal(envelope)?;
-    mailbox.publish(&secret.topic(), &wire).await
+    let cipher = ChannelCipher::new(secret);
+    let wire = cipher.seal(envelope)?;
+    mailbox.publish(cipher.topic(), &wire).await
 }
 
 /// Читает недавние сообщения канала и возвращает все валидно расшифрованные конверты.
@@ -503,8 +579,9 @@ pub async fn recent_envelopes(
     secret: &ChannelSecret,
     window: Duration,
 ) -> anyhow::Result<Vec<ChannelEnvelope>> {
-    let messages = mailbox.recent(&secret.topic(), window).await?;
-    Ok(messages.into_iter().filter_map(|wire| secret.open(&wire).ok()).collect())
+    let cipher = ChannelCipher::new(secret);
+    let messages = mailbox.recent(cipher.topic(), window).await?;
+    Ok(messages.into_iter().filter_map(|wire| cipher.open(&wire).ok()).collect())
 }
 
 /// Подписывается на тему канала и выдаёт `Open` и расшифрованные конверты.
@@ -512,14 +589,21 @@ pub fn subscribe_channel(
     mailbox: &Mailbox,
     secret: &ChannelSecret,
 ) -> mpsc::UnboundedReceiver<ChannelEvent> {
-    let mut rx = mailbox.subscribe(&secret.topic());
-    let secret = secret.clone();
+    let cipher = ChannelCipher::new(secret);
+    let mut rx = mailbox.subscribe(cipher.topic());
     let (tx, out) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        while let Some(event) = rx.recv().await {
+        loop {
+            let event = tokio::select! {
+                () = tx.closed() => break,
+                event = rx.recv() => match event {
+                    Some(event) => event,
+                    None => break,
+                },
+            };
             let mapped = match event {
                 MailboxEvent::Open => ChannelEvent::Open,
-                MailboxEvent::Message(wire) => match secret.open(&wire) {
+                MailboxEvent::Message(wire) => match cipher.open(&wire) {
                     Ok(env) => ChannelEvent::Envelope(env),
                     Err(_) => continue,
                 },
@@ -534,7 +618,7 @@ pub fn subscribe_channel(
 
 fn random_js_id() -> u64 {
     loop {
-        let id = u64::from_le_bytes(crate::random_bytes()) & ((1u64 << 53) - 1);
+        let id = u64::from_le_bytes(crate::random_bytes()) & MAX_JS_ID;
         if id != 0 {
             return id;
         }
@@ -545,14 +629,15 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn extract_token<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
-    let start = input.find(prefix)?;
-    let rest = &input[start..];
-    let end = rest
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-        .unwrap_or(rest.len());
-    let token = &rest[..end];
-    (token.len() > prefix.len()).then_some(token)
+fn extract_token<'a>(input: &'a str, prefix: &'a str) -> impl Iterator<Item = &'a str> {
+    input.match_indices(prefix).filter_map(move |(start, _)| {
+        let rest = &input[start..];
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .unwrap_or(rest.len());
+        let token = &rest[..end];
+        (token.len() > prefix.len()).then_some(token)
+    })
 }
 
 fn clean_name(name: &str) -> anyhow::Result<String> {
@@ -688,12 +773,12 @@ mod tests {
         let from_wrapped = ChannelInvite::decode(&wrapped).unwrap();
         assert_eq!(from_wrapped.secret, invite.secret);
 
-        // В групповом чате отображается название группы, а не имя пригласившего.
+        // Старые групповые коды в 1-на-1 чатах тоже показывают имя пригласившего.
         let group_invite =
             ChannelInvite { group: true, name: "Семья".into(), ..invite.clone() };
         assert_eq!(
             ChannelInvite::decode(&group_invite.encode()).unwrap().display_name_for_joiner(),
-            "Семья"
+            "Иван"
         );
 
         assert!(ChannelInvite::decode("poich-broken").is_err());
@@ -796,5 +881,106 @@ mod tests {
 
         let recent = recent_envelopes(&mailbox, &secret, Duration::from_secs(60)).await.unwrap();
         assert_eq!(recent, vec![msg1, msg2]);
+    }
+
+    #[test]
+    fn pack_sync_batches_respects_wire_limit_at_boundary() {
+        let secret = ChannelSecret::generate();
+        let template = sample_envelope(ChannelPayload::SyncReq { since_ms: 0 });
+        let base_json = serde_json::to_vec(&ChannelEnvelope {
+            v: ENVELOPE_VERSION,
+            id: (1u64 << 53) - 1,
+            sender_id: template.sender_id.clone(),
+            device_id: template.device_id.clone(),
+            sender_name: template.sender_name.clone(),
+            device_label: template.device_label.clone(),
+            time_ms: template.time_ms,
+            payload: ChannelPayload::SyncBatch { messages: Vec::new() },
+        })
+        .unwrap()
+        .len();
+        let make_msg_of_total_size = |target_total: usize| {
+            let mut msg = SyncMessage {
+                id: 1,
+                sender_id: "user-1".into(),
+                device_id: "dev-pc".into(),
+                sender_name: "Иван".into(),
+                device_label: "с ПК".into(),
+                time_ms: 1_700_000_000_000,
+                text: String::new(),
+            };
+            let empty_msg = serde_json::to_vec(&msg).unwrap().len();
+            msg.text = "a".repeat(target_total - base_json - empty_msg);
+            assert_eq!(base_json + serde_json::to_vec(&msg).unwrap().len(), target_total);
+            msg
+        };
+
+        let boundary_messages = [2818, 2819, 2820, 2821].map(make_msg_of_total_size);
+        for _ in 0..100 {
+            let batches = pack_sync_batches(&secret, &template, &boundary_messages).unwrap();
+            for batch in batches {
+                let wire = secret
+                    .seal(&batch)
+                    .expect("каждый пакет SyncBatch должен влезать в MAX_WIRE_BYTES");
+                assert!(wire.len() <= MAX_WIRE_BYTES);
+            }
+        }
+        // Пакет ровно на границе 2819 байт должен сохраняться, а 2820 — отбрасываться.
+        let exact = pack_sync_batches(&secret, &template, &[make_msg_of_total_size(2819)]).unwrap();
+        assert_eq!(exact.len(), 1);
+        assert!(secret.seal(&exact[0]).unwrap().len() <= MAX_WIRE_BYTES);
+        let over = pack_sync_batches(&secret, &template, &[make_msg_of_total_size(2820)]).unwrap();
+        assert!(over.is_empty());
+    }
+
+    #[test]
+    fn extract_token_skips_earlier_false_prefix() {
+        let invite = ChannelInvite {
+            v: ENVELOPE_VERSION,
+            name: "Мама".into(),
+            secret: ChannelSecret::generate(),
+            simple: false,
+            group: false,
+            inviter: "Иван".into(),
+        };
+        let wrapped =
+            format!("Старый префикс poich- (или poich-bad), реальный: {}", invite.encode());
+        let decoded = ChannelInvite::decode(&wrapped).unwrap();
+        assert_eq!(decoded.secret, invite.secret);
+    }
+
+    #[tokio::test]
+    async fn subscribe_channel_stops_promptly_on_receiver_drop() {
+        let mailbox = Mailbox::memory();
+        let secret = ChannelSecret::generate();
+        let topic = secret.topic();
+        let mut out = subscribe_channel(&mailbox, &secret);
+        assert_eq!(out.recv().await, Some(ChannelEvent::Open));
+        drop(out);
+
+        let closed = tokio::time::timeout(Duration::from_millis(200), async {
+            loop {
+                if mailbox.memory_receiver_count(&topic) == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "подписка на канал не закрылась после drop получателя");
+    }
+
+    #[test]
+    fn legacy_group_invite_uses_inviter_name_for_1on1() {
+        let secret = ChannelSecret::generate();
+        let secret_b64 = URL_SAFE_NO_PAD.encode(secret.as_bytes());
+        let legacy_json = format!(
+            r#"{{"v":1,"name":"Семья","secret":"{secret_b64}","group":true,"inviter":"Иван"}}"#
+        );
+        let code = format!("{CHANNEL_INVITE_PREFIX}{}", URL_SAFE_NO_PAD.encode(legacy_json));
+        let decoded = ChannelInvite::decode(&code).unwrap();
+        assert_eq!(decoded.display_name_for_joiner(), "Иван");
+        let reencoded = serde_json::to_string(&decoded).unwrap();
+        assert!(!reencoded.contains(r#""group":true"#));
     }
 }

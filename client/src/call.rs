@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use bytes::Bytes;
 use vwf_proto::{ChatMessage, ClientMsg, PeerId, PeerInfo, ServerMsg, VideoHeader, VideoKind};
 
 use crate::camera::CameraSharer;
@@ -31,6 +32,8 @@ pub struct AudioSettings {
     pub playback_ms: u32,
     /// Звуки событий: кто-то вошёл или вышел, выключен микрофон и т.п.
     pub cues: bool,
+    /// Выключить звук входящих голосов до запуска вывода.
+    pub deafened: bool,
 }
 
 impl Default for AudioSettings {
@@ -44,6 +47,7 @@ impl Default for AudioSettings {
             // если поток микшера проснётся с опозданием (нагрузка, демонстрация).
             playback_ms: 30,
             cues: true,
+            deafened: false,
         }
     }
 }
@@ -84,6 +88,7 @@ impl AudioEngine {
         send: impl Fn(u32, &[u8]) + Send + Sync + 'static,
     ) -> anyhow::Result<Self> {
         let mixer = Arc::new(Mixer::new(settings.jitter));
+        mixer.set_deafened(settings.deafened);
         mixer.set_cues_enabled(settings.cues);
         mixer.attach_tx(tx_state.clone());
         let output = start_output(&mixer, settings, settings.output.as_deref())?;
@@ -108,10 +113,11 @@ impl AudioEngine {
         // Новое устройство открываем, пока старое ещё работает: так ошибка
         // ничего не ломает, а пауза в передаче — только на перезапуск кодера.
         let (capture, mic, wakeup) = open_input(device)?;
+        let encoder = Transmitter::build_encoder(&self.settings.tx)?;
         // Номер кадра — время записи (см. `Transmitter::spawn`), поэтому новый
         // кодер продолжает нумерацию старого, а не начинает с нуля.
         let next_seq = self.input.tx.stop();
-        let tx = spawn_tx(&self.tx_state, &self.settings, &self.send, mic, wakeup, next_seq)?;
+        let tx = spawn_tx_with_encoder(&self.tx_state, &self.send, mic, wakeup, next_seq, encoder)?;
         self.input = Input { tx, capture };
         self.settings.input = device.map(str::to_string);
         Ok(())
@@ -151,20 +157,20 @@ fn open_output(
     Ok((playback, speakers, wakeup))
 }
 
-fn spawn_tx(
+fn spawn_tx_with_encoder(
     tx_state: &Arc<TxState>,
-    settings: &AudioSettings,
     send: &SendVoice,
     mic: HeapCons<f32>,
     wakeup: Arc<Wakeup>,
     first_seq: u32,
+    encoder: opus::Encoder,
 ) -> anyhow::Result<Transmitter> {
     let send = send.clone();
-    Transmitter::spawn(
+    Transmitter::spawn_with_encoder(
         mic,
         wakeup,
         tx_state.clone(),
-        settings.tx.clone(),
+        encoder,
         first_seq,
         move |seq, opus| send(seq, opus),
     )
@@ -178,7 +184,8 @@ fn start_input(
     first_seq: u32,
 ) -> anyhow::Result<Input> {
     let (capture, mic, wakeup) = open_input(device)?;
-    let tx = spawn_tx(tx_state, settings, send, mic, wakeup, first_seq)?;
+    let encoder = Transmitter::build_encoder(&settings.tx)?;
+    let tx = spawn_tx_with_encoder(tx_state, send, mic, wakeup, first_seq, encoder)?;
     Ok(Input { tx, capture })
 }
 
@@ -278,9 +285,13 @@ impl<T> Publication<T> {
         announce: impl Fn(bool),
     ) -> anyhow::Result<()> {
         let generation = self.stop(None, || announce(false)).expect("без условия");
-        let mut slot = self.slot.lock().unwrap();
-        anyhow::ensure!(slot.generation == generation, "запуск отменён");
         let source = open(generation)?;
+        let mut slot = self.slot.lock().unwrap();
+        if slot.generation != generation {
+            drop(slot);
+            drop(source);
+            anyhow::bail!("запуск отменён");
+        }
         slot.active = Some(source);
         announce(true);
         Ok(())
@@ -329,7 +340,7 @@ impl Drop for CallTasks {
 }
 
 impl Room {
-    fn push_voice(&self, mixer: &Mixer, from: PeerId, seq: u32, opus: &[u8]) {
+    fn push_voice(&self, mixer: &Mixer, from: PeerId, seq: u32, opus: Bytes) {
         if from == self.me.id || self.peers.contains_key(&from) {
             mixer.push_packet(from, seq, opus);
         }
@@ -360,6 +371,119 @@ pub struct Call {
 }
 
 type OnEvent = Arc<dyn Fn(CallEvent) + Send + Sync>;
+
+/// Лёгкая ручка для запуска и остановки камеры/экрана вне блокировки `Call`.
+#[derive(Clone)]
+pub struct CallMedia {
+    my_id: PeerId,
+    control: net::Control,
+    on_event: OnEvent,
+    video: net::VideoSender,
+    sharer: Arc<Publication<Sharer>>,
+    camera_video: net::VideoSender,
+    camera: Arc<Publication<CameraSharer>>,
+    hanging_up: Arc<AtomicBool>,
+}
+
+impl CallMedia {
+    pub fn start_share(&self, source: &str, settings: ShareSettings) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.hanging_up.load(Ordering::Acquire), "звонок завершён");
+        let video = self.video.clone();
+        let control = self.control.clone();
+        let on_event = self.on_event.clone();
+        let owner = Arc::downgrade(&self.sharer);
+        self.sharer.start(
+            move |generation| {
+                Sharer::start(
+                    source,
+                    settings,
+                    move |frame| video.send(frame),
+                    move |reason| {
+                        if let Some(owner) = owner.upgrade()
+                            && owner
+                                .stop(Some(generation), || {
+                                    control.send(ClientMsg::SetSharing { sharing: false })
+                                })
+                                .is_some()
+                        {
+                            on_event(CallEvent::ShareStopped(reason));
+                        }
+                    },
+                )
+            },
+            |sharing| self.control.send(ClientMsg::SetSharing { sharing }),
+        )?;
+        if self.hanging_up.load(Ordering::Acquire) {
+            self.sharer.stop(None, || {});
+            anyhow::bail!("звонок завершён");
+        }
+        Ok(())
+    }
+
+    pub fn stop_share(&self) {
+        let control = &self.control;
+        let active = !self.hanging_up.load(Ordering::Acquire);
+        self.sharer.stop(None, || {
+            if active {
+                control.send(ClientMsg::SetSharing { sharing: false });
+            }
+        });
+    }
+
+    pub fn start_camera(&self, id: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.hanging_up.load(Ordering::Acquire), "звонок завершён");
+        let layers = crate::camera::platform_layers();
+        let video = self.camera_video.clone();
+        let control = self.control.clone();
+        let on_event = self.on_event.clone();
+        let preview_event = self.on_event.clone();
+        let owner = Arc::downgrade(&self.camera);
+        let me = self.my_id;
+        self.camera.start(
+            move |generation| {
+                CameraSharer::start(
+                    id,
+                    layers,
+                    move |frame| video.send(frame),
+                    move |frame| {
+                        preview_event(CallEvent::CameraPacket {
+                            from: me,
+                            header: frame.header,
+                            data: frame.data,
+                        })
+                    },
+                    move |reason| {
+                        if let Some(owner) = owner.upgrade()
+                            && owner
+                                .stop(Some(generation), || {
+                                    control.send(ClientMsg::SetCamera { layers: 0 })
+                                })
+                                .is_some()
+                        {
+                            on_event(CallEvent::CameraStopped(reason));
+                        }
+                    },
+                )
+            },
+            |on| self.control.send(ClientMsg::SetCamera { layers: if on { layers } else { 0 } }),
+        )?;
+        if self.hanging_up.load(Ordering::Acquire) {
+            self.camera.stop(None, || {});
+            anyhow::bail!("звонок завершён");
+        }
+        Ok(())
+    }
+
+    pub fn stop_camera(&self) {
+        let control = &self.control;
+        let active = !self.hanging_up.load(Ordering::Acquire);
+        self.camera.stop(None, || {
+            if active {
+                control.send(ClientMsg::SetCamera { layers: 0 });
+            }
+        });
+    }
+}
 
 /// Просит у показывающего опорный кадр: картинка сломалась (потерялся кадр)
 /// или окно просмотра только открылось. Дёшево клонируется.
@@ -411,10 +535,11 @@ impl Call {
         let mut session = net::connect_as(server, name, credentials, trust).await?;
         let my_id = session.me.id;
         let fingerprint = session.fingerprint.clone();
+        let skip = session.chat.len().saturating_sub(CHAT_KEEP);
         let room = Arc::new(Mutex::new(Room {
             me: session.me.clone(),
             peers: session.peers.iter().map(|p| (p.id, p.clone())).collect(),
-            chat: session.chat.iter().cloned().collect(),
+            chat: session.chat.iter().skip(skip).cloned().collect(),
         }));
 
         let sender = session.voice_sender();
@@ -426,7 +551,7 @@ impl Call {
         let voice_room = room.clone();
         let voice_task = tokio::spawn(async move {
             while let Some((from, seq, opus)) = receiver.recv().await {
-                voice_room.lock().unwrap().push_voice(&rx_mixer, from, seq, &opus);
+                voice_room.lock().unwrap().push_voice(&rx_mixer, from, seq, opus);
             }
         });
 
@@ -506,7 +631,7 @@ impl Call {
                             }
                             {
                                 let mut room = room.lock().unwrap();
-                                if room.chat.len() == CHAT_KEEP {
+                                while room.chat.len() >= CHAT_KEEP {
                                     room.chat.pop_front();
                                 }
                                 room.chat.push_back(message.clone());
@@ -565,7 +690,7 @@ impl Call {
                 // она понятнее технического текста ошибки.
                 let lost = !closer.closed_by_server();
                 let reason = closer.close_reason().unwrap_or(reason);
-                if !hanging_up.load(Ordering::Relaxed) {
+                if !hanging_up.load(Ordering::Acquire) {
                     on_event(CallEvent::Ended { reason, lost });
                 }
             })
@@ -669,39 +794,29 @@ impl Call {
         self.control.send(ClientMsg::Kick { id });
     }
 
+    /// Клонируемая ручка для блокирующих операций камеры и демонстрации экрана.
+    pub fn media(&self) -> CallMedia {
+        CallMedia {
+            my_id: self.my_id,
+            control: self.control.clone(),
+            on_event: self.on_event.clone(),
+            video: self.video.clone(),
+            sharer: self.sharer.clone(),
+            camera_video: self.camera_video.clone(),
+            camera: self.camera.clone(),
+            hanging_up: self.network.hanging_up.clone(),
+        }
+    }
+
     /// Начинает показывать экран: `source` — идентификатор из
     /// [`crate::screen::sources`]. Предыдущая демонстрация, если была, заканчивается.
     pub fn start_share(&self, source: &str, settings: ShareSettings) -> anyhow::Result<()> {
-        let video = self.video.clone();
-        let control = self.control.clone();
-        let on_event = self.on_event.clone();
-        let owner = Arc::downgrade(&self.sharer);
-        self.sharer.start(
-            move |generation| {
-                Sharer::start(
-                    source,
-                    settings,
-                    move |frame| video.send(frame),
-                    move |reason| {
-                        if let Some(owner) = owner.upgrade()
-                            && owner
-                                .stop(Some(generation), || {
-                                    control.send(ClientMsg::SetSharing { sharing: false })
-                                })
-                                .is_some()
-                        {
-                            on_event(CallEvent::ShareStopped(reason));
-                        }
-                    },
-                )
-            },
-            |sharing| self.control.send(ClientMsg::SetSharing { sharing }),
-        )
+        self.media().start_share(source, settings)
     }
 
     /// Заканчивает показ экрана.
     pub fn stop_share(&self) {
-        self.sharer.stop(None, || self.control.send(ClientMsg::SetSharing { sharing: false }));
+        self.media().stop_share();
     }
 
     /// Идёт ли наша демонстрация.
@@ -731,46 +846,12 @@ impl Call {
     /// если была, выключается. Своё превью приходит событиями
     /// [`CallEvent::CameraPacket`] с нашим id.
     pub fn start_camera(&self, id: &str) -> anyhow::Result<()> {
-        let layers = crate::camera::platform_layers();
-        let video = self.camera_video.clone();
-        let control = self.control.clone();
-        let on_event = self.on_event.clone();
-        let preview_event = self.on_event.clone();
-        let owner = Arc::downgrade(&self.camera);
-        let me = self.my_id;
-        self.camera.start(
-            move |generation| {
-                CameraSharer::start(
-                    id,
-                    layers,
-                    move |frame| video.send(frame),
-                    move |frame| {
-                        preview_event(CallEvent::CameraPacket {
-                            from: me,
-                            header: frame.header,
-                            data: frame.data,
-                        })
-                    },
-                    move |reason| {
-                        if let Some(owner) = owner.upgrade()
-                            && owner
-                                .stop(Some(generation), || {
-                                    control.send(ClientMsg::SetCamera { layers: 0 })
-                                })
-                                .is_some()
-                        {
-                            on_event(CallEvent::CameraStopped(reason));
-                        }
-                    },
-                )
-            },
-            |on| self.control.send(ClientMsg::SetCamera { layers: if on { layers } else { 0 } }),
-        )
+        self.media().start_camera(id)
     }
 
     /// Выключает камеру.
     pub fn stop_camera(&self) {
-        self.camera.stop(None, || self.control.send(ClientMsg::SetCamera { layers: 0 }));
+        self.media().stop_camera();
     }
 
     /// Включена ли наша камера.
@@ -891,13 +972,13 @@ mod lifecycle_tests {
         let mut room =
             Room { me, peers: HashMap::from([(peer.id, peer.clone())]), chat: VecDeque::new() };
         let mixer = Mixer::new(Delay::default());
-        room.push_voice(&mixer, peer.id, 1, &[1]);
+        room.push_voice(&mixer, peer.id, 1, Bytes::from_static(&[1]));
         assert_eq!(mixer.stats().len(), 1);
         room.peers.remove(&peer.id);
         mixer.remove_speaker(peer.id);
-        room.push_voice(&mixer, peer.id, 2, &[1]);
+        room.push_voice(&mixer, peer.id, 2, Bytes::from_static(&[1]));
         assert!(mixer.stats().is_empty());
-        room.push_voice(&mixer, room.me.id, 3, &[1]);
+        room.push_voice(&mixer, room.me.id, 3, Bytes::from_static(&[1]));
         assert_eq!(mixer.stats().len(), 1);
     }
 

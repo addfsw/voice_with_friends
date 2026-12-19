@@ -326,7 +326,7 @@
   content: "";
   position: fixed;
   inset: 0;
-  z-index: 1000;
+  z-index: 5;
   pointer-events: none;
   background: repeating-linear-gradient(0deg, rgba(0, 0, 0, 0.18) 0 1px, transparent 1px 3px);
 }
@@ -1969,9 +1969,9 @@ button.invite-btn:hover {
  * мало, плитки растягиваются на всю ширину. */
 .peers.tiles {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
   align-content: start;
-  gap: 10px;
+  gap: 8px;
   /* Чтобы свечение говорящего не обрезалось краем списка (на фоне комнаты
    * обрезанное свечение видно прямоугольником). */
   padding: 12px;
@@ -1982,8 +1982,8 @@ button.invite-btn:hover {
   position: relative;
   display: block;
   padding: 0;
-  aspect-ratio: 4 / 3;
-  max-height: 340px;
+  aspect-ratio: 1;
+  max-height: 200px;
   border: 2px solid transparent;
   border-radius: 16px;
   background:
@@ -2014,9 +2014,9 @@ button.invite-btn:hover {
 }
 
 .peers.tiles .avatar {
-  width: 76px;
-  height: 76px;
-  font-size: 30px;
+  width: 54px;
+  height: 54px;
+  font-size: 22px;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.3);
 }
 
@@ -2055,16 +2055,15 @@ button.invite-btn:hover {
   align-items: center;
   gap: 2px;
   min-width: 0;
-  height: 28px;
-  padding: 0 6px 0 10px;
+  height: 24px;
+  padding: 0 4px 0 7px;
   border-radius: 8px;
-  background: rgba(8, 9, 12, 0.55);
-  backdrop-filter: blur(6px);
+  background: rgba(8, 9, 12, 0.72);
   color: #fff;
 }
 
 .peers.tiles .tile-name .peer-name {
-  font-size: 13px;
+  font-size: 12px;
 }
 
 .peers.tiles .tile-name .you {
@@ -2107,20 +2106,26 @@ button.invite-btn:hover {
   background: var(--surface-3);
 }
 
-/* Телефон: по две квадратные плитки в ряд. */
+/* Телефон: по три компактные квадратные плитки в ряд. */
 .android .peers.tiles {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
 }
 
-.android .peers.tiles .peer {
-  aspect-ratio: 1;
+.android .peers.tiles .watch-label {
+  /* В узкой плитке телефона — только значок, чтобы не закрывать имя. */
+  display: none;
+}
+
+.android .peers.tiles .watch-btn {
+  flex: none;
+  padding: 0 8px;
 }
 
 .android .peers.tiles .avatar {
-  width: 64px;
-  height: 64px;
-  font-size: 26px;
+  width: 44px;
+  height: 44px;
+  font-size: 18px;
 }
 
 .peers.tiles .empty {
@@ -2288,7 +2293,7 @@ button.invite-btn:hover {
   display: flex;
   flex-direction: column;
   min-width: 190px;
-  max-width: min(340px, calc(100vw - 32px));
+  max-width: min(340px, calc(100vw / var(--zoom, 1) - 32px));
   max-height: 300px;
   overflow-y: auto;
   padding: 4px;
@@ -2667,7 +2672,7 @@ button.invite-btn:hover {
 /* Окно «Голос» над шестерёнкой. */
 .voice-menu {
   width: 300px;
-  max-width: calc(100vw - 32px);
+  max-width: calc(100vw / var(--zoom, 1) - 32px);
   max-height: none;
   gap: 12px;
   padding: 12px 14px 14px;
@@ -2703,10 +2708,12 @@ button.invite-btn:hover {
 
 .meter-fill {
   height: 100%;
-  width: 0;
+  width: 100%;
   border-radius: 3px;
   background: var(--text-3);
-  transition: width 60ms linear, background 120ms;
+  transform-origin: left;
+  transform: scaleX(0);
+  transition: transform 60ms linear, background 120ms;
 }
 
 .meter-fill.active {
@@ -3357,55 +3364,6 @@ button.key.listening {
   background: var(--room-bg), var(--bg);
 }
 
-/* Плитки участников компактные; режим «списком» обычного размера. */
-:root .peers.tiles {
-  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
-  gap: 8px;
-}
-
-:root .peers.tiles .peer {
-  gap: 10px;
-  aspect-ratio: 1;
-  max-height: 200px;
-  padding: 0;
-}
-
-:root .peers.tiles .avatar {
-  width: 54px;
-  height: 54px;
-  font-size: 22px;
-}
-
-:root.android .peers.tiles {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
-}
-
-:root.android .peers.tiles .watch-label {
-  /* В узкой плитке телефона — только значок, чтобы не закрывать имя. */
-  display: none;
-}
-
-:root.android .peers.tiles .watch-btn {
-  flex: none;
-  padding: 0 8px;
-}
-
-:root.android .peers.tiles .avatar {
-  width: 44px;
-  height: 44px;
-  font-size: 18px;
-}
-
-:root .peers.tiles .tile-name {
-  height: 24px;
-  padding: 0 4px 0 7px;
-}
-
-:root .peers.tiles .tile-name .peer-name {
-  font-size: 12px;
-}
-
 @keyframes fade {
   from {
     opacity: 0;
@@ -3501,7 +3459,7 @@ button.key.listening {
   position: fixed;
   left: 50%;
   top: 14px;
-  z-index: 30;
+  z-index: 120;
   transform: translateX(-50%);
   width: max-content;
   max-width: calc(100% - 32px);

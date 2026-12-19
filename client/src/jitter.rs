@@ -15,8 +15,9 @@
 //! В локальной сети задержка получается несколько миллисекунд, в плохом Wi-Fi — десятки.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use vwf_proto::FRAME_MS;
 
 /// Если пропало больше кадров подряд, не пытаемся «замазывать» дыру,
@@ -26,6 +27,10 @@ const MAX_GAP: i64 = 25;
 const CAPACITY: usize = 100;
 /// По скольким последним пакетам оценивать джиттер (~5 с речи).
 const HISTORY: usize = 250;
+/// Старые замеры задержки вытесняем, чтобы дрейф часов не раздувал буфер.
+const TRANSIT_MAX_AGE: Duration = Duration::from_secs(12);
+/// После долгой паузы начинаем оценку джиттера заново.
+const TRANSIT_RESET_GAP: Duration = Duration::from_secs(5);
 /// Больше этого задержку не наращиваем, даже если сеть совсем плохая.
 const MAX_DELAY_MS: f64 = 300.0;
 /// Какая доля недавних пакетов должна успевать вовремя.
@@ -65,16 +70,16 @@ impl Default for Delay {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Pop {
     /// Есть пакет для этого кадра.
-    Packet(Vec<u8>),
+    Packet(Bytes),
     /// Пакет потерян. Если пришёл следующий пакет — в нём может быть
     /// избыточная копия потерянного кадра (Opus in-band FEC).
-    Lost { next: Option<Vec<u8>> },
+    Lost { next: Option<Bytes> },
     /// Этот участник сейчас молчит (или его фраза ещё не «созрела»).
     Idle,
 }
 
 pub struct JitterBuffer {
-    packets: BTreeMap<i64, Vec<u8>>,
+    packets: BTreeMap<i64, Bytes>,
     next_seq: i64,
     latest_received: Option<i64>,
     /// Последний кадр, который уже проигран (или признан потерянным).
@@ -84,10 +89,15 @@ pub struct JitterBuffer {
     delay: Delay,
     /// Точка отсчёта времени для этого собеседника.
     epoch: Instant,
-    /// `время прихода − seq × 20 мс` для последних пакетов, мс.
-    transit: VecDeque<f64>,
-    /// `(минимум, 95-й процентиль)` по `transit`, пересчитывается при каждом пакете.
+    /// `(момент прихода, время прихода − seq × 20 мс)` для последних пакетов, мс.
+    transit: VecDeque<(Instant, f64)>,
+    /// Когда приходил предыдущий пакет (для сброса оценки после долгой тишины).
+    last_packet_at: Option<Instant>,
+    /// Предаллоцированный буфер для вычисления квантиля без аллокаций в куче.
+    scratch: [f64; HISTORY],
+    /// `(минимум, 95-й процентиль)` по `transit`, пересчитывается лениво.
     transit_range: (f64, f64),
+    transit_dirty: bool,
     /// Сколько кадров подряд уже «досочинено» в ожидании опоздавшего пакета.
     bridged: u32,
     stats: JitterStats,
@@ -104,7 +114,10 @@ impl JitterBuffer {
             delay,
             epoch: now,
             transit: VecDeque::with_capacity(HISTORY),
+            last_packet_at: None,
+            scratch: [0.0; HISTORY],
             transit_range: (0.0, 0.0),
+            transit_dirty: false,
             bridged: 0,
             stats: JitterStats::default(),
         }
@@ -114,18 +127,35 @@ impl JitterBuffer {
         self.stats
     }
 
-    pub fn push(&mut self, seq: u32, packet: Vec<u8>, now: Instant) {
+    pub fn push(&mut self, seq: u32, packet: Bytes, now: Instant) {
         // Разворачиваем номер вокруг последнего пакета: сохраняются порядок в BTreeMap
         // и шкала времени джиттера при переходе 0xffffffff → 0 и перестановках пакетов.
         let seq = self
             .latest_received
             .map_or(i64::from(seq), |last| last + i64::from(seq.wrapping_sub(last as u32) as i32));
         self.latest_received = Some(self.latest_received.map_or(seq, |last| last.max(seq)));
+
+        if self
+            .last_packet_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) > TRANSIT_RESET_GAP)
+        {
+            self.transit.clear();
+            self.transit_range = (0.0, 0.0);
+            self.transit_dirty = false;
+        }
+        self.last_packet_at = Some(now);
+        while self
+            .transit
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > TRANSIT_MAX_AGE)
+        {
+            self.transit.pop_front();
+        }
         if self.transit.len() == HISTORY {
             self.transit.pop_front();
         }
-        self.transit.push_back(self.ms_since_epoch(now) - seq_ms(seq));
-        self.transit_range = quantile_range(&self.transit);
+        self.transit.push_back((now, self.ms_since_epoch(now) - seq_ms(seq)));
+        self.transit_dirty = true;
 
         self.stats.received += 1;
         if self.last_played.is_some_and(|last| seq <= last) {
@@ -139,10 +169,11 @@ impl JitterBuffer {
     }
 
     /// Текущая задержка воспроизведения сверх минимальной сетевой, мс.
-    pub fn delay_ms(&self) -> f64 {
+    pub fn delay_ms(&mut self) -> f64 {
         match self.delay {
             Delay::Fixed(ms) => ms,
             Delay::Adaptive { margin_ms } => {
+                self.refresh_transit_range();
                 let (min, high) = self.transit_range;
                 (high - min + margin_ms).min(MAX_DELAY_MS)
             }
@@ -155,6 +186,7 @@ impl JitterBuffer {
             let Some(first) = self.first_seq() else { return Pop::Idle };
             // Когда кадр `first` должен зазвучать: момент, когда он пришёл бы
             // при самой быстрой недавней доставке, плюс задержка буфера.
+            self.refresh_transit_range();
             let (min_transit, _) = self.transit_range;
             let play_at = seq_ms(first) + min_transit + self.delay_ms();
             if self.ms_since_epoch(now) < play_at {
@@ -231,15 +263,37 @@ impl JitterBuffer {
         self.last_played = Some(seq);
         self.next_seq = seq + 1;
     }
-}
 
-/// Минимум и 95-й процентиль.
-fn quantile_range(values: &VecDeque<f64>) -> (f64, f64) {
-    let mut sorted: Vec<f64> = values.iter().copied().collect();
-    sorted.sort_by(f64::total_cmp);
-    let Some(&min) = sorted.first() else { return (0.0, 0.0) };
-    let high = ((sorted.len() - 1) as f64 * ON_TIME_QUANTILE).round() as usize;
-    (min, sorted[high])
+    fn refresh_transit_range(&mut self) {
+        if !self.transit_dirty {
+            return;
+        }
+        self.transit_range = match self.delay {
+            Delay::Fixed(_) => {
+                // Для фиксированной задержки нужен только минимум, 95-й процентиль не считаем.
+                let min =
+                    self.transit.iter().map(|&(_, v)| v).min_by(f64::total_cmp).unwrap_or(0.0);
+                (min, min)
+            }
+            Delay::Adaptive { .. } => {
+                let len = self.transit.len();
+                if len == 0 {
+                    (0.0, 0.0)
+                } else {
+                    for (dst, &(_, v)) in self.scratch[..len].iter_mut().zip(self.transit.iter()) {
+                        *dst = v;
+                    }
+                    let slice = &mut self.scratch[..len];
+                    let high_idx = ((len - 1) as f64 * ON_TIME_QUANTILE).round() as usize;
+                    let (_, &mut high, _) = slice.select_nth_unstable_by(high_idx, f64::total_cmp);
+                    let min =
+                        slice[..=high_idx].iter().copied().min_by(f64::total_cmp).unwrap_or(high);
+                    (min, high)
+                }
+            }
+        };
+        self.transit_dirty = false;
+    }
 }
 
 fn seq_ms(seq: i64) -> f64 {
@@ -251,8 +305,8 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    fn p(seq: u32) -> Vec<u8> {
-        vec![seq as u8]
+    fn p(seq: u32) -> Bytes {
+        Bytes::copy_from_slice(&[seq as u8])
     }
 
     /// Виртуальное время: `at(ms)` — момент через `ms` миллисекунд после старта.
@@ -399,5 +453,21 @@ mod tests {
         jb.push(100, p(100), t.at(30));
         assert_eq!(jb.pop(t.at(40)), Pop::Packet(p(1)));
         assert_eq!(jb.pop(t.at(60)), Pop::Packet(p(100)));
+    }
+
+    #[test]
+    fn clock_drift_after_silence_does_not_inflate_delay() {
+        let (mut jb, t) = setup(Delay::Adaptive { margin_ms: 10.0 });
+        for seq in 0..50u32 {
+            jb.push(seq, p(seq), t.at(u64::from(seq) * 20));
+        }
+        // 20 минут тишины (60 000 кадров) + дрейф часов на 250 мс.
+        let silence_frames = 20 * 60 * 50u32;
+        let first_after = 50 + silence_frames;
+        for i in 0..20u32 {
+            let seq = first_after + i;
+            jb.push(seq, p(seq), t.at(u64::from(seq) * 20 + 250));
+        }
+        assert!(jb.delay_ms() < 100.0, "delay pinned after silence: {}", jb.delay_ms());
     }
 }

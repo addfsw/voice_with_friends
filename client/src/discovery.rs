@@ -57,11 +57,33 @@ pub async fn discover_on(port: u16, wait: Duration) -> anyhow::Result<Vec<FoundS
             next_probe = start + wait * probes_sent / PROBES;
         }
         let wake_at = if probes_sent < PROBES { next_probe.min(deadline) } else { deadline };
-        let received = tokio::time::timeout_at(wake_at, socket.recv_from(&mut buf)).await;
-        // Таймаут — пора слать следующий запрос или заканчивать. Ошибка приёма
-        // на Windows бывает, если на 127.0.0.1 никто не слушает, — пропускаем.
-        let Ok(Ok((len, from))) = received else { continue };
+        let (len, from) = match tokio::time::timeout_at(wake_at, socket.recv_from(&mut buf)).await {
+            Ok(Ok(packet)) => packet,
+            // Таймаут — пора слать следующий запрос или заканчивать.
+            Err(_) => continue,
+            // На Windows `ConnectionReset` (WSAECONNRESET) бывает, если на
+            // 127.0.0.1 никто не слушает. Делаем короткую паузу, чтобы не
+            // крутиться с 100% загрузкой CPU.
+            Ok(Err(err))
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                tokio::time::sleep_until((Instant::now() + Duration::from_millis(50)).min(wake_at))
+                    .await;
+                continue;
+            }
+            Ok(Err(_)) => break,
+        };
         let Some(announcement) = vwf_proto::decode_announcement(&buf[..len]) else { continue };
+        if announcement.port == 0 {
+            continue;
+        }
 
         let server = FoundServer {
             name: announcement.name,

@@ -34,6 +34,8 @@ use crate::upnp::PortMapping;
 
 const PUNCH_COUNT: u32 = 20;
 const PUNCH_INTERVAL: Duration = Duration::from_millis(200);
+/// Короче 3-секундного повтора гостя, чтобы повторный `Join` получал новый ответ.
+const ANSWERED_TTL: Duration = Duration::from_secs(2);
 /// Как часто хост обновляет внешний адрес. Заодно запрос к STUN не даёт
 /// роутеру забыть открытый порт, пока никто не разговаривает.
 const HOST_REFRESH: Duration = Duration::from_secs(25);
@@ -91,26 +93,50 @@ pub struct NatInfo {
     pub symmetric: bool,
 }
 
-/// Узнаёт внешний адрес у двух STUN-серверов и заодно тип NAT.
+/// Узнаёт внешний адрес у двух STUN-серверов одновременно и заодно тип NAT.
 pub async fn discover(socket: &NatSocket) -> anyhow::Result<NatInfo> {
-    let mut seen = Vec::new();
-    for server in stun::servers() {
-        let Some(addr) = resolve_v4(&server).await else { continue };
-        match socket.stun(addr, Duration::from_millis(1500)).await {
-            Ok(public) => seen.push(public),
-            Err(e) => debug!("{e:#}"),
-        }
-        if seen.len() == 2 {
-            break;
+    let mut pending: Vec<_> = stun::servers()
+        .into_iter()
+        .map(|server| {
+            Box::pin(async move {
+                let addr = tokio::time::timeout(Duration::from_millis(1500), resolve_v4(&server))
+                    .await
+                    .ok()??;
+                match socket.stun(addr, Duration::from_millis(1500)).await {
+                    Ok(public) => Some((addr, public)),
+                    Err(e) => {
+                        debug!("{e:#}");
+                        None
+                    }
+                }
+            })
+        })
+        .collect();
+    let mut seen: Vec<(SocketAddr, SocketAddr)> = Vec::new();
+    while !pending.is_empty() && seen.len() < 2 {
+        let next = std::future::poll_fn(|cx| {
+            for idx in 0..pending.len() {
+                if let std::task::Poll::Ready(result) = pending[idx].as_mut().poll(cx) {
+                    drop(pending.swap_remove(idx));
+                    return std::task::Poll::Ready(result);
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+        if let Some((addr, public)) = next
+            && !seen.iter().any(|&(seen_addr, _)| seen_addr == addr)
+        {
+            seen.push((addr, public));
         }
     }
-    let Some(&public) = seen.first() else {
+    let Some(&(_, public)) = seen.first() else {
         bail!(
             "не удалось узнать внешний адрес: STUN-серверы не отвечают \
              (нет интернета или исходящий UDP закрыт)"
         );
     };
-    Ok(NatInfo { public, symmetric: seen.len() == 2 && seen[0] != seen[1] })
+    Ok(NatInfo { public, symmetric: seen.len() == 2 && seen[0].1 != seen[1].1 })
 }
 
 async fn resolve_v4(server: &str) -> Option<SocketAddr> {
@@ -167,6 +193,7 @@ pub struct HostStatus {
 /// Работающая «встреча» на стороне хоста; останавливается при удалении.
 pub struct HostRendezvous {
     status: Arc<Mutex<HostStatus>>,
+    changes: watch::Receiver<()>,
     task: JoinHandle<()>,
     workers: JoinSet<()>,
     stop: Option<oneshot::Sender<()>>,
@@ -180,6 +207,7 @@ impl HostRendezvous {
         let status = Arc::new(Mutex::new(HostStatus::default()));
         let port = socket.local_addr().map(|a| a.port()).unwrap_or_default();
         let (changed, updates) = watch::channel(());
+        let changes = updates.clone();
         let (stop, stopped) = oneshot::channel();
         let mut workers = JoinSet::new();
         let loopback = mailbox.is_loopback_only();
@@ -200,7 +228,7 @@ impl HostRendezvous {
             sub,
             stopped,
         ));
-        Self { status, task, workers, mailbox, topic, stop: Some(stop), closed: false }
+        Self { status, changes, task, workers, mailbox, topic, stop: Some(stop), closed: false }
     }
 
     /// Ждём остановки публикаций, чтобы последним сигналом комнаты остался Closed.
@@ -225,6 +253,10 @@ impl HostRendezvous {
 
     pub fn status(&self) -> HostStatus {
         self.status.lock().unwrap().clone()
+    }
+
+    pub fn subscribe_changes(&self) -> watch::Receiver<()> {
+        self.changes.clone()
     }
 }
 
@@ -441,7 +473,7 @@ async fn host_loop(
                 (Signal::Pong { reply_to: id }, ReplyKind::Pong)
             }
             Some(Signal::Join { id, public, mapped: other_mapped, .. }) => {
-                answered.retain(|(_, answered_at)| now - *answered_at < Duration::from_secs(5));
+                answered.retain(|(_, answered_at)| now - *answered_at < ANSWERED_TTL);
                 if !reachable(public, loopback)
                     || active.contains(&id)
                     || answered.iter().any(|&(old, _)| old == id)
@@ -463,11 +495,14 @@ async fn host_loop(
         let (mailbox, topic) = (mailbox.clone(), topic.clone());
         let socket = Arc::downgrade(&socket);
         jobs.spawn(async move {
-            let punches = async {
-                tokio::join!(punch(socket.clone(), guest), punch(socket, guest_mapping));
-                anyhow::Ok(())
-            };
-            let result = tokio::try_join!(publish(&mailbox, &topic, reply), punches);
+            if guest.is_some() || guest_mapping.is_some() {
+                let socket_a = socket.clone();
+                let socket_b = socket;
+                tokio::spawn(async move {
+                    tokio::join!(punch(socket_a, guest), punch(socket_b, guest_mapping));
+                });
+            }
+            let result = publish(&mailbox, &topic, reply).await;
             if let Err(e) = &result {
                 warn!("не удалось ответить гостю: {e:#}");
             }
@@ -548,6 +583,24 @@ pub async fn ping_host(mailbox: &Mailbox, topic: &str, wait: Duration) -> anyhow
     }
 }
 
+fn resolve_guest_nat(
+    stun_result: anyhow::Result<NatInfo>,
+    mapped: Option<SocketAddr>,
+    loopback: bool,
+) -> anyhow::Result<NatInfo> {
+    match stun_result {
+        Ok(info) => Ok(info),
+        Err(err) => {
+            if let Some(addr) = mapped.filter(|&a| reachable(a, loopback)) {
+                warn!("STUN не ответил ({err:#}); используем адрес от роутера (UPnP): {addr}");
+                Ok(NatInfo { public: addr, symmetric: false })
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
 /// Находит хоста через почтовый ящик и начинает пробивку.
 pub async fn find_host(
     socket: &Arc<NatSocket>,
@@ -589,7 +642,7 @@ pub async fn find_host(
         tokio::time::timeout_at(deadline, async { tokio::join!(discover(socket), mapping) })
             .await
             .context("не удалось вовремя определить адрес для входа")?;
-    let me = me?;
+    let me = resolve_guest_nat(me, mapped, loopback)?;
     if let Some(addr) = mapped
         && addr.ip() != me.public.ip()
     {
@@ -612,13 +665,16 @@ pub async fn find_host(
     }
 
     let id = u64::from_le_bytes(crate::random_bytes());
+    let our_public = if reachable(me.public, loopback) {
+        me.public
+    } else {
+        mapped
+            .filter(|&a| reachable(a, loopback))
+            .context("не удалось получить доступный внешний адрес")?
+    };
     let join = serde_json::to_string(&Signal::Join {
         id,
-        public: if reachable(me.public, loopback) {
-            me.public
-        } else {
-            mapped.context("не удалось получить доступный внешний адрес")?
-        },
+        public: our_public,
         local: if loopback { Vec::new() } else { local_addrs(port) },
         mapped,
     })
@@ -653,7 +709,7 @@ pub async fn find_host(
 
     let (public, local, host_mapped) = host;
     tokio::spawn(punch(Arc::downgrade(socket), Some(public)));
-    let candidates = host_candidates(me.public, public, host_mapped, local, loopback);
+    let candidates = host_candidates(our_public, public, host_mapped, local, loopback);
     Ok(FoundHost { candidates, me, mapped })
 }
 
@@ -782,6 +838,7 @@ mod tests {
         let topic = "fixture".to_owned();
         let status = Arc::new(Mutex::new(HostStatus::default()));
         let (changed, updates) = watch::channel(());
+        let changes = updates.clone();
         let (stop, stopped) = oneshot::channel();
         let sub = mailbox.subscribe(&topic);
         let task = tokio::spawn(host_loop(
@@ -796,6 +853,7 @@ mod tests {
         (
             HostRendezvous {
                 status,
+                changes,
                 task,
                 workers: JoinSet::new(),
                 mailbox,
@@ -858,5 +916,37 @@ mod tests {
         );
         assert_eq!(host.status().guests, 0);
         host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn host_status_watch_notifies_without_polling() {
+        let (host, updated) = memory_host();
+        let mut rx = host.subscribe_changes();
+        let addr: SocketAddr = "8.8.8.8:5000".parse().unwrap();
+        host.status.lock().unwrap().public = Some(addr);
+        updated.send_replace(());
+
+        tokio::time::timeout(Duration::from_millis(200), rx.changed())
+            .await
+            .expect("изменение статуса должно уведомлять watch без поллинга")
+            .expect("канал уведомлений не должен быть закрыт");
+        assert_eq!(host.status().public, Some(addr));
+        host.shutdown().await;
+    }
+
+    #[test]
+    fn find_host_falls_back_to_upnp_when_stun_fails() {
+        let mapped: SocketAddr = "8.8.8.8:47777".parse().unwrap();
+        let info = resolve_guest_nat(Err(anyhow::anyhow!("STUN timeout")), Some(mapped), false)
+            .expect("при ошибке STUN должен использоваться доступный UPnP-адрес");
+        assert_eq!(info, NatInfo { public: mapped, symmetric: false });
+
+        let private_mapped: SocketAddr = "192.168.1.5:47777".parse().unwrap();
+        assert!(
+            resolve_guest_nat(Err(anyhow::anyhow!("STUN timeout")), Some(private_mapped), false)
+                .is_err(),
+            "недоступный из интернета UPnP-адрес не должен использоваться"
+        );
+        assert!(resolve_guest_nat(Err(anyhow::anyhow!("STUN timeout")), None, false).is_err());
     }
 }
