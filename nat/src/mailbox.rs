@@ -28,6 +28,20 @@ pub const DEFAULT_URL: &str = "https://ntfy.sh";
 /// ntfy.sh присылает keep-alive раз в 45 секунд; если дольше тишина —
 /// соединение умерло, переподключаемся.
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(90);
+const HEALTHY_MIN_LIFETIME: Duration = Duration::from_secs(5);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Вычисляет `(пауза, следующий backoff)` по времени жизни потока **до** сна,
+/// чтобы сам сон не превращал короткий обрыв в «здоровое» соединение.
+fn reconnect_backoff(current: Duration, healthy: bool, lived: Duration) -> (Duration, Duration) {
+    let was_healthy = healthy && lived >= HEALTHY_MIN_LIFETIME;
+    if was_healthy {
+        let base = Duration::from_secs(1);
+        (base, base)
+    } else {
+        (current, (current * 2).min(MAX_BACKOFF))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MailboxEvent {
@@ -307,16 +321,12 @@ async fn ntfy_subscription(
                 }
             }
         }
-        if healthy && connected_at.elapsed() >= Duration::from_secs(5) {
-            backoff = Duration::from_secs(1);
-        }
+        let (sleep_for, next_backoff) = reconnect_backoff(backoff, healthy, connected_at.elapsed());
         tokio::select! {
             () = tx.closed() => return,
-            () = tokio::time::sleep(backoff) => {}
+            () = tokio::time::sleep(sleep_for) => {}
         }
-        if !healthy || connected_at.elapsed() < Duration::from_secs(5) {
-            backoff = (backoff * 2).min(Duration::from_secs(30));
-        }
+        backoff = next_backoff;
     }
 }
 
@@ -352,5 +362,46 @@ mod tests {
 
         let count = hits.load(Ordering::SeqCst);
         assert!((1..=2).contains(&count), "ожидалось 1..=2 запросов за 400 мс, получено {count}");
+    }
+
+    #[test]
+    fn open_early_eof_backoff_progression() {
+        let mut backoff = Duration::from_secs(1);
+        let mut sleeps = Vec::new();
+        for _ in 0..7 {
+            let (sleep_for, next) = reconnect_backoff(backoff, true, Duration::from_millis(10));
+            sleeps.push(sleep_for);
+            backoff = next;
+        }
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+                Duration::from_secs(8),
+                Duration::from_secs(16),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+            ]
+        );
+
+        // Обрыв на 4.2 с (меньше 5 с) должен удваивать backoff, даже если сон перевалит за 5 с.
+        let (sleep_for, next) =
+            reconnect_backoff(Duration::from_secs(1), true, Duration::from_millis(4200));
+        assert_eq!(sleep_for, Duration::from_secs(1));
+        assert_eq!(next, Duration::from_secs(2));
+
+        // Поток без open/message не считается здоровым даже спустя 6 с.
+        let (sleep_for, next) =
+            reconnect_backoff(Duration::from_secs(4), false, Duration::from_secs(6));
+        assert_eq!(sleep_for, Duration::from_secs(4));
+        assert_eq!(next, Duration::from_secs(8));
+
+        // Здоровый поток, проживший не менее 5 с, сбрасывает backoff в 1 с.
+        let (sleep_for, next) =
+            reconnect_backoff(Duration::from_secs(16), true, Duration::from_secs(5));
+        assert_eq!(sleep_for, Duration::from_secs(1));
+        assert_eq!(next, Duration::from_secs(1));
     }
 }
