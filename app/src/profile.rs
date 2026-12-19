@@ -96,11 +96,8 @@ impl ProfileStore {
 }
 
 fn write_profile(path: &Path, profile: &Profile) -> anyhow::Result<()> {
-    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
     let data = serde_json::to_vec_pretty(profile)?;
-    std::fs::write(path, data).context("не удалось сохранить профиль")
+    crate::storage::write_private_atomic(path, &data).context("не удалось сохранить профиль")
 }
 
 fn clean_name(name: &str) -> String {

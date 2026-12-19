@@ -5,8 +5,8 @@
 //! [`wait_ready`] ждёт.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Condvar, Mutex, Once};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, Once};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tauri::Manager;
 
@@ -113,6 +113,25 @@ pub fn wait_ready() -> Result<(), String> {
     }
 }
 
+fn clear_jni_exception(env: &jni::JNIEnv) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
+fn read_jstring(env: &mut jni::JNIEnv, s: &jni::objects::JString) -> Option<String> {
+    if s.is_null() {
+        return None;
+    }
+    match env.get_string(s) {
+        Ok(val) => Some(val.into()),
+        Err(_) => {
+            clear_jni_exception(env);
+            None
+        }
+    }
+}
+
 /// Кадр с камеры телефона (`CameraCapture.kt`, CameraX `YUV_420_888`):
 /// собираем I420 и отдаём камере звонка. Плоскости читаем прямо из памяти
 /// Java (direct `ByteBuffer`), без копирования в Kotlin.
@@ -132,23 +151,64 @@ pub extern "system" fn Java_io_github_addfsw_poigrulkiny_CameraCapture_nativeCam
     uv_stride: jni::sys::jint,
     uv_pixel_stride: jni::sys::jint,
 ) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !vwf_client::camera::android::is_active() {
+            return;
+        }
+        if width <= 1 || height <= 1 || y_stride <= 0 || uv_stride <= 0 || uv_pixel_stride <= 0 {
+            return;
+        }
         let plane = |buffer: &jni::objects::JByteBuffer| -> Option<&[u8]> {
-            let ptr = env.get_direct_buffer_address(buffer).ok()?;
-            let len = env.get_direct_buffer_capacity(buffer).ok()?;
+            if buffer.is_null() {
+                return None;
+            }
+            let ptr = match env.get_direct_buffer_address(buffer) {
+                Ok(ptr) => ptr,
+                Err(_) => {
+                    clear_jni_exception(&env);
+                    return None;
+                }
+            };
+            let len = match env.get_direct_buffer_capacity(buffer) {
+                Ok(len) => len,
+                Err(_) => {
+                    clear_jni_exception(&env);
+                    return None;
+                }
+            };
             // SAFETY: буфер живёт, пока Kotlin не закрыл кадр, а закрывает он
             // его после возврата из этой функции.
             (!ptr.is_null()).then(|| unsafe { std::slice::from_raw_parts(ptr, len) })
         };
         let (Some(y), Some(u), Some(v)) = (plane(&y), plane(&u), plane(&v)) else { return };
-        let (w, h) = (width.max(0) as usize & !1, height.max(0) as usize & !1);
+        let (w, h) = (width as usize & !1, height as usize & !1);
         let (y_stride, uv_stride, step) =
-            (y_stride.max(0) as usize, uv_stride.max(0) as usize, uv_pixel_stride.max(1) as usize);
-        // Проверяем, что плоскости не короче, чем обещают размеры.
+            (y_stride as usize, uv_stride as usize, uv_pixel_stride as usize);
+        if w < 2 || h < 2 {
+            return;
+        }
         let (cw, ch) = (w / 2, h / 2);
-        let y_ok = h == 0 || y.len() >= (h - 1) * y_stride + w;
-        let uv_need = if ch == 0 { 0 } else { (ch - 1) * uv_stride + (cw.max(1) - 1) * step + 1 };
-        if w < 2 || h < 2 || !y_ok || u.len() < uv_need || v.len() < uv_need {
+        // Проверяем размеры через checked-арифметику, исключая переполнение.
+        let Some(y_need) = h
+            .checked_sub(1)
+            .and_then(|rows| rows.checked_mul(y_stride))
+            .and_then(|off| off.checked_add(w))
+        else {
+            return;
+        };
+        let Some(uv_need) = ch
+            .checked_sub(1)
+            .and_then(|rows| rows.checked_mul(uv_stride))
+            .and_then(|off| {
+                cw.checked_sub(1)
+                    .and_then(|cols| cols.checked_mul(step))
+                    .and_then(|x| off.checked_add(x))
+            })
+            .and_then(|off| off.checked_add(1))
+        else {
+            return;
+        };
+        if y.len() < y_need || u.len() < uv_need || v.len() < uv_need {
             return;
         }
         let Some(frame) = vwf_client::camera::I420::from_planes(
@@ -164,6 +224,10 @@ pub extern "system" fn Java_io_github_addfsw_poigrulkiny_CameraCapture_nativeCam
 #[serde(rename_all = "camelCase")]
 struct PresenceConfigInput {
     user_id: String,
+    #[serde(default)]
+    device_id: String,
+    #[serde(default)]
+    signal_url: String,
     channels: Vec<PresenceChannelInput>,
 }
 
@@ -172,8 +236,60 @@ struct PresenceConfigInput {
 struct PresenceChannelInput {
     id: String,
     name: String,
+    #[allow(dead_code)]
     topic: String,
     secret: vwf_nat::channel::ChannelSecret,
+}
+
+struct CachedChannel {
+    id: String,
+    name: String,
+    cipher: vwf_nat::channel::ChannelCipher,
+}
+
+struct CachedPresenceConfig {
+    raw_json: String,
+    user_id: String,
+    device_id: String,
+    signal_url: String,
+    channels: Vec<CachedChannel>,
+}
+
+static PRESENCE_CACHE: Mutex<Option<Arc<CachedPresenceConfig>>> = Mutex::new(None);
+
+fn load_presence_config(config_json: &str) -> Option<Arc<CachedPresenceConfig>> {
+    if let Some(cached) = PRESENCE_CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && cached.raw_json == config_json
+    {
+        return Some(Arc::clone(cached));
+    }
+    let parsed: PresenceConfigInput = serde_json::from_str(config_json).ok()?;
+    let signal_url = {
+        let trimmed = parsed.signal_url.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            vwf_nat::mailbox::DEFAULT_URL.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let channels = parsed
+        .channels
+        .into_iter()
+        .map(|c| CachedChannel {
+            id: c.id,
+            name: c.name,
+            cipher: vwf_nat::channel::ChannelCipher::new(&c.secret),
+        })
+        .collect();
+    let cached = Arc::new(CachedPresenceConfig {
+        raw_json: config_json.to_string(),
+        user_id: parsed.user_id,
+        device_id: parsed.device_id,
+        signal_url,
+        channels,
+    });
+    *PRESENCE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&cached));
+    Some(cached)
 }
 
 #[derive(serde::Serialize)]
@@ -201,13 +317,13 @@ enum PresenceVerdict {
 }
 
 fn inspect_envelope(config_json: &str, topic: &str, wire: &str) -> PresenceVerdict {
-    let Ok(config) = serde_json::from_str::<PresenceConfigInput>(config_json) else {
+    let Some(config) = load_presence_config(config_json) else {
         return PresenceVerdict::Ignore;
     };
-    let Some(ch) = config.channels.iter().find(|c| c.topic == topic) else {
+    let Some(ch) = config.channels.iter().find(|c| c.cipher.topic() == topic) else {
         return PresenceVerdict::Ignore;
     };
-    let Ok(env) = ch.secret.open(wire) else {
+    let Ok(env) = ch.cipher.open(wire) else {
         return PresenceVerdict::Ignore;
     };
     let is_mine = env.sender_id == config.user_id;
@@ -233,10 +349,9 @@ fn inspect_envelope(config_json: &str, topic: &str, wire: &str) -> PresenceVerdi
             if is_mine {
                 PresenceVerdict::Ignore
             } else {
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64;
+                let now_ms =
+                    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()
+                        as u64;
                 if now_ms.saturating_sub(env.time_ms) > 90_000 {
                     return PresenceVerdict::Ignore;
                 }
@@ -280,14 +395,82 @@ pub extern "system" fn Java_io_github_addfsw_poigrulkiny_PresenceService_nativeI
     topic: jni::objects::JString<'local>,
     wire: jni::objects::JString<'local>,
 ) -> jni::sys::jstring {
-    let json = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> String {
-        let cfg: String = env.get_string(&config_json).map(Into::into).unwrap_or_default();
-        let top: String = env.get_string(&topic).map(Into::into).unwrap_or_default();
-        let msg: String = env.get_string(&wire).map(Into::into).unwrap_or_default();
-        let verdict = inspect_envelope(&cfg, &top, &msg);
-        serde_json::to_string(&verdict).unwrap_or_else(|_| r#"{"kind":"ignore"}"#.into())
+    catch_unwind(AssertUnwindSafe(|| {
+        let json = match (
+            read_jstring(&mut env, &config_json),
+            read_jstring(&mut env, &topic),
+            read_jstring(&mut env, &wire),
+        ) {
+            (Some(cfg), Some(top), Some(msg)) => {
+                let verdict = inspect_envelope(&cfg, &top, &msg);
+                serde_json::to_string(&verdict).unwrap_or_else(|_| r#"{"kind":"ignore"}"#.into())
+            }
+            _ => r#"{"kind":"ignore"}"#.into(),
+        };
+        match env.new_string(json) {
+            Ok(s) => s.into_raw(),
+            Err(_) => {
+                clear_jni_exception(&env);
+                std::ptr::null_mut()
+            }
+        }
     }))
-    .unwrap_or_else(|_| r#"{"kind":"ignore"}"#.into());
+    .unwrap_or(std::ptr::null_mut())
+}
 
-    env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+/// Отправляет `CallDecline` напрямую из фонового `PresenceService` (кнопка
+/// «Отклонить» на экране блокировки без запуска `MainActivity`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_addfsw_poigrulkiny_PresenceService_nativeDeclineChannelCall<
+    'local,
+>(
+    mut env: jni::JNIEnv<'local>,
+    _this: jni::objects::JObject<'local>,
+    config_json: jni::objects::JString<'local>,
+    channel_id: jni::objects::JString<'local>,
+    call_id: jni::sys::jlong,
+) -> jni::sys::jboolean {
+    let ok = catch_unwind(AssertUnwindSafe(|| -> bool {
+        if call_id <= 0 {
+            return false;
+        }
+        let (Some(cfg), Some(ch_id)) =
+            (read_jstring(&mut env, &config_json), read_jstring(&mut env, &channel_id))
+        else {
+            return false;
+        };
+        let Some(config) = load_presence_config(&cfg) else {
+            return false;
+        };
+        let Some(ch) = config.channels.iter().find(|c| c.id == ch_id) else {
+            return false;
+        };
+        let now_ms =
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+        let envelope = vwf_nat::channel::ChannelEnvelope::new(
+            config.user_id.clone(),
+            config.device_id.clone(),
+            String::new(),
+            String::new(),
+            now_ms,
+            vwf_nat::channel::ChannelPayload::CallDecline { call_id: call_id as u64 },
+        );
+        let Ok(wire) = ch.cipher.seal(&envelope) else {
+            return false;
+        };
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+            return false;
+        };
+        let url = format!("{}/{}", config.signal_url, ch.cipher.topic());
+        rt.block_on(async move {
+            let client = vwf_nat::http_client()?;
+            let response =
+                client.post(url).body(wire).timeout(Duration::from_secs(10)).send().await?;
+            anyhow::ensure!(response.status().is_success(), "HTTP {}", response.status());
+            Ok::<(), anyhow::Error>(())
+        })
+        .is_ok()
+    }))
+    .unwrap_or(false);
+    if ok { jni::sys::JNI_TRUE } else { jni::sys::JNI_FALSE }
 }

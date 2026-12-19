@@ -122,8 +122,10 @@ impl Rooms {
         };
         settings.apply(&mut room);
         room.name = clean_name(&room.name)?;
-        self.list.push(room.clone());
-        self.save()?;
+        let mut next = self.list.clone();
+        next.push(room.clone());
+        save_list(&self.data_dir, &next)?;
+        self.list = next;
         Ok(room)
     }
 
@@ -138,13 +140,15 @@ impl Rooms {
         id: &str,
         change: impl FnOnce(&mut RoomConfig),
     ) -> anyhow::Result<RoomConfig> {
-        let slot = self.list.iter_mut().find(|r| r.id == id).context("комната не найдена")?;
-        // Правка проверяется на копии: неверное имя не должно остаться в списке.
-        let mut room = slot.clone();
+        let idx = self.list.iter().position(|r| r.id == id).context("комната не найдена")?;
+        // Правка проверяется и сохраняется на копии: при ошибке список в памяти не меняется.
+        let mut room = self.list[idx].clone();
         change(&mut room);
         room.name = clean_name(&room.name)?;
-        *slot = room.clone();
-        self.save()?;
+        let mut next = self.list.clone();
+        next[idx] = room.clone();
+        save_list(&self.data_dir, &next)?;
+        self.list = next;
         Ok(room)
     }
 
@@ -152,19 +156,21 @@ impl Rooms {
     /// работать, даже если создать комнату с тем же названием.
     pub fn delete(&mut self, id: &str) -> anyhow::Result<()> {
         anyhow::ensure!(self.list.len() > 1, "последнюю комнату удалить нельзя");
-        let before = self.list.len();
-        self.list.retain(|r| r.id != id);
-        anyhow::ensure!(self.list.len() < before, "комната не найдена");
+        let mut next = self.list.clone();
+        let before = next.len();
+        next.retain(|r| r.id != id);
+        anyhow::ensure!(next.len() < before, "комната не найдена");
+        save_list(&self.data_dir, &next)?;
+        self.list = next;
         let _ = std::fs::remove_file(self.invite_file(id));
-        self.save()
+        Ok(())
     }
+}
 
-    fn save(&self) -> anyhow::Result<()> {
-        std::fs::create_dir_all(&self.data_dir)?;
-        let data = serde_json::to_vec_pretty(&self.list)?;
-        std::fs::write(self.data_dir.join("rooms.json"), data)
-            .context("не удалось сохранить список комнат")
-    }
+fn save_list(data_dir: &Path, list: &[RoomConfig]) -> anyhow::Result<()> {
+    let data = serde_json::to_vec_pretty(list)?;
+    crate::storage::write_private_atomic(&data_dir.join("rooms.json"), &data)
+        .context("не удалось сохранить список комнат")
 }
 
 fn clean_name(name: &str) -> anyhow::Result<String> {

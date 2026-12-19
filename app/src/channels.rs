@@ -316,6 +316,39 @@ impl ChannelManager {
         }
     }
 
+    /// При закрытии окна пытается коротко отправить `CallEnd` для активных звонков.
+    #[cfg_attr(mobile, allow(dead_code))]
+    pub async fn end_active_calls_best_effort(&self) {
+        let outgoing: Vec<(ChannelSecret, ChannelEnvelope)> = {
+            let mut inner = self.inner.lock().unwrap();
+            let profile = inner.profile.get();
+            let active: Vec<(String, u64)> =
+                inner.active_calls.drain().map(|(cid, call)| (cid, call.call_id)).collect();
+            active
+                .into_iter()
+                .filter_map(|(channel_id, call_id)| {
+                    let ch = inner.channels.iter().find(|c| c.id == channel_id)?;
+                    let env = ChannelEnvelope::new(
+                        profile.user_id.clone(),
+                        profile.device_id.clone(),
+                        profile.name.clone(),
+                        profile.device_label.clone(),
+                        now_ms(),
+                        ChannelPayload::CallEnd { call_id },
+                    );
+                    Some((ch.secret.clone(), env))
+                })
+                .collect()
+        };
+        for (secret, env) in outgoing {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                publish_envelope(&self.mailbox, &secret, &env),
+            )
+            .await;
+        }
+    }
+
     fn spawn_subscription(self: &Arc<Self>, id: String, secret: ChannelSecret) {
         let mut inner = self.inner.lock().unwrap();
         if !inner.running || inner.tasks.contains_key(&id) {

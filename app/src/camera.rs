@@ -37,6 +37,10 @@ impl Cameras {
             false
         }
     }
+
+    fn has_sink(&self, id: PeerId) -> bool {
+        self.sinks.lock().unwrap().contains_key(&id)
+    }
 }
 
 /// Новый звонок: старые плитки ему не нужны, опорные кадры просим у него.
@@ -63,12 +67,27 @@ pub fn forget(app: &AppHandle, id: Option<PeerId>) {
 
 /// Пришёл кадр камеры (чужой или своё превью).
 pub fn on_packet(app: &AppHandle, from: PeerId, header: VideoHeader, data: Vec<u8>) {
-    let channel = app.state::<Cameras>().sinks.lock().unwrap().get(&from).cloned();
-    let Some((_, channel)) = channel else { return };
+    if app.state::<AppState>().main_hidden.load(Ordering::Relaxed) {
+        return;
+    }
+    let cameras = app.state::<Cameras>();
+    let channel = cameras.sinks.lock().unwrap().get(&from).cloned();
+    let Some((tok, channel)) = channel else { return };
     let mut packet = Vec::with_capacity(VideoHeader::LEN + data.len());
     header.encode(&mut packet);
     packet.extend_from_slice(&data);
-    let _ = channel.send(InvokeResponseBody::Raw(packet));
+    if channel.send(InvokeResponseBody::Raw(packet)).is_err() && cameras.unsubscribe(from, tok) {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let state = app.state::<AppState>();
+            let call = state.call.lock().await;
+            if !app.state::<Cameras>().has_sink(from)
+                && let Some(call) = call.as_ref()
+            {
+                call.watch_camera(from, None);
+            }
+        });
+    }
 }
 
 #[derive(Serialize)]
@@ -100,18 +119,25 @@ pub async fn start_camera(state: State<'_, AppState>, id: String) -> CmdResult<(
     } else {
         id
     };
-    let call = state.call.lock().await;
-    let call = call.as_ref().ok_or("нет связи с комнатой")?;
-    if state.generation.load(Ordering::SeqCst) != generation {
-        return Err("включение камеры отменено: звонок изменился".into());
-    }
-    call.start_camera(&id).map_err(|e| format!("камера не включилась: {e:#}"))
+    let media = {
+        let call = state.call.lock().await;
+        let call = call.as_ref().ok_or("нет связи с комнатой")?;
+        if state.generation.load(Ordering::SeqCst) != generation {
+            return Err("включение камеры отменено: звонок изменился".into());
+        }
+        call.media()
+    };
+    tauri::async_runtime::spawn_blocking(move || media.start_camera(&id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("камера не включилась: {e:#}"))
 }
 
 #[tauri::command]
 pub async fn stop_camera(state: State<'_, AppState>) -> CmdResult<()> {
-    if let Some(call) = state.call.lock().await.as_ref() {
-        call.stop_camera();
+    let media = state.call.lock().await.as_ref().map(vwf_client::call::Call::media);
+    if let Some(media) = media {
+        let _ = tauri::async_runtime::spawn_blocking(move || media.stop_camera()).await;
     }
     Ok(())
 }

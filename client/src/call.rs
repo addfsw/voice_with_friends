@@ -372,6 +372,119 @@ pub struct Call {
 
 type OnEvent = Arc<dyn Fn(CallEvent) + Send + Sync>;
 
+/// Лёгкая ручка для запуска и остановки камеры/экрана вне блокировки `Call`.
+#[derive(Clone)]
+pub struct CallMedia {
+    my_id: PeerId,
+    control: net::Control,
+    on_event: OnEvent,
+    video: net::VideoSender,
+    sharer: Arc<Publication<Sharer>>,
+    camera_video: net::VideoSender,
+    camera: Arc<Publication<CameraSharer>>,
+    hanging_up: Arc<AtomicBool>,
+}
+
+impl CallMedia {
+    pub fn start_share(&self, source: &str, settings: ShareSettings) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.hanging_up.load(Ordering::Acquire), "звонок завершён");
+        let video = self.video.clone();
+        let control = self.control.clone();
+        let on_event = self.on_event.clone();
+        let owner = Arc::downgrade(&self.sharer);
+        self.sharer.start(
+            move |generation| {
+                Sharer::start(
+                    source,
+                    settings,
+                    move |frame| video.send(frame),
+                    move |reason| {
+                        if let Some(owner) = owner.upgrade()
+                            && owner
+                                .stop(Some(generation), || {
+                                    control.send(ClientMsg::SetSharing { sharing: false })
+                                })
+                                .is_some()
+                        {
+                            on_event(CallEvent::ShareStopped(reason));
+                        }
+                    },
+                )
+            },
+            |sharing| self.control.send(ClientMsg::SetSharing { sharing }),
+        )?;
+        if self.hanging_up.load(Ordering::Acquire) {
+            self.sharer.stop(None, || {});
+            anyhow::bail!("звонок завершён");
+        }
+        Ok(())
+    }
+
+    pub fn stop_share(&self) {
+        let control = &self.control;
+        let active = !self.hanging_up.load(Ordering::Acquire);
+        self.sharer.stop(None, || {
+            if active {
+                control.send(ClientMsg::SetSharing { sharing: false });
+            }
+        });
+    }
+
+    pub fn start_camera(&self, id: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.hanging_up.load(Ordering::Acquire), "звонок завершён");
+        let layers = crate::camera::platform_layers();
+        let video = self.camera_video.clone();
+        let control = self.control.clone();
+        let on_event = self.on_event.clone();
+        let preview_event = self.on_event.clone();
+        let owner = Arc::downgrade(&self.camera);
+        let me = self.my_id;
+        self.camera.start(
+            move |generation| {
+                CameraSharer::start(
+                    id,
+                    layers,
+                    move |frame| video.send(frame),
+                    move |frame| {
+                        preview_event(CallEvent::CameraPacket {
+                            from: me,
+                            header: frame.header,
+                            data: frame.data,
+                        })
+                    },
+                    move |reason| {
+                        if let Some(owner) = owner.upgrade()
+                            && owner
+                                .stop(Some(generation), || {
+                                    control.send(ClientMsg::SetCamera { layers: 0 })
+                                })
+                                .is_some()
+                        {
+                            on_event(CallEvent::CameraStopped(reason));
+                        }
+                    },
+                )
+            },
+            |on| self.control.send(ClientMsg::SetCamera { layers: if on { layers } else { 0 } }),
+        )?;
+        if self.hanging_up.load(Ordering::Acquire) {
+            self.camera.stop(None, || {});
+            anyhow::bail!("звонок завершён");
+        }
+        Ok(())
+    }
+
+    pub fn stop_camera(&self) {
+        let control = &self.control;
+        let active = !self.hanging_up.load(Ordering::Acquire);
+        self.camera.stop(None, || {
+            if active {
+                control.send(ClientMsg::SetCamera { layers: 0 });
+            }
+        });
+    }
+}
+
 /// Просит у показывающего опорный кадр: картинка сломалась (потерялся кадр)
 /// или окно просмотра только открылось. Дёшево клонируется.
 #[derive(Clone)]
@@ -681,39 +794,29 @@ impl Call {
         self.control.send(ClientMsg::Kick { id });
     }
 
+    /// Клонируемая ручка для блокирующих операций камеры и демонстрации экрана.
+    pub fn media(&self) -> CallMedia {
+        CallMedia {
+            my_id: self.my_id,
+            control: self.control.clone(),
+            on_event: self.on_event.clone(),
+            video: self.video.clone(),
+            sharer: self.sharer.clone(),
+            camera_video: self.camera_video.clone(),
+            camera: self.camera.clone(),
+            hanging_up: self.network.hanging_up.clone(),
+        }
+    }
+
     /// Начинает показывать экран: `source` — идентификатор из
     /// [`crate::screen::sources`]. Предыдущая демонстрация, если была, заканчивается.
     pub fn start_share(&self, source: &str, settings: ShareSettings) -> anyhow::Result<()> {
-        let video = self.video.clone();
-        let control = self.control.clone();
-        let on_event = self.on_event.clone();
-        let owner = Arc::downgrade(&self.sharer);
-        self.sharer.start(
-            move |generation| {
-                Sharer::start(
-                    source,
-                    settings,
-                    move |frame| video.send(frame),
-                    move |reason| {
-                        if let Some(owner) = owner.upgrade()
-                            && owner
-                                .stop(Some(generation), || {
-                                    control.send(ClientMsg::SetSharing { sharing: false })
-                                })
-                                .is_some()
-                        {
-                            on_event(CallEvent::ShareStopped(reason));
-                        }
-                    },
-                )
-            },
-            |sharing| self.control.send(ClientMsg::SetSharing { sharing }),
-        )
+        self.media().start_share(source, settings)
     }
 
     /// Заканчивает показ экрана.
     pub fn stop_share(&self) {
-        self.sharer.stop(None, || self.control.send(ClientMsg::SetSharing { sharing: false }));
+        self.media().stop_share();
     }
 
     /// Идёт ли наша демонстрация.
@@ -743,46 +846,12 @@ impl Call {
     /// если была, выключается. Своё превью приходит событиями
     /// [`CallEvent::CameraPacket`] с нашим id.
     pub fn start_camera(&self, id: &str) -> anyhow::Result<()> {
-        let layers = crate::camera::platform_layers();
-        let video = self.camera_video.clone();
-        let control = self.control.clone();
-        let on_event = self.on_event.clone();
-        let preview_event = self.on_event.clone();
-        let owner = Arc::downgrade(&self.camera);
-        let me = self.my_id;
-        self.camera.start(
-            move |generation| {
-                CameraSharer::start(
-                    id,
-                    layers,
-                    move |frame| video.send(frame),
-                    move |frame| {
-                        preview_event(CallEvent::CameraPacket {
-                            from: me,
-                            header: frame.header,
-                            data: frame.data,
-                        })
-                    },
-                    move |reason| {
-                        if let Some(owner) = owner.upgrade()
-                            && owner
-                                .stop(Some(generation), || {
-                                    control.send(ClientMsg::SetCamera { layers: 0 })
-                                })
-                                .is_some()
-                        {
-                            on_event(CallEvent::CameraStopped(reason));
-                        }
-                    },
-                )
-            },
-            |on| self.control.send(ClientMsg::SetCamera { layers: if on { layers } else { 0 } }),
-        )
+        self.media().start_camera(id)
     }
 
     /// Выключает камеру.
     pub fn stop_camera(&self) {
-        self.camera.stop(None, || self.control.send(ClientMsg::SetCamera { layers: 0 }));
+        self.media().stop_camera();
     }
 
     /// Включена ли наша камера.

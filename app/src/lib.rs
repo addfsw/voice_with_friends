@@ -21,6 +21,7 @@ mod screen;
 pub mod selfupdate;
 #[cfg(windows)]
 mod shortcut;
+mod storage;
 #[cfg(desktop)]
 mod tray;
 mod update;
@@ -49,10 +50,19 @@ pub(crate) struct AppState {
     /// Настройки передачи и индикаторы микрофона. Живут всё время работы
     /// программы, поэтому mute, режим и порог не сбрасываются между звонками.
     pub(crate) tx: Arc<TxState>,
-    pub(crate) call: tokio::sync::Mutex<Option<Call>>,
+    pub(crate) call: Arc<tokio::sync::Mutex<Option<Call>>>,
     pub(crate) deafened: AtomicBool,
     /// Клавиша рации в формате `Ctrl+Alt+KeyV`, `F8` и т.п.
     ptt_key: Mutex<Option<String>>,
+    /// Сохранённый режим рации на время 1-на-1 звонка.
+    saved_ptt_mode: Mutex<Option<TxMode>>,
+    /// Скрыто ли главное окно (трей или фон на Android).
+    pub(crate) main_hidden: AtomicBool,
+    /// Скрытые отдельные окна просмотра (`screen-<id>`).
+    hidden_windows: Mutex<std::collections::HashSet<String>>,
+    /// Идёт ли уже корректное завершение программы (защита от повторного CloseRequested).
+    #[cfg_attr(mobile, allow(dead_code))]
+    shutting_down: AtomicBool,
     /// Открытая на этом компьютере комната (свой сервер).
     pub(crate) host: tokio::sync::Mutex<Option<HostedServer>>,
     /// Свои комнаты (загружаются при запуске).
@@ -77,6 +87,50 @@ pub(crate) struct AppState {
     tray_ready: AtomicBool,
     /// Проверка микрофона до входа в комнату.
     pub(crate) mic_test: Mutex<Option<MicTest>>,
+}
+
+impl AppState {
+    /// Для 1-на-1 звонка временно переключает режим рации на активацию голосом.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn begin_direct_tx_override(&self) {
+        let mut saved = self.saved_ptt_mode.lock().unwrap();
+        if saved.is_none() && self.tx.mode() == TxMode::PushToTalk {
+            *saved = Some(TxMode::PushToTalk);
+            self.tx.set_mode(TxMode::Voice);
+            self.tx.set_ptt_pressed(false);
+        }
+    }
+
+    /// Возвращает режим рации после завершения 1-на-1 звонка.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn restore_direct_tx_override(&self) {
+        let previous = self.saved_ptt_mode.lock().unwrap().take();
+        if let Some(mode) = previous {
+            self.tx.set_mode(mode);
+        }
+    }
+
+    #[cfg(desktop)]
+    pub(crate) fn is_window_hidden(&self, label: &str) -> bool {
+        if label == "main" {
+            self.main_hidden.load(Ordering::Relaxed)
+        } else {
+            self.hidden_windows.lock().unwrap().contains(label)
+        }
+    }
+
+    pub(crate) fn set_window_hidden(&self, label: &str, hidden: bool) {
+        if label == "main" {
+            self.main_hidden.store(hidden, Ordering::Relaxed);
+        } else {
+            let mut set = self.hidden_windows.lock().unwrap();
+            if hidden {
+                set.insert(label.to_string());
+            } else {
+                set.remove(label);
+            }
+        }
+    }
 }
 
 /// Ошибки отдаём в интерфейс строкой — он покажет её пользователю.
@@ -140,12 +194,20 @@ async fn mic_test_start(
     }
     let non_empty = |s: Option<String>| s.filter(|s| !s.trim().is_empty());
     // Прежняя проверка останавливается до того, как откроется новая. Поток
-    // ждём уже без замка: иначе mic_test_status в главном потоке встанет.
+    // ждём в spawn_blocking без замка: иначе mic_test_status в главном потоке встанет.
     let previous = state.mic_test.lock().unwrap().take();
-    drop(previous);
-    let test = MicTest::start(non_empty(input), non_empty(output), MIC_TEST_SECONDS);
+    let input = non_empty(input);
+    let output = non_empty(output);
+    let test = tauri::async_runtime::spawn_blocking(move || {
+        drop(previous);
+        MicTest::start(input, output, MIC_TEST_SECONDS)
+    })
+    .await
+    .map_err(err)?;
     let previous = state.mic_test.lock().unwrap().replace(test);
-    drop(previous);
+    if let Some(previous) = previous {
+        let _ = tauri::async_runtime::spawn_blocking(move || drop(previous)).await;
+    }
     Ok(())
 }
 
@@ -181,9 +243,11 @@ fn mic_test_status(state: State<'_, AppState>) -> MicTestState {
 
 #[tauri::command]
 async fn mic_test_stop(state: State<'_, AppState>) -> CmdResult<()> {
-    // Остановка ждёт поток проверки — не в главном потоке.
+    // Остановка ждёт поток проверки — не в главном потоке и не на рабочем потоке tokio.
     let test = state.mic_test.lock().unwrap().take();
-    drop(test);
+    if let Some(test) = test {
+        let _ = tauri::async_runtime::spawn_blocking(move || drop(test)).await;
+    }
     Ok(())
 }
 
@@ -371,7 +435,9 @@ async fn connect(
     *state.params.lock().unwrap() = Some(params.clone());
     // Проверка микрофона заняла бы микрофон и динамики.
     let test = state.mic_test.lock().unwrap().take();
-    drop(test);
+    if let Some(test) = test {
+        let _ = tauri::async_runtime::spawn_blocking(move || drop(test)).await;
+    }
     start_call(&app, &state, &params, generation).await
 }
 
@@ -458,6 +524,9 @@ pub(crate) async fn start_call(
                     if !p.sharing {
                         screen::close_viewer(&events, p.id);
                     }
+                    if !p.camera {
+                        camera::forget(&events, Some(p.id));
+                    }
                     events.emit("peer-updated", Peer::from(p))
                 }
                 CallEvent::CameraPacket { from, header, data } => {
@@ -492,7 +561,26 @@ pub(crate) async fn start_call(
                 CallEvent::Ended { reason, lost: false } => {
                     screen::close_all_viewers(&events);
                     camera::forget(&events, None);
-                    events.emit("call-ended", CallEnded { reason })
+                    let cleanup_app = events.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let state = cleanup_app.state::<AppState>();
+                        let (emit, call) = {
+                            let mut slot = state.call.lock().await;
+                            if current(&state) {
+                                *state.params.lock().unwrap() = None;
+                                (true, slot.take())
+                            } else {
+                                (false, None)
+                            }
+                        };
+                        if emit {
+                            let _ = cleanup_app.emit("call-ended", CallEnded { reason });
+                        }
+                        if let Some(call) = call {
+                            call.hang_up().await;
+                        }
+                    });
+                    Ok(())
                 }
             };
         },
@@ -603,8 +691,12 @@ async fn reconnect(app: AppHandle, generation: u64, reason: String) {
 
 /// Пользователь подтвердил новый сертификат сервера.
 #[tauri::command]
-fn trust_server(state: State<'_, AppState>, address: String, fingerprint: String) -> CmdResult<()> {
-    state.known.lock().unwrap().remember(&address, &fingerprint).map_err(err)
+async fn trust_server(app: AppHandle, address: String, fingerprint: String) -> CmdResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>().known.lock().unwrap().remember(&address, &fingerprint).map_err(err)
+    })
+    .await
+    .map_err(err)?
 }
 
 #[tauri::command]
@@ -631,29 +723,43 @@ fn with_rooms<T>(
     f(rooms).map_err(|e| format!("{e:#}"))
 }
 
+/// Работает со списком своих комнат в блокирующем потоке (атомарная запись на диск).
+/// Если вызывающий держит `state.host`, блокировка `state.host` всегда идёт раньше `state.rooms`.
+async fn with_rooms_blocking<T: Send + 'static>(
+    app: &AppHandle,
+    f: impl FnOnce(&mut rooms::Rooms) -> anyhow::Result<T> + Send + 'static,
+) -> CmdResult<T> {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || with_rooms(&app.state::<AppState>(), f))
+        .await
+        .map_err(err)?
+}
+
 #[tauri::command]
 fn list_rooms(state: State<'_, AppState>) -> CmdResult<Vec<rooms::RoomConfig>> {
     with_rooms(&state, |rooms| Ok(rooms.list()))
 }
 
 #[tauri::command]
-fn create_room(
-    state: State<'_, AppState>,
+async fn create_room(
+    app: AppHandle,
     settings: rooms::RoomSettings,
 ) -> CmdResult<rooms::RoomConfig> {
-    with_rooms(&state, |rooms| rooms.create(settings))
+    with_rooms_blocking(&app, move |rooms| rooms.create(settings)).await
 }
 
 /// Новые настройки комнаты из окна настроек. Если комната открыта, пароль,
 /// лимит, видимость и интернет меняются сразу; название — со следующего открытия.
 #[tauri::command]
 async fn update_room(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     settings: rooms::RoomSettings,
 ) -> CmdResult<rooms::RoomConfig> {
     let host = state.host.lock().await;
-    let room = with_rooms(&state, |rooms| rooms.configure(&id, settings))?;
+    let room_id = id.clone();
+    let room = with_rooms_blocking(&app, move |rooms| rooms.configure(&room_id, settings)).await?;
     let Some(server) = host.as_ref().filter(|s| s.info.room_id == id) else {
         return Ok(room);
     };
@@ -667,19 +773,28 @@ async fn update_room(
 
 /// Удаляет комнату; её код приглашения перестаёт работать навсегда.
 #[tauri::command]
-async fn delete_room(state: State<'_, AppState>, id: String) -> CmdResult<()> {
-    if state.host.lock().await.as_ref().is_some_and(|server| server.info.room_id == id) {
+async fn delete_room(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    let host = state.host.lock().await;
+    if host.as_ref().is_some_and(|server| server.info.room_id == id) {
         return Err("сначала закройте эту комнату".into());
     }
-    with_rooms(&state, |rooms| rooms.delete(&id))
+    with_rooms_blocking(&app, move |rooms| rooms.delete(&id)).await
 }
 
 /// Видна ли комната в списке «В локальной сети». Для открытой комнаты —
 /// сразу.
 #[tauri::command]
-async fn set_room_lan(state: State<'_, AppState>, id: String, visible: bool) -> CmdResult<()> {
-    with_rooms(&state, |rooms| rooms.update(&id, |room| room.lan = visible))?;
-    if let Some(server) = state.host.lock().await.as_ref().filter(|s| s.info.room_id == id) {
+async fn set_room_lan(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    visible: bool,
+) -> CmdResult<()> {
+    let host = state.host.lock().await;
+    let room_id = id.clone();
+    with_rooms_blocking(&app, move |rooms| rooms.update(&room_id, |room| room.lan = visible))
+        .await?;
+    if let Some(server) = host.as_ref().filter(|s| s.info.room_id == id) {
         server.set_lan(visible);
     }
     Ok(())
@@ -703,11 +818,11 @@ async fn start_server(
     state: State<'_, AppState>,
     room_id: String,
 ) -> CmdResult<Hosted> {
+    let mut host = state.host.lock().await;
     let (room, room_file) = with_rooms(&state, |rooms| {
         let room = rooms.get(&room_id).ok_or_else(|| anyhow::anyhow!("комната не найдена"))?;
         Ok((room, rooms.invite_file(&room_id)))
     })?;
-    let mut host = state.host.lock().await;
     if host.as_ref().is_some_and(|server| server.info.room_id != room_id) {
         return Err("открыта другая комната — сначала закройте её".into());
     }
@@ -735,15 +850,20 @@ async fn set_lock(state: State<'_, AppState>, locked: bool) -> CmdResult<()> {
 
 /// Только для своей комнаты: доступ через интернет (пробивка NAT, код приглашения).
 #[tauri::command]
-async fn set_internet(state: State<'_, AppState>, enabled: bool) -> CmdResult<InternetStatus> {
+async fn set_internet(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> CmdResult<InternetStatus> {
     let change = {
         let host = state.host.lock().await;
         let server = host.as_ref().ok_or("комната не создана")?;
-        let change = server.set_internet(enabled).map_err(err)?;
-        with_rooms(&state, |rooms| {
-            rooms.update(&server.info.room_id, |room| room.internet = enabled)
-        })?;
-        change
+        let room_id = server.info.room_id.clone();
+        with_rooms_blocking(&app, move |rooms| {
+            rooms.update(&room_id, |room| room.internet = enabled)
+        })
+        .await?;
+        server.set_internet(enabled).map_err(err)?
     };
     change.await.map_err(|_| "комната уже закрыта".into())
 }
@@ -826,7 +946,10 @@ pub(crate) async fn shutdown(app: &AppHandle) {
     let server = state.host.lock().await.take();
     screen::close_all_viewers(app);
     camera::forget(app, None);
-    drop(mic_test);
+    let mic_test_guard = mic_test.map(|test| tokio::task::spawn_blocking(move || drop(test)));
+    if let Some(handle) = mic_test_guard {
+        let _ = handle.await;
+    }
     if let Some(call) = call {
         call.hang_up().await;
     }
@@ -859,17 +982,24 @@ async fn set_avatar(state: State<'_, AppState>, data: Vec<u8>) -> CmdResult<Opti
             .ok_or("картинка слишком большая или в неизвестном формате")?;
         Some(data_url(mime, &data))
     };
-    if let Some(file) = state.avatar_file.lock().unwrap().as_ref() {
-        let saved = if data.is_empty() {
-            std::fs::remove_file(file).or_else(|e| match e.kind() {
-                std::io::ErrorKind::NotFound => Ok(()),
-                _ => Err(e),
-            })
-        } else {
-            std::fs::create_dir_all(file.parent().expect("файл в папке"))
-                .and_then(|()| std::fs::write(file, &data))
-        };
-        saved.map_err(|e| format!("не удалось сохранить аватарку: {e}"))?;
+    let file = state.avatar_file.lock().unwrap().clone();
+    if let Some(file) = file {
+        let bytes = data.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let saved = if bytes.is_empty() {
+                std::fs::remove_file(&file)
+                    .or_else(|e| match e.kind() {
+                        std::io::ErrorKind::NotFound => Ok(()),
+                        _ => Err(e),
+                    })
+                    .map_err(anyhow::Error::from)
+            } else {
+                storage::write_private_atomic(&file, &bytes)
+            };
+            saved.map_err(|e| format!("не удалось сохранить аватарку: {e:#}"))
+        })
+        .await
+        .map_err(err)??;
     }
     *state.avatar.lock().unwrap() = data.clone();
     if let Some(call) = state.call.lock().await.as_ref() {
@@ -893,12 +1023,12 @@ async fn send_chat(state: State<'_, AppState>, text: String) -> CmdResult<()> {
 /// другой человек, и запускать по ней программы или файлы нельзя.
 #[tauri::command]
 fn open_url(app: AppHandle, url: String) -> CmdResult<()> {
-    let lower = url.to_ascii_lowercase();
-    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+    let parsed = reqwest::Url::parse(url.trim()).map_err(|_| "некорректная ссылка".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err("открываются только ссылки http и https".into());
     }
     use tauri_plugin_opener::OpenerExt;
-    app.opener().open_url(url, None::<&str>).map_err(err)
+    app.opener().open_url(parsed.to_string(), None::<&str>).map_err(err)
 }
 
 /// Только хост: заглушить участника для всех или вернуть ему голос.
@@ -935,14 +1065,23 @@ async fn set_input_device(
     state: State<'_, AppState>,
     device: Option<String>,
 ) -> CmdResult<Option<String>> {
-    let mut call = state.call.lock().await;
-    let Some(call) = call.as_mut() else { return Ok(None) };
+    let mut call = Arc::clone(&state.call).lock_owned().await;
+    if call.is_none() {
+        return Ok(None);
+    }
     let device = device.filter(|d| !d.is_empty());
-    call.set_input(device.as_deref()).map_err(|e| format!("{e:#}"))?;
+    let dev_for_task = device.clone();
+    let name = tauri::async_runtime::spawn_blocking(move || {
+        let call = call.as_mut().expect("проверено выше");
+        call.set_input(dev_for_task.as_deref()).map_err(|e| format!("{e:#}"))?;
+        Ok::<_, String>(call.audio.capture().device_name.clone())
+    })
+    .await
+    .map_err(err)??;
     if let Some(params) = state.params.lock().unwrap().as_mut() {
         params.input = device;
     }
-    Ok(Some(call.audio.capture().device_name.clone()))
+    Ok(Some(name))
 }
 
 /// То же для динамиков или наушников.
@@ -951,14 +1090,23 @@ async fn set_output_device(
     state: State<'_, AppState>,
     device: Option<String>,
 ) -> CmdResult<Option<String>> {
-    let mut call = state.call.lock().await;
-    let Some(call) = call.as_mut() else { return Ok(None) };
+    let mut call = Arc::clone(&state.call).lock_owned().await;
+    if call.is_none() {
+        return Ok(None);
+    }
     let device = device.filter(|d| !d.is_empty());
-    call.set_output(device.as_deref()).map_err(|e| format!("{e:#}"))?;
+    let dev_for_task = device.clone();
+    let name = tauri::async_runtime::spawn_blocking(move || {
+        let call = call.as_mut().expect("проверено выше");
+        call.set_output(dev_for_task.as_deref()).map_err(|e| format!("{e:#}"))?;
+        Ok::<_, String>(call.audio.playback().device_name.clone())
+    })
+    .await
+    .map_err(err)??;
     if let Some(params) = state.params.lock().unwrap().as_mut() {
         params.output = device;
     }
-    Ok(Some(call.audio.playback().device_name.clone()))
+    Ok(Some(name))
 }
 
 #[derive(Serialize)]
@@ -1063,6 +1211,22 @@ fn set_vad_threshold(state: State<'_, AppState>, db: f32) {
 }
 
 #[tauri::command]
+fn set_window_hidden(app: AppHandle, state: State<'_, AppState>, label: String, hidden: bool) {
+    state.set_window_hidden(&label, hidden);
+    #[cfg(desktop)]
+    if !hidden && let Some(id) = screen::peer_of_window(&label) {
+        app.state::<screen::Screens>().request_keyframe(id);
+    }
+    #[cfg(mobile)]
+    if !hidden && label == "main" {
+        let screens = app.state::<screen::Screens>();
+        for id in screens.active_peers() {
+            screens.request_keyframe(id);
+        }
+    }
+}
+
+#[tauri::command]
 fn set_mode(app: AppHandle, state: State<'_, AppState>, mode: String) -> CmdResult<()> {
     let mode = match mode.as_str() {
         "voice" => TxMode::Voice,
@@ -1070,20 +1234,32 @@ fn set_mode(app: AppHandle, state: State<'_, AppState>, mode: String) -> CmdResu
         "ptt" => TxMode::PushToTalk,
         other => return Err(format!("неизвестный режим передачи: {other}")),
     };
+    let key = state.ptt_key.lock().unwrap().clone();
+    apply_ptt_shortcut_for(&app, &state, mode, key.as_deref())?;
+    state.saved_ptt_mode.lock().unwrap().take();
     state.tx.set_mode(mode);
-    apply_ptt_shortcut(&app, &state)
+    state.tx.set_ptt_pressed(false);
+    Ok(())
 }
 
 #[tauri::command]
 fn set_ptt_key(app: AppHandle, state: State<'_, AppState>, key: Option<String>) -> CmdResult<()> {
-    *state.ptt_key.lock().unwrap() = key.filter(|k| !k.is_empty());
-    apply_ptt_shortcut(&app, &state)
+    let next = key.filter(|k| !k.is_empty());
+    let mode = state.tx.mode();
+    apply_ptt_shortcut_for(&app, &state, mode, next.as_deref())?;
+    *state.ptt_key.lock().unwrap() = next;
+    state.tx.set_ptt_pressed(false);
+    Ok(())
 }
 
 /// На телефоне глобальных клавиш нет: рация там — кнопкой на экране.
 #[cfg(mobile)]
-fn apply_ptt_shortcut(_app: &AppHandle, state: &AppState) -> CmdResult<()> {
-    state.tx.set_ptt_pressed(false);
+fn apply_ptt_shortcut_for(
+    _app: &AppHandle,
+    _state: &AppState,
+    _mode: TxMode,
+    _key: Option<&str>,
+) -> CmdResult<()> {
     Ok(())
 }
 
@@ -1091,21 +1267,44 @@ fn apply_ptt_shortcut(_app: &AppHandle, state: &AppState) -> CmdResult<()> {
 /// Пока клавиша зарегистрирована, Windows отдаёт её только нам: в других
 /// программах она работать перестанет. Поэтому в остальных режимах её снимаем.
 #[cfg(desktop)]
-fn apply_ptt_shortcut(app: &AppHandle, state: &AppState) -> CmdResult<()> {
-    let shortcuts = app.global_shortcut();
-    shortcuts.unregister_all().map_err(err)?;
-    state.tx.set_ptt_pressed(false);
+fn apply_ptt_shortcut_for(
+    app: &AppHandle,
+    state: &AppState,
+    mode: TxMode,
+    key: Option<&str>,
+) -> CmdResult<()> {
+    use tauri_plugin_global_shortcut::Shortcut;
 
-    let key = state.ptt_key.lock().unwrap().clone();
-    let (TxMode::PushToTalk, Some(key)) = (state.tx.mode(), key) else {
-        return Ok(());
-    };
-    let tx = state.tx.clone();
-    shortcuts
-        .on_shortcut(key.as_str(), move |_app, _shortcut, event| {
+    let shortcuts = app.global_shortcut();
+    let prev_mode = state.tx.mode();
+    let prev_key = state.ptt_key.lock().unwrap().clone();
+    if mode == TxMode::PushToTalk
+        && let Some(new_key) = key
+    {
+        let shortcut: Shortcut =
+            new_key.parse().map_err(|e| format!("некорректная клавиша {new_key}: {e}"))?;
+        if prev_mode == TxMode::PushToTalk && prev_key.as_deref() == Some(new_key) {
+            return Ok(());
+        }
+        shortcuts.unregister_all().map_err(err)?;
+        let tx = state.tx.clone();
+        if let Err(e) = shortcuts.on_shortcut(shortcut, move |_app, _shortcut, event| {
             tx.set_ptt_pressed(event.state == ShortcutState::Pressed);
-        })
-        .map_err(|e| format!("не удалось назначить клавишу {key}: {e}"))
+        }) {
+            if prev_mode == TxMode::PushToTalk
+                && let Some(old_key) = prev_key
+                && let Ok(old_shortcut) = old_key.parse::<Shortcut>()
+            {
+                let tx = state.tx.clone();
+                let _ = shortcuts.on_shortcut(old_shortcut, move |_app, _shortcut, event| {
+                    tx.set_ptt_pressed(event.state == ShortcutState::Pressed);
+                });
+            }
+            return Err(format!("не удалось назначить клавишу {new_key}: {e}"));
+        }
+        return Ok(());
+    }
+    shortcuts.unregister_all().map_err(err)
 }
 
 #[derive(Serialize)]
@@ -1221,9 +1420,13 @@ pub fn run() {
         )
         .manage(AppState {
             tx: Arc::new(TxState::default()),
-            call: tokio::sync::Mutex::new(None),
+            call: Arc::new(tokio::sync::Mutex::new(None)),
             deafened: AtomicBool::new(false),
             ptt_key: Mutex::new(None),
+            saved_ptt_mode: Mutex::new(None),
+            main_hidden: AtomicBool::new(false),
+            hidden_windows: Mutex::new(std::collections::HashSet::new()),
+            shutting_down: AtomicBool::new(false),
             host: tokio::sync::Mutex::new(None),
             rooms: Mutex::new(None),
             avatar: Mutex::new(Vec::new()),
@@ -1260,8 +1463,12 @@ pub fn run() {
                 .filter(|data| vwf_client::call::image_type(data).is_some())
                 .unwrap_or_default();
             *state.avatar_file.lock().unwrap() = Some(avatar_file);
-            let mailbox = vwf_nat::mailbox::Mailbox::from_env()
-                .unwrap_or_else(|_| vwf_nat::mailbox::Mailbox::memory());
+            let mailbox = vwf_nat::mailbox::Mailbox::from_env().unwrap_or_else(|e| {
+                tracing::warn!(
+                    "не удалось подключиться к почтовому ящику, работаю только в памяти: {e:#}"
+                );
+                vwf_nat::mailbox::Mailbox::memory()
+            });
             let channel_mgr = Arc::new(channels::ChannelManager::new(data_dir.clone(), mailbox));
             let emit_app = app.handle().clone();
             channel_mgr.set_event_sink(move |event, payload| {
@@ -1312,6 +1519,7 @@ pub fn run() {
             mic_test_stop,
             set_cues,
             set_close_to_tray,
+            set_window_hidden,
             send_chat,
             get_avatar,
             set_avatar,
@@ -1400,25 +1608,90 @@ pub fn run() {
 }
 
 #[cfg(desktop)]
+pub(crate) fn begin_exit(app: AppHandle) {
+    let state = app.state::<AppState>();
+    if state.shutting_down.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    state.main_hidden.store(true, Ordering::Relaxed);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+    tauri::async_runtime::spawn(async move {
+        if let Some(mgr) = app.try_state::<Arc<channels::ChannelManager>>() {
+            mgr.end_active_calls_best_effort().await;
+            mgr.stop_all();
+        }
+        shutdown(&app).await;
+        app.exit(0);
+    });
+}
+
+#[cfg(desktop)]
 fn on_desktop_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
     // Окна просмотра чужого экрана закрываются как обычно.
     if screen::peer_of_window(window.label()).is_some() {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            window.app_handle().state::<AppState>().set_window_hidden(window.label(), false);
+        }
         return;
     }
     let tauri::WindowEvent::CloseRequested { api, .. } = event else { return };
+    api.prevent_close();
     let app = window.app_handle();
     let state = app.state::<AppState>();
+    state.main_hidden.store(true, Ordering::Relaxed);
+    let _ = window.hide();
     // Есть значок в трее — прячем окно, звонок продолжается.
     if state.close_to_tray.load(Ordering::Relaxed) && state.tray_ready.load(Ordering::Relaxed) {
-        api.prevent_close();
-        let _ = window.hide();
         return;
     }
-    // Иначе аккуратно кладём трубку и останавливаем свой сервер, чтобы
-    // остальные сразу увидели, что мы ушли, а не ждали таймаута.
-    if let Some(mgr) = app.try_state::<Arc<channels::ChannelManager>>() {
-        mgr.stop_all();
+    // Иначе асинхронно отправляем CallEnd, закрываем звонок/сервер и выходим.
+    begin_exit(app.clone());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state() -> AppState {
+        AppState {
+            tx: Arc::new(TxState::default()),
+            call: Arc::new(tokio::sync::Mutex::new(None)),
+            deafened: AtomicBool::new(false),
+            ptt_key: Mutex::new(None),
+            saved_ptt_mode: Mutex::new(None),
+            main_hidden: AtomicBool::new(false),
+            hidden_windows: Mutex::new(std::collections::HashSet::new()),
+            shutting_down: AtomicBool::new(false),
+            host: tokio::sync::Mutex::new(None),
+            rooms: Mutex::new(None),
+            avatar: Mutex::new(Vec::new()),
+            avatar_file: Mutex::new(None),
+            known: Mutex::new(KnownServers::in_memory()),
+            generation: AtomicU64::new(0),
+            event_token: AtomicU64::new(0),
+            params: Mutex::new(None),
+            cues: AtomicBool::new(true),
+            close_to_tray: AtomicBool::new(true),
+            tray_ready: AtomicBool::new(false),
+            mic_test: Mutex::new(None),
+        }
     }
-    tauri::async_runtime::block_on(shutdown(app));
-    app.exit(0);
+
+    #[test]
+    fn direct_tx_override_switches_ptt_to_voice_and_restores() {
+        let state = test_state();
+        state.tx.set_mode(TxMode::PushToTalk);
+        state.begin_direct_tx_override();
+        assert_eq!(state.tx.mode(), TxMode::Voice);
+        state.restore_direct_tx_override();
+        assert_eq!(state.tx.mode(), TxMode::PushToTalk);
+
+        state.tx.set_mode(TxMode::Always);
+        state.begin_direct_tx_override();
+        assert_eq!(state.tx.mode(), TxMode::Always);
+        state.restore_direct_tx_override();
+        assert_eq!(state.tx.mode(), TxMode::Always);
+    }
 }

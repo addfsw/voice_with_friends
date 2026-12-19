@@ -58,8 +58,9 @@ pub struct InternetStatus {
 
 pub struct HostedServer {
     endpoint: quinn::Endpoint,
-    internet: InternetAccess,
-    task: JoinHandle<()>,
+    internet: Option<InternetAccess>,
+    task: Option<JoinHandle<()>>,
+    stopped: bool,
     /// Секрет хоста: с ним наше собственное подключение получает права
     /// заглушать и выгонять. Каждый запуск комнаты — новый.
     admin_token: String,
@@ -146,7 +147,9 @@ impl HostedServer {
         room_file: PathBuf,
         data_dir: PathBuf,
     ) -> anyhow::Result<Self> {
-        let room_bytes = load_or_create_room(&room_file)?;
+        let room_bytes = tokio::task::spawn_blocking(move || load_or_create_room(&room_file))
+            .await
+            .map_err(|e| anyhow::anyhow!("ошибка чтения кода комнаты: {e}"))??;
         Self::start_inner(
             room.id.clone(),
             room.name.clone(),
@@ -173,7 +176,7 @@ impl HostedServer {
             name,
             false,
             "",
-            8,
+            2,
             vwf_nat::new_room_id(),
             None,
             true,
@@ -202,28 +205,40 @@ impl HostedServer {
     ) -> anyhow::Result<Self> {
         let admin_token = random_token();
         let bind_on = |port: u16| {
-            let config = vwf_server::Config {
-                bind: SocketAddr::from(([0, 0, 0, 0], port)),
-                echo: false,
-                data_dir: Some(data_dir.clone()),
-                name: name.clone(),
-                discovery,
-                admin_token: Some(admin_token.clone()),
-            };
-            let socket = NatSocket::bind(SocketAddr::from(([0, 0, 0, 0], port)))?;
-            let server = vwf_server::Server::bind_with_socket(config, Some(socket.clone() as _))?;
-            anyhow::Ok((server, socket))
+            let data_dir = data_dir.clone();
+            let name = name.clone();
+            let admin_token = admin_token.clone();
+            let handle = tokio::runtime::Handle::current();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let _guard = handle.enter();
+                    let config = vwf_server::Config {
+                        bind: SocketAddr::from(([0, 0, 0, 0], port)),
+                        echo: false,
+                        data_dir: Some(data_dir),
+                        name,
+                        discovery,
+                        admin_token: Some(admin_token),
+                    };
+                    let socket = NatSocket::bind(SocketAddr::from(([0, 0, 0, 0], port)))?;
+                    let server =
+                        vwf_server::Server::bind_with_socket(config, Some(socket.clone() as _))?;
+                    anyhow::Ok((server, socket))
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("ошибка запуска сервера: {e}"))?
+            }
         };
 
         // Если комнату только что закрыли, порт освобождается не мгновенно
         // (десятки миллисекунд), поэтому немного подождём.
         let started = Instant::now();
         let (server, socket) = loop {
-            match bind_on(DEFAULT_PORT) {
+            match bind_on(DEFAULT_PORT).await {
                 Ok(bound) => break bound,
                 Err(e) if is_addr_in_use(&e) => {
                     if fallback_ephemeral_port {
-                        break bind_on(0)?;
+                        break bind_on(0).await?;
                     }
                     if started.elapsed() > Duration::from_secs(1) {
                         bail!(
@@ -249,7 +264,9 @@ impl HostedServer {
         access.set_password(password);
         access.set_max_peers(max_peers);
         let task = tauri::async_runtime::spawn(server.run());
-        let addresses = vwf_server::reachable_addresses(port)
+        let addresses = tokio::task::spawn_blocking(move || vwf_server::reachable_addresses(port))
+            .await
+            .unwrap_or_default()
             .into_iter()
             .map(|(interface, addr)| HostAddress {
                 interface,
@@ -262,8 +279,9 @@ impl HostedServer {
             .collect();
         Ok(Self {
             endpoint,
-            internet: InternetAccess::new(socket, invite),
-            task,
+            internet: Some(InternetAccess::new(socket, invite)),
+            task: Some(task),
+            stopped: false,
             admin_token,
             fingerprint,
             locked,
@@ -283,15 +301,50 @@ impl HostedServer {
     /// Включает или выключает доступ через интернет. Пока он включён, программа
     /// обращается к STUN-серверам и к почтовому ящику (ntfy.sh).
     pub fn set_internet(&self, enabled: bool) -> anyhow::Result<oneshot::Receiver<InternetStatus>> {
-        self.internet.change(enabled.then(Mailbox::from_env).transpose()?)
+        let internet =
+            self.internet.as_ref().ok_or_else(|| anyhow::anyhow!("комната уже закрыта"))?;
+        internet.change(enabled.then(Mailbox::from_env).transpose()?)
     }
 
     pub fn internet_status(&self) -> InternetStatus {
-        InternetAccess::status(&self.internet.invite, &self.internet.active)
+        match self.internet.as_ref() {
+            Some(internet) => InternetAccess::status(&internet.invite, &internet.active),
+            None => InternetStatus::default(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn subscribe_internet(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        let internet = self.internet.as_ref()?;
+        internet.active.lock().unwrap().as_ref().map(HostRendezvous::subscribe_changes)
+    }
+
+    /// Ждёт, пока STUN или UPnP определят внешний адрес (или истечёт `timeout`).
+    #[allow(dead_code)]
+    pub async fn wait_internet_ready(&self, timeout: Duration) -> InternetStatus {
+        let mut rx = self.subscribe_internet();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let status = self.internet_status();
+            if status.public.is_some() || status.mapped.is_some() || !status.enabled {
+                return status;
+            }
+            let Some(ref mut rx) = rx else {
+                return status;
+            };
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return status;
+            }
+            match tokio::time::timeout(remaining, rx.changed()).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(_)) | Err(_) => return self.internet_status(),
+            }
+        }
     }
 
     pub fn invite_code(&self) -> String {
-        self.internet.invite.encode()
+        self.internet.as_ref().map(|i| i.invite.encode()).unwrap_or_default()
     }
 
     /// «Никого больше не пускать»: новые участники получают отказ.
@@ -316,16 +369,34 @@ impl HostedServer {
     }
 
     /// Останавливает сервер: все участники получат «сервер остановлен».
-    pub async fn stop(self) {
+    pub async fn stop(mut self) {
         // Сначала перестаём отвечать гостям, потом закрываем сервер.
-        if let Ok(closed) = self.internet.change(None) {
-            let _ = closed.await;
+        if let Some(internet) = self.internet.take() {
+            if let Ok(closed) = internet.change(None) {
+                let _ = closed.await;
+            }
+            drop(internet);
         }
-        drop(self.internet);
         self.endpoint.close(0u32.into(), vwf_proto::SERVER_STOPPED_REASON.as_bytes());
         let _ = tokio::time::timeout(Duration::from_secs(1), self.endpoint.wait_idle()).await;
-        drop(self.endpoint);
-        let _ = self.task.await;
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+        self.stopped = true;
+    }
+}
+
+impl Drop for HostedServer {
+    fn drop(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
+        self.endpoint.close(0u32.into(), vwf_proto::SERVER_STOPPED_REASON.as_bytes());
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        drop(self.internet.take());
     }
 }
 
@@ -362,5 +433,34 @@ mod tests {
         let messages = mailbox.recent(&topic, Duration::from_secs(10)).await.unwrap();
         assert_eq!(messages, [r#"{"t":"closed"}"#]);
         assert!(!access.change(None).unwrap().await.unwrap().enabled);
+    }
+
+    #[tokio::test]
+    async fn dropping_hosted_server_releases_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = HostedServer::start_inner(
+            "test-drop".into(),
+            "Тест".into(),
+            false,
+            "",
+            2,
+            [2; 16],
+            None,
+            true,
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+        let port = server.info.port;
+        drop(server);
+        let mut rebound = false;
+        for _ in 0..50 {
+            if std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok() {
+                rebound = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(rebound, "порт {port} не освободился после drop(HostedServer)");
     }
 }
