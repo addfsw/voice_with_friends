@@ -813,7 +813,7 @@ impl ChannelManager {
                         device_label: env.device_label,
                         time_ms: env.time_ms,
                         text,
-                        status: "delivered".to_string(),
+                        status: if is_mine { "sent" } else { "delivered" }.to_string(),
                     };
                     match push_message_locked(&mut inner, channel_id, msg.clone(), live && !is_mine)
                     {
@@ -973,14 +973,15 @@ impl ChannelManager {
                     let outgoing =
                         inner.outgoing_call.as_ref().filter(|(cid, _)| cid == channel_id).cloned();
                     if outgoing.is_some() {
-                        if profile.user_id > env.sender_id {
+                        if live && profile.user_id > env.sender_id {
                             // Встречный звонок: сторона с большим user_id уступает и
                             // присоединяется к предложению собеседника.
                             inner.outgoing_call = None;
                             inner.active_calls.insert(channel_id.to_string(), offer.clone());
-                            if live { OfferOutcome::GlareJoin(offer) } else { OfferOutcome::Ignore }
+                            OfferOutcome::GlareJoin(offer)
                         } else {
-                            // Меньший user_id остаётся хостом своего вызова.
+                            // Меньший user_id остаётся хостом своего вызова; при !live-повторе
+                            // не трогаем живой исходящий звонок без уведомления UI.
                             OfferOutcome::Ignore
                         }
                     } else if !live
@@ -1016,8 +1017,11 @@ impl ChannelManager {
                     } else if let Some(active) =
                         inner.active_calls.get_mut(channel_id).filter(|c| c.call_id == call_id)
                     {
-                        active.host_invite = host_invite.clone();
-                        true
+                        let changed = active.host_invite != host_invite;
+                        if changed {
+                            active.host_invite = host_invite.clone();
+                        }
+                        live && changed
                     } else {
                         false
                     }
@@ -2199,6 +2203,76 @@ mod tests {
             "CallHostSwitch от собственного устройства не должен вызывать событие переключения"
         );
         assert_eq!(mgr.active_call(&ch_id).unwrap().host_invite, "poi-original");
+
+        // Повторная доставка (!live) обновляет адрес хоста, но не переподключает живой звонок.
+        let replay = ChannelEnvelope::new(
+            "u-remote",
+            "d-remote",
+            "Мама",
+            "с телефона",
+            now_ms(),
+            ChannelPayload::CallHostSwitch { call_id: 77, host_invite: "poi-replayed".into() },
+        );
+        mgr.apply_envelope(&ch_id, replay.clone(), false).await;
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "CallHostSwitch при !live-повторе не должен переизлучать событие"
+        );
+        assert_eq!(mgr.active_call(&ch_id).unwrap().host_invite, "poi-replayed");
+
+        // Тот же самый host_invite, пришедший повторно live, также не переизлучается.
+        mgr.apply_envelope(&ch_id, replay, true).await;
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "CallHostSwitch с неизменившимся host_invite не должен переизлучать событие"
+        );
+
+        // Новый live host_invite обновляет состояние и излучает событие один раз.
+        let live_new = ChannelEnvelope::new(
+            "u-remote",
+            "d-remote",
+            "Мама",
+            "с телефона",
+            now_ms(),
+            ChannelPayload::CallHostSwitch { call_id: 77, host_invite: "poi-live-new".into() },
+        );
+        mgr.apply_envelope(&ch_id, live_new, true).await;
+        {
+            let ev = events.lock().unwrap();
+            assert_eq!(ev.len(), 1);
+            match &ev[0] {
+                ChannelEventMsg::CallHostSwitch(sw) => assert_eq!(sw.host_invite, "poi-live-new"),
+                other => panic!("ожидалось CallHostSwitch, получено {other:?}"),
+            }
+        }
+        assert_eq!(mgr.active_call(&ch_id).unwrap().host_invite, "poi-live-new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn own_text_echo_stores_sent_status_until_ack() {
+        let dir = temp_dir("own-text-echo");
+        let mgr = Arc::new(ChannelManager::new(dir.clone(), Mailbox::memory()));
+        let created = mgr.create_channel("Мама", false).unwrap();
+        let ch_id = created.channel.id;
+        let profile = mgr.profile();
+
+        let env = ChannelEnvelope::new(
+            profile.user_id,
+            profile.device_id,
+            "Иван",
+            "с ПК",
+            now_ms(),
+            ChannelPayload::Text {
+                text: "Эхо собственного сообщения".into()
+            },
+        );
+        mgr.apply_envelope(&ch_id, env, true).await;
+
+        let msgs = mgr.messages(&ch_id);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].status, "sent", "собственное эхо не должно помечаться как delivered");
+        assert_eq!(mgr.list_summaries()[0].unread, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2367,6 +2441,12 @@ mod tests {
                 on_wifi: true,
             },
         );
+
+        // Повтор (!live) не должен сбрасывать активный исходящий вызов без события в UI.
+        high.apply_envelope(&ch_id, low_offer.clone(), false).await;
+        assert!(high_events.lock().unwrap().is_empty());
+        assert_eq!(high.active_call(&ch_id).unwrap().call_id, 202);
+        assert_eq!(high.inner.lock().unwrap().outgoing_call, Some((ch_id.clone(), 202)));
 
         low.apply_envelope(&ch_id, high_offer, true).await;
         high.apply_envelope(&ch_id, low_offer, true).await;

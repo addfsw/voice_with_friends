@@ -431,6 +431,8 @@ async fn connect(
     // звонка, если он ещё где-то в пути, больше ни на что не влияют.
     let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
     *state.params.lock().unwrap() = Some(params.clone());
+    // Обычная комната всегда использует выбранный пользователем режим передачи.
+    state.restore_direct_tx_override();
     // Проверка микрофона заняла бы микрофон и динамики.
     let test = state.mic_test.lock().unwrap().take();
     if let Some(test) = test {
@@ -622,6 +624,7 @@ async fn finish_ended_call(
     {
         state.generation.fetch_add(1, Ordering::SeqCst);
         *state.params.lock().unwrap() = None;
+        state.restore_direct_tx_override();
         (true, slot.take())
     } else {
         (false, None)
@@ -693,8 +696,18 @@ async fn reconnect(app: AppHandle, generation: u64, reason: String) {
         }
         tokio::time::sleep(RECONNECT_PAUSE).await;
     }
-    if current() {
+    if finish_reconnect_if_current(&state, generation) {
         let _ = app.emit("call-ended", CallEnded { reason: last_error });
+    }
+}
+
+/// Очищает временный режим передачи, если исчерпавший попытки reconnect всё ещё актуален.
+fn finish_reconnect_if_current(state: &AppState, generation: u64) -> bool {
+    if state.generation.load(Ordering::SeqCst) == generation {
+        state.restore_direct_tx_override();
+        true
+    } else {
+        false
     }
 }
 
@@ -713,6 +726,7 @@ async fn disconnect(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()>
     // Сначала новое поколение: так остановится и переподключение, если оно идёт.
     state.generation.fetch_add(1, Ordering::SeqCst);
     *state.params.lock().unwrap() = None;
+    state.restore_direct_tx_override();
     let call = state.call.lock().await.take();
     screen::close_all_viewers(&app);
     camera::forget(&app, None);
@@ -1737,13 +1751,33 @@ mod tests {
             password: None,
         });
 
+        state.tx.set_mode(TxMode::PushToTalk);
+        state.begin_direct_tx_override();
+        assert_eq!(state.tx.mode(), TxMode::Voice);
+
         let (emit, call) = finish_ended_call(&state, 3, 7).await;
         assert!(emit);
         assert!(call.is_none());
         assert_ne!(state.generation.load(Ordering::SeqCst), 3);
         assert!(state.params.lock().unwrap().is_none());
+        assert_eq!(state.tx.mode(), TxMode::PushToTalk);
 
         let (emit_again, _) = finish_ended_call(&state, 3, 7).await;
         assert!(!emit_again);
+    }
+
+    #[test]
+    fn finish_reconnect_restores_ptt_only_for_current_generation() {
+        let state = test_state();
+        state.generation.store(5, Ordering::SeqCst);
+        state.tx.set_mode(TxMode::PushToTalk);
+        state.begin_direct_tx_override();
+        assert_eq!(state.tx.mode(), TxMode::Voice);
+
+        assert!(!finish_reconnect_if_current(&state, 4));
+        assert_eq!(state.tx.mode(), TxMode::Voice);
+
+        assert!(finish_reconnect_if_current(&state, 5));
+        assert_eq!(state.tx.mode(), TxMode::PushToTalk);
     }
 }
