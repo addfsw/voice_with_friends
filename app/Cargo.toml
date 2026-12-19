@@ -19,7 +19,7 @@ crate-type = ["cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-vwf-client.workspace = true
+vwf-client = { workspace = true, default-features = false }
 vwf-proto.workspace = true
 vwf-server.workspace = true
 vwf-nat.workspace = true

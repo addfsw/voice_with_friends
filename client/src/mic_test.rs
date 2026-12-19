@@ -104,8 +104,9 @@ impl MicTest {
 
 impl Drop for MicTest {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
+            t.thread().unpark();
             let _ = t.join();
         }
     }
@@ -189,7 +190,9 @@ fn run(
         check_device_progress(last_progress)?;
         remaining = now;
     }
-    thread::sleep(Duration::from_millis(100));
+    if !stop.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(100));
+    }
     Ok(())
 }
 

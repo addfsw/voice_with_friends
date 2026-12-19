@@ -126,6 +126,7 @@ impl AudioArgs {
             },
             playback_ms: self.playback_ms,
             cues: !self.no_cues,
+            deafened: false,
         }
     }
 
@@ -515,7 +516,7 @@ const LOOPBACK_ID: PeerId = 0;
 /// «Плохая сеть» для режима loopback: теряет и задерживает пакеты, чтобы было
 /// слышно, как с этим справляются джиттер-буфер, FEC и PLC.
 struct SimulatedNetwork {
-    queue: mpsc::Sender<(Instant, u32, Vec<u8>)>,
+    queue: mpsc::Sender<(Instant, u32, bytes::Bytes)>,
     loss: f32,
     jitter_ms: u32,
     rng: std::sync::atomic::AtomicU64,
@@ -527,7 +528,7 @@ impl SimulatedNetwork {
         loss_percent: f32,
         jitter_ms: u32,
     ) -> Self {
-        let (queue, incoming) = mpsc::channel::<(Instant, u32, Vec<u8>)>();
+        let (queue, incoming) = mpsc::channel::<(Instant, u32, bytes::Bytes)>();
         std::thread::spawn(move || {
             let mut in_flight = Vec::new();
             loop {
@@ -540,7 +541,7 @@ impl SimulatedNetwork {
                 in_flight.retain(|(due, seq, opus)| {
                     if *due <= now {
                         if let Some(mixer) = mixer.get() {
-                            mixer.push_packet(LOOPBACK_ID, *seq, opus);
+                            mixer.push_packet(LOOPBACK_ID, *seq, opus.clone());
                         }
                         false
                     } else {
@@ -575,6 +576,6 @@ impl SimulatedNetwork {
             return;
         }
         let delay = Duration::from_millis((self.random() * self.jitter_ms as f32) as u64);
-        let _ = self.queue.send((Instant::now() + delay, seq, opus.to_vec()));
+        let _ = self.queue.send((Instant::now() + delay, seq, bytes::Bytes::copy_from_slice(opus)));
     }
 }

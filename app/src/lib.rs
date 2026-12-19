@@ -421,6 +421,7 @@ pub(crate) async fn start_call(
         input: params.input.clone(),
         output: params.output.clone(),
         cues: state.cues.load(Ordering::Relaxed),
+        deafened: state.deafened.load(Ordering::Relaxed),
         ..AudioSettings::default()
     };
     // К своему серверу подключаемся с секретом хоста и знаем его сертификат

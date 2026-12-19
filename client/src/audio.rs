@@ -17,16 +17,28 @@ use std::time::Instant;
 
 #[cfg(not(target_os = "android"))]
 use anyhow::{Context, bail};
+#[cfg(not(target_os = "android"))]
 use cpal::StreamConfig;
 #[cfg(not(target_os = "android"))]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 #[cfg(not(target_os = "android"))]
 use cpal::{Device, FromSample, SampleFormat, SizedSample};
-use ringbuf::traits::{Consumer, Producer, Split};
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
-use vwf_proto::SAMPLE_RATE;
+use vwf_proto::{FRAME_SAMPLES, SAMPLE_RATE};
 
 use crate::resample::Resampler;
+
+/// Формат аудиопотока устройства (число каналов и частота дискретизации).
+/// Не зависит от `cpal`, чтобы на Android можно было обходиться без него.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioStreamConfig {
+    pub channels: u16,
+    pub sample_rate: u32,
+}
+
+/// Размер стекового буфера для пакетного обмена с кольцевым буфером в RT-колбэках.
+const RT_BATCH: usize = 256;
 
 /// Сигнал «в кольцевом буфере что-то изменилось» от аудиоколбэка рабочему потоку.
 ///
@@ -209,7 +221,7 @@ type StreamHandle = crate::aaudio::Stream;
 pub struct Capture {
     _stream: StreamHandle,
     pub device_name: String,
-    pub config: StreamConfig,
+    pub config: AudioStreamConfig,
     /// Сколько раз система теряла кусочки звука с микрофона.
     pub glitches: Arc<AtomicU64>,
 }
@@ -239,6 +251,9 @@ pub fn start_capture(
     let (producer, consumer) = HeapRb::<f32>::new(SAMPLE_RATE as usize).split();
 
     let stream = match supported.sample_format() {
+        SampleFormat::F32 if config.channels == 1 && config.sample_rate == SAMPLE_RATE => {
+            build_input_f32_mono(&device, config, producer, &glitches, wakeup.clone())
+        }
         SampleFormat::F32 => {
             build_input::<f32>(&device, config, producer, &glitches, wakeup.clone())
         }
@@ -258,7 +273,40 @@ pub fn start_capture(
         other => bail!("формат сэмплов микрофона {other} не поддерживается"),
     }?;
     stream.play()?;
-    Ok((Capture { _stream: stream, device_name: device_name(&device), config, glitches }, consumer))
+    let stream_config =
+        AudioStreamConfig { channels: config.channels, sample_rate: config.sample_rate };
+    Ok((
+        Capture {
+            _stream: stream,
+            device_name: device_name(&device),
+            config: stream_config,
+            glitches,
+        },
+        consumer,
+    ))
+}
+
+#[cfg(not(target_os = "android"))]
+fn build_input_f32_mono(
+    device: &Device,
+    config: StreamConfig,
+    mut producer: HeapProd<f32>,
+    glitches: &Arc<AtomicU64>,
+    wakeup: Arc<Wakeup>,
+) -> anyhow::Result<cpal::Stream> {
+    let stream = device.build_input_stream(
+        config,
+        move |data: &[f32], _: &cpal::InputCallbackInfo| {
+            // Буфер переполнен — значит, его никто не читает; просто теряем звук.
+            let _ = producer.push_slice(data);
+            if producer.occupied_len() >= FRAME_SAMPLES {
+                wakeup.wake();
+            }
+        },
+        stream_error_handler(glitches.clone()),
+        None,
+    )?;
+    Ok(stream)
 }
 
 #[cfg(not(target_os = "android"))]
@@ -275,19 +323,31 @@ where
 {
     let channels = config.channels as usize;
     let mut resampler = Resampler::new(config.sample_rate, SAMPLE_RATE);
+    let mut batch = [0.0f32; RT_BATCH];
     let stream = device.build_input_stream(
         config,
         move |data: &[T], _: &cpal::InputCallbackInfo| {
+            let mut n = 0usize;
             for frame in data.chunks_exact(channels) {
                 // Сводим все каналы микрофона в моно.
                 let mono =
                     frame.iter().map(|s| s.to_sample::<f32>()).sum::<f32>() / channels as f32;
                 resampler.push(mono, |s| {
-                    // Буфер переполнен — значит, его никто не читает; просто теряем звук.
-                    let _ = producer.try_push(s);
+                    batch[n] = s;
+                    n += 1;
+                    if n == batch.len() {
+                        // Буфер переполнен — значит, его никто не читает; просто теряем звук.
+                        let _ = producer.push_slice(&batch);
+                        n = 0;
+                    }
                 });
             }
-            wakeup.wake();
+            if n > 0 {
+                let _ = producer.push_slice(&batch[..n]);
+            }
+            if producer.occupied_len() >= FRAME_SAMPLES {
+                wakeup.wake();
+            }
         },
         stream_error_handler(glitches.clone()),
         None,
@@ -299,7 +359,7 @@ where
 pub struct Playback {
     _stream: StreamHandle,
     pub device_name: String,
-    pub config: StreamConfig,
+    pub config: AudioStreamConfig,
     /// На Android маршрут и частота устройства могут смениться прямо во время звонка.
     pub sample_rate: Arc<AtomicU32>,
     /// Сколько раз воспроизведению не хватило звука (или система сообщила о сбое).
@@ -322,6 +382,9 @@ pub fn start_playback(
     let glitches = Arc::new(AtomicU64::new(0));
 
     let stream = match supported.sample_format() {
+        SampleFormat::F32 if config.channels == 1 => {
+            build_output_f32_mono(&device, config, consumer, &glitches, wakeup.clone())
+        }
         SampleFormat::F32 => {
             build_output::<f32>(&device, config, consumer, &glitches, wakeup.clone())
         }
@@ -343,16 +406,52 @@ pub fn start_playback(
         other => bail!("формат сэмплов устройства вывода {other} не поддерживается"),
     }?;
     stream.play()?;
+    let stream_config =
+        AudioStreamConfig { channels: config.channels, sample_rate: config.sample_rate };
     Ok((
         Playback {
             _stream: stream,
             device_name: device_name(&device),
             sample_rate: Arc::new(AtomicU32::new(config.sample_rate)),
-            config,
+            config: stream_config,
             glitches,
         },
         producer,
     ))
+}
+
+#[cfg(not(target_os = "android"))]
+fn build_output_f32_mono(
+    device: &Device,
+    config: StreamConfig,
+    mut consumer: HeapCons<f32>,
+    glitches: &Arc<AtomicU64>,
+    wakeup: Arc<Wakeup>,
+) -> anyhow::Result<cpal::Stream> {
+    let underruns = glitches.clone();
+    // Пока микшер не положил в буфер первые данные, пустой буфер — норма.
+    let mut primed = false;
+    let stream = device.build_output_stream(
+        config,
+        move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+            let popped = consumer.pop_slice(data);
+            if popped > 0 {
+                primed = true;
+            }
+            if popped < data.len() {
+                data[popped..].fill(0.0);
+                // Микшер держит буфер заполненным всегда, даже тишиной, так что
+                // нехватка данных означает, что он не успел, — это слышно как щелчок.
+                if primed {
+                    underruns.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            wakeup.wake();
+        },
+        stream_error_handler(glitches.clone()),
+        None,
+    )?;
+    Ok(stream)
 }
 
 #[cfg(not(target_os = "android"))]
@@ -370,23 +469,26 @@ where
     let underruns = glitches.clone();
     // Пока микшер не положил в буфер первые данные, пустой буфер — норма.
     let mut primed = false;
+    let mut batch = [0.0f32; RT_BATCH];
     let stream = device.build_output_stream(
         config,
         move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
             let mut starved = false;
-            for frame in data.chunks_exact_mut(channels) {
-                let sample = match consumer.try_pop() {
-                    Some(s) => {
-                        primed = true;
-                        s
-                    }
-                    None => {
-                        starved = true;
-                        0.0
-                    }
-                };
+            for chunk in data.chunks_mut(batch.len() * channels) {
+                let frame_count = chunk.len() / channels;
+                let popped = consumer.pop_slice(&mut batch[..frame_count]);
+                if popped > 0 {
+                    primed = true;
+                }
+                if popped < frame_count {
+                    batch[popped..frame_count].fill(0.0);
+                    starved = true;
+                }
                 // Моно-голос одинаково во все каналы.
-                frame.fill(T::from_sample(sample));
+                for (frame, &sample) in chunk.chunks_exact_mut(channels).zip(&batch[..frame_count])
+                {
+                    frame.fill(T::from_sample(sample));
+                }
             }
             // Микшер держит буфер заполненным всегда, даже тишиной, так что
             // нехватка данных означает, что он не успел, — это слышно как щелчок.
@@ -409,21 +511,37 @@ pub fn start_capture(
 ) -> anyhow::Result<(Capture, HeapCons<f32>)> {
     let stream = crate::aaudio::Stream::open(true)?;
     let rate = stream.sample_rate();
-    let config = StreamConfig {
+    let config = AudioStreamConfig {
         channels: stream.channels(),
         sample_rate: rate.load(Ordering::Relaxed),
-        buffer_size: cpal::BufferSize::Default,
     };
     let (mut producer, consumer) = HeapRb::<f32>::new(SAMPLE_RATE as usize).split();
     let mut resampler = Resampler::new(config.sample_rate, SAMPLE_RATE);
+    let mut batch = [0.0f32; RT_BATCH];
     stream.start(Box::new(move |samples: &mut [f32]| {
-        resampler.set_rates(rate.load(Ordering::Relaxed), SAMPLE_RATE);
-        for &sample in samples.iter() {
-            resampler.push(sample, |s| {
-                let _ = producer.try_push(s);
-            });
+        let src_rate = rate.load(Ordering::Relaxed);
+        resampler.set_rates(src_rate, SAMPLE_RATE);
+        if src_rate == SAMPLE_RATE {
+            let _ = producer.push_slice(samples);
+        } else {
+            let mut n = 0usize;
+            for &sample in samples.iter() {
+                resampler.push(sample, |s| {
+                    batch[n] = s;
+                    n += 1;
+                    if n == batch.len() {
+                        let _ = producer.push_slice(&batch);
+                        n = 0;
+                    }
+                });
+            }
+            if n > 0 {
+                let _ = producer.push_slice(&batch[..n]);
+            }
         }
-        wakeup.wake();
+        if producer.occupied_len() >= FRAME_SAMPLES {
+            wakeup.wake();
+        }
     }))?;
     let capture = Capture {
         _stream: stream,
@@ -448,10 +566,9 @@ pub fn start_playback(
 ) -> anyhow::Result<(Playback, HeapProd<f32>)> {
     let stream = crate::aaudio::Stream::open(false)?;
     let sample_rate = stream.sample_rate();
-    let config = StreamConfig {
+    let config = AudioStreamConfig {
         channels: stream.channels(),
         sample_rate: sample_rate.load(Ordering::Relaxed),
-        buffer_size: cpal::BufferSize::Default,
     };
     let (producer, mut consumer) =
         HeapRb::<f32>::new(android_playback_capacity(config.sample_rate)).split();
@@ -459,21 +576,15 @@ pub fn start_playback(
     let underruns = glitches.clone();
     let mut primed = false;
     stream.start(Box::new(move |samples: &mut [f32]| {
-        let mut starved = false;
-        for sample in samples.iter_mut() {
-            *sample = match consumer.try_pop() {
-                Some(s) => {
-                    primed = true;
-                    s
-                }
-                None => {
-                    starved = true;
-                    0.0
-                }
-            };
+        let popped = consumer.pop_slice(samples);
+        if popped > 0 {
+            primed = true;
         }
-        if starved && primed {
-            underruns.fetch_add(1, Ordering::Relaxed);
+        if popped < samples.len() {
+            samples[popped..].fill(0.0);
+            if primed {
+                underruns.fetch_add(1, Ordering::Relaxed);
+            }
         }
         wakeup.wake();
     }))?;
