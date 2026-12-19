@@ -162,21 +162,30 @@ async fn deliver_body<F>(
     read: F,
     preceding: Option<oneshot::Receiver<()>>,
     ready: mpsc::Sender<Frame>,
-    finish: oneshot::Sender<()>,
+    mut finish: oneshot::Sender<()>,
 ) where
     F: std::future::Future<Output = Option<Vec<u8>>>,
 {
-    let data = match preceding {
-        Some(prev) if !header.keyframe => {
-            let (data, _) = tokio::join!(read, prev);
-            data
+    let run = async {
+        match preceding {
+            Some(prev) if !header.keyframe => {
+                let (data, _) = tokio::join!(read, prev);
+                data
+            }
+            _ => read.await,
         }
-        _ => read.await,
     };
-    if let Some(data) = data
-        && !finish.is_closed()
-    {
-        let _ = ready.send((from, header, data)).await;
+    let data = tokio::select! {
+        biased;
+        () = finish.closed() => return,
+        data = run => data,
+    };
+    if let Some(data) = data {
+        tokio::select! {
+            biased;
+            () = finish.closed() => return,
+            _ = ready.send((from, header, data)) => {}
+        }
     }
     let _ = finish.send(());
 }
@@ -243,5 +252,67 @@ mod tests {
         next_delta_task.await.unwrap();
         kf_task.await.unwrap();
         delta_task.abort();
+    }
+
+    #[tokio::test]
+    async fn keyframe_cancels_superseded_delta_chain_and_suppresses_stale_delta() {
+        let (ready_tx, mut ready_rx) = mpsc::channel(4);
+        let (d1_tx, d1_rx) = oneshot::channel::<Vec<u8>>();
+        let (d1_finish, d1_done) = oneshot::channel();
+        let (d2_finish, d2_done) = oneshot::channel();
+        let (kf3_finish, _kf3_done) = oneshot::channel();
+
+        let d1_header = VideoHeader { frame: 10, keyframe: false, ..VideoHeader::default() };
+        let d2_header = VideoHeader { frame: 11, keyframe: false, ..VideoHeader::default() };
+        let kf3_header = VideoHeader { frame: 12, keyframe: true, ..VideoHeader::default() };
+
+        let d1_task = tokio::spawn(deliver_body(
+            7,
+            d1_header,
+            async move { d1_rx.await.ok() },
+            None,
+            ready_tx.clone(),
+            d1_finish,
+        ));
+        let d2_task = tokio::spawn(deliver_body(
+            7,
+            d2_header,
+            async { Some(b"d2".to_vec()) },
+            Some(d1_done),
+            ready_tx.clone(),
+            d2_finish,
+        ));
+        let kf3_task = tokio::spawn(deliver_body(
+            7,
+            kf3_header,
+            async { Some(b"kf3".to_vec()) },
+            Some(d2_done),
+            ready_tx,
+            kf3_finish,
+        ));
+
+        let received = tokio::time::timeout(Duration::from_millis(250), ready_rx.recv())
+            .await
+            .expect("keyframe 3 заблокирован цепочкой delta-кадров")
+            .expect("канал кадров закрыт");
+        assert_eq!(received, (7, kf3_header, b"kf3".to_vec()));
+        kf3_task.await.unwrap();
+
+        // Устаревшая цепочка должна завершиться сразу (освободить слоты bodies),
+        // даже пока delta 1 ещё не закончил чтение.
+        tokio::time::timeout(Duration::from_millis(250), d2_task)
+            .await
+            .expect("delta 2 не отменился после прихода keyframe 3")
+            .unwrap();
+        let _ = d1_tx.send(b"stale-d1".to_vec());
+        tokio::time::timeout(Duration::from_millis(250), d1_task)
+            .await
+            .expect("delta 1 не отменился после отмены delta 2")
+            .unwrap();
+
+        assert!(
+            ready_rx.try_recv().is_err(),
+            "устаревший delta 1 или delta 2 доставлен после keyframe 3"
+        );
     }
 }
