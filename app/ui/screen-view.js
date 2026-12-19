@@ -13,6 +13,22 @@
 // маленькой плитки); слой меняется методом setLayer без перезапуска.
 
 let nextCameraToken = 1;
+let webCodecsSupport = null;
+
+function webCodecsWorks() {
+  if (!webCodecsSupport) {
+    webCodecsSupport = (async () => {
+      if (!("VideoDecoder" in window)) return false;
+      try {
+        const support = await VideoDecoder.isConfigSupported({ codec: "avc1.42E01F" });
+        return support.supported === true;
+      } catch {
+        return false;
+      }
+    })();
+  }
+  return webCodecsSupport;
+}
 
 function createScreenView({ peer, canvas, img, onFrame, onFail, camera = null }) {
   const { listen } = window.__TAURI__.event;
@@ -20,10 +36,11 @@ function createScreenView({ peer, canvas, img, onFrame, onFail, camera = null })
 
   // [номер кадра u32][опорный u8][ширина u16][высота u16][вид u8][слой u8]
   const VIDEO_HEADER = 11;
-  const ctx = canvas.getContext("2d");
+  const ctx = canvas.getContext("2d", { alpha: false });
   const timers = [];
   let stopped = false;
   let unlisten = null;
+  let channel = null;
   const token = camera ? nextCameraToken++ : null;
 
   // --- Основной путь: WebCodecs ---
@@ -38,16 +55,6 @@ function createScreenView({ peer, canvas, img, onFrame, onFail, camera = null })
   let lastPacket = null;
   let failures = 0;
   let direct = false;
-
-  async function webCodecsWorks() {
-    if (!("VideoDecoder" in window)) return false;
-    try {
-      const support = await VideoDecoder.isConfigSupported({ codec: "avc1.42E01F" });
-      return support.supported === true;
-    } catch {
-      return false;
-    }
-  }
 
   function toBytes(message) {
     if (message instanceof ArrayBuffer) return new Uint8Array(message);
@@ -102,12 +109,25 @@ function createScreenView({ peer, canvas, img, onFrame, onFail, camera = null })
     if (old && old.state !== "closed") old.close();
   }
 
+  function resetCameraDecoder() {
+    closeDecoder();
+    expected = null;
+    firstPacket = null;
+    lastPacket = null;
+    askKeyframe();
+  }
+
   function onDecoderError(error) {
     console.warn("декодер:", error);
-    closeDecoder();
     failures += 1;
-    if (failures >= 3) useJpeg("декодер видеокарты выдаёт ошибки").catch(onStartError);
-    else askKeyframe();
+    if (camera) {
+      resetCameraDecoder();
+    } else {
+      closeDecoder();
+      expected = null;
+      if (failures >= 3) useJpeg("декодер видеокарты выдаёт ошибки").catch(onStartError);
+      else askKeyframe();
+    }
   }
 
   function configure(newCodec) {
@@ -136,12 +156,15 @@ function createScreenView({ peer, canvas, img, onFrame, onFail, camera = null })
     const keyframe = packet[4] !== 0;
     const data = packet.subarray(VIDEO_HEADER);
     const now = performance.now();
-    if (lastPacket === null || now - lastPacket >= 2000) firstPacket = now;
-    lastPacket = now;
 
     // Пропущенный кадр ломает все следующие до опорного.
     const gap = expected !== null && frameNo !== expected;
     if (!keyframe && (waitingKeyframe || gap || !decoder)) {
+      askKeyframe();
+      return;
+    }
+    // Переполнение очереди декодера: сбрасываем поток до следующего опорного кадра.
+    if (!keyframe && decoder && decoder.decodeQueueSize > 3) {
       askKeyframe();
       return;
     }
@@ -155,23 +178,26 @@ function createScreenView({ peer, canvas, img, onFrame, onFail, camera = null })
       decoder.decode(
         new EncodedVideoChunk({
           type: keyframe ? "key" : "delta",
-          timestamp: Math.round(performance.now() * 1000),
+          timestamp: Math.round(now * 1000),
           data,
         }),
       );
+      if (lastPacket === null || now - lastPacket >= 2000) firstPacket = now;
+      lastPacket = now;
     } catch (e) {
       onDecoderError(e);
     }
   }
 
-  // Страховка: кадры идут, а на экране ничего — переходим на JPEG.
+  // Страховка: кадры идут, а на экране ничего — переходим на JPEG (или перезапуск для камеры).
   timers.push(
     setInterval(() => {
       if (!direct || firstPacket === null) return;
       const now = performance.now();
       const since = Math.max(firstPacket, lastOutput);
       if (lastPacket > lastOutput && now - since > 4000 && now - lastPacket < 2000) {
-        useJpeg("видеокарта не показала ни кадра").catch(onStartError);
+        if (camera) resetCameraDecoder();
+        else useJpeg("видеокарта не показала ни кадра").catch(onStartError);
       }
     }, 1000),
   );
@@ -203,6 +229,10 @@ function createScreenView({ peer, canvas, img, onFrame, onFail, camera = null })
 
   function onError() {
     loading = false;
+    if (stopped || !pending) return;
+    const next = pending;
+    pending = null;
+    load(next);
   }
 
   img?.addEventListener("load", onLoad);
@@ -223,6 +253,10 @@ function createScreenView({ peer, canvas, img, onFrame, onFail, camera = null })
     if (jpeg || stopped) return;
     direct = false;
     for (const timer of timers.splice(0)) clearInterval(timer);
+    if (channel) {
+      channel.onmessage = null;
+      channel = null;
+    }
     closeDecoder();
     canvas.hidden = true;
     if (camera) {
@@ -245,7 +279,7 @@ function createScreenView({ peer, canvas, img, onFrame, onFail, camera = null })
     if (await webCodecsWorks()) {
       if (stopped) return;
       direct = true;
-      const channel = new Channel();
+      channel = new Channel();
       channel.onmessage = onPacket;
       if (camera) {
         await invoke("subscribe_camera", { id: peer, layer: camera.layer, token, channel });
@@ -280,12 +314,21 @@ function createScreenView({ peer, canvas, img, onFrame, onFail, camera = null })
       stopped = true;
       direct = false;
       jpeg = false;
-      for (const timer of timers) clearInterval(timer);
+      if (channel) {
+        channel.onmessage = null;
+        channel = null;
+      }
+      for (const timer of timers.splice(0)) clearInterval(timer);
       unlisten?.();
+      unlisten = null;
       img?.removeEventListener("load", onLoad);
       img?.removeEventListener("error", onError);
+      pending = null;
+      loading = false;
       closeDecoder();
       canvas.hidden = true;
+      canvas.width = 0;
+      canvas.height = 0;
       if (img) {
         img.hidden = true;
         img.removeAttribute("src");

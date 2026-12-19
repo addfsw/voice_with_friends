@@ -55,7 +55,7 @@ test("ошибка интерфейса после connect освобождае�
     const events = [];
     const context = vm.createContext({
       join: { errors: new Map() }, roomsBusy: false, roomStarting: null, call: {},
-      avatars: new Map(), checkName: () => true, $: () => ({}), renderJoin() {},
+      avatars: new Map(), checkName: () => true, $: () => ({}), renderJoin() {}, renderRooms() {},
       formValues: () => ({ name: "Тест" }), savedPasswords: () => ({}), recentRooms: () => [],
       prepareAudio() {}, rememberRecent() {}, forgetStatus() {}, needsPassword: () => false,
       errorText: (e) => e.message, notifiedMuted: false,
@@ -80,4 +80,56 @@ test("ошибка интерфейса после connect освобождае�
     assert.equal(context.join.errors.get(hosting ? "room:1" : "lan"), "Ошибка окна");
     assert(!context.roomsBusy && !context.join.busy);
   }
+});
+
+test("имена __proto__ и toString не ломают громкость и пароли", () => {
+  const data = new Map();
+  const context = vm.createContext({
+    Object,
+    Array,
+    store: {
+      get: (key, fallback) => (data.has(key) ? JSON.parse(data.get(key)) : fallback),
+      set: (key, value) => data.set(key, JSON.stringify(value)),
+    },
+    invoke: async () => {},
+  });
+  const helpers = app.includes("function toNullDict(")
+    ? section("function toNullDict(", "// -------")
+    : "";
+  vm.runInContext(
+    helpers +
+      section("function savedPasswords()", "function isInvite") +
+      section("function savedVolumes()", 'listen("peer-joined"'),
+    context,
+  );
+
+  data.set("volumes", JSON.stringify({}));
+  data.set("roomPasswords", JSON.stringify({}));
+  const initialVolumes = context.savedVolumes();
+  const initialPasswords = context.savedPasswords();
+  assert.equal(Object.getPrototypeOf(initialVolumes), null);
+  assert.equal(Object.getPrototypeOf(initialPasswords), null);
+  assert.equal(initialVolumes.toString, undefined);
+  assert.equal(initialVolumes["__proto__"], undefined);
+  assert.equal(initialPasswords.toString, undefined);
+  assert.equal(initialPasswords["__proto__"], undefined);
+
+  data.set("volumes", '{"__proto__":50,"toString":120}');
+  data.set("roomPasswords", '{"__proto__":"s1","toString":"s2"}');
+  const volumes = context.savedVolumes();
+  const passwords = context.savedPasswords();
+  assert.equal(volumes["__proto__"], 50);
+  assert.equal(volumes.toString, 120);
+  assert.equal(Object.prototype.polluted, undefined);
+  assert.equal(Object.hasOwn(volumes, "__proto__"), true);
+  assert.equal(Object.hasOwn(volumes, "toString"), true);
+  assert.equal(passwords["__proto__"], "s1");
+  assert.equal(passwords.toString, "s2");
+  assert.equal(Object.hasOwn(passwords, "__proto__"), true);
+
+  context.rememberPassword("__proto__", "s3");
+  assert.equal(context.savedPasswords()["__proto__"], "s3");
+  assert.equal(Object.getPrototypeOf(context.savedPasswords()), null);
+  context.forgetPassword("__proto__");
+  assert.equal(context.savedPasswords()["__proto__"], undefined);
 });

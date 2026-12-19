@@ -8,31 +8,44 @@ const params = new URLSearchParams(location.search);
 const peer = Number(params.get("id"));
 const name = params.get("name") || "участник";
 
-$("title").textContent = `Экран: ${name}`;
-$("waiting-text").textContent = `Жду картинку от ${name}…`;
+const titleEl = $("title");
+const waitingEl = $("waiting");
+const waitingTextEl = $("waiting-text");
+const infoEl = $("info");
+const canvasEl = $("canvas");
+const screenEl = $("screen");
+const fullscreenBtn = $("fullscreen");
+const stageEl = $("stage");
+const barEl = $("bar");
+
+titleEl.textContent = `Экран: ${name}`;
+waitingTextEl.textContent = `Жду картинку от ${name}…`;
 
 // ---------------------------------------------------------------------------
 // Счётчик кадров в секунду
 // ---------------------------------------------------------------------------
 
-let shownTimes = [];
+const shownTimes = [];
 let size = "";
 
+function pruneShown(now) {
+  while (shownTimes.length && now - shownTimes[0] >= 1000) shownTimes.shift();
+}
+
 function frameShown(width, height) {
-  $("waiting").hidden = true;
+  waitingEl.hidden = true;
   const now = performance.now();
   shownTimes.push(now);
-  shownTimes = shownTimes.filter((t) => now - t < 1000);
+  pruneShown(now);
   size = `${width}×${height}`;
 }
 
-setInterval(() => {
-  const now = performance.now();
-  shownTimes = shownTimes.filter((t) => now - t < 1000);
-  if (size) $("info").textContent = `${size} · ${shownTimes.length} к/с`;
+const fpsTimer = setInterval(() => {
+  pruneShown(performance.now());
+  if (size) infoEl.textContent = `${size} · ${shownTimes.length} к/с`;
 }, 500);
 
-createScreenView({ peer, canvas: $("canvas"), img: $("screen"), onFrame: frameShown });
+const view = createScreenView({ peer, canvas: canvasEl, img: screenEl, onFrame: frameShown });
 
 // ---------------------------------------------------------------------------
 // На весь экран: кнопка, двойной щелчок, F11; выход — Esc.
@@ -40,34 +53,58 @@ createScreenView({ peer, canvas: $("canvas"), img: $("screen"), onFrame: frameSh
 
 const appWindow = getCurrentWindow();
 
-async function toggleFullscreen() {
-  const full = !(await appWindow.isFullscreen());
-  await appWindow.setFullscreen(full);
-  $("fullscreen").textContent = full ? "Обычный размер" : "На весь экран";
+function setFullscreenLabel(full) {
+  fullscreenBtn.textContent = full ? "Обычный размер" : "На весь экран";
 }
 
-$("fullscreen").addEventListener("click", toggleFullscreen);
-$("stage").addEventListener("dblclick", toggleFullscreen);
+async function toggleFullscreen() {
+  try {
+    const full = !(await appWindow.isFullscreen());
+    await appWindow.setFullscreen(full);
+    setFullscreenLabel(full);
+  } catch {}
+}
+
+fullscreenBtn.addEventListener("click", toggleFullscreen);
+stageEl.addEventListener("dblclick", toggleFullscreen);
 window.addEventListener("keydown", async (event) => {
   if (event.key === "F11") {
     event.preventDefault();
     toggleFullscreen();
-  } else if (event.key === "Escape" && (await appWindow.isFullscreen())) {
-    toggleFullscreen();
+  } else if (event.key === "Escape") {
+    try {
+      await appWindow.setFullscreen(false);
+      setFullscreenLabel(false);
+    } catch {}
   }
 });
 
 // Панель и курсор прячутся, если мышь не двигается.
 let idleTimer = null;
-function wake() {
-  $("bar").classList.remove("hidden");
-  document.body.classList.remove("idle");
+let lastWake = 0;
+let chromeHidden = false;
+function wake(force = false) {
+  const now = performance.now();
+  if (!force && !chromeHidden && now - lastWake < 200) return;
+  lastWake = now;
+  if (chromeHidden) {
+    barEl.classList.remove("hidden");
+    document.body.classList.remove("idle");
+    chromeHidden = false;
+  }
   clearTimeout(idleTimer);
   idleTimer = setTimeout(() => {
-    if (!$("waiting").hidden) return;
-    $("bar").classList.add("hidden");
+    if (!waitingEl.hidden) return;
+    barEl.classList.add("hidden");
     document.body.classList.add("idle");
+    chromeHidden = true;
   }, 2500);
 }
-window.addEventListener("mousemove", wake);
-wake();
+window.addEventListener("mousemove", () => wake(false), { passive: true });
+wake(true);
+
+window.addEventListener("pagehide", () => {
+  clearInterval(fpsTimer);
+  clearTimeout(idleTimer);
+  view.stop();
+});

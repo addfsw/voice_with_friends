@@ -30,7 +30,23 @@ const store = {
   },
 };
 
+function toNullDict(raw) {
+  const dict = Object.create(null);
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    Object.assign(dict, raw);
+  }
+  return dict;
+}
+
+// ---------------------------------------------------------------------------
+// Состояние звонка
+// ---------------------------------------------------------------------------
+
 const call = {
+  mode: null, // null | "room" | "direct"
+  directChannelId: null,
+  directChannelName: "",
+  directVideo: false,
   // Сведения о своём сервере, если комнату открыли мы.
   hosting: null,
   hostRoom: null, // настройки открытой своей комнаты: { id, name, lan, internet }
@@ -273,8 +289,13 @@ let lanTimer = null;
 let lanSearching = false;
 let lanSearched = false;
 
+function roomsPanelVisible() {
+  const panel = $("rooms-panel");
+  return !$("connect-view").hidden && (!panel || !panel.hidden) && !document.hidden;
+}
+
 async function refreshLan() {
-  if (lanSearching || $("connect-view").hidden) return;
+  if (lanSearching || !roomsPanelVisible()) return;
   lanSearching = true;
   try {
     const before = join.lan.map((s) => s.address);
@@ -382,8 +403,8 @@ function dueServers(force) {
 }
 
 function checkRecent({ force = false } = {}) {
-  // Окно свёрнуто — статус никто не видит, а запросы к ntfy.sh идут.
-  if ($("connect-view").hidden || document.hidden) return;
+  // Окно свёрнуто или вкладка комнат скрыта — статус никто не видит.
+  if (!roomsPanelVisible()) return;
   for (const server of dueServers(force)) checkRoom(server);
 }
 
@@ -397,12 +418,30 @@ async function checkRoom(server) {
   } catch {}
   roomsChecking.delete(server);
   setStatus(server, status);
-  if (!join.prompt && !join.busy) renderJoin();
+  if (!join.prompt && !join.busy && roomsPanelVisible()) renderJoin();
 }
 
-// Вернулись в приложение (на телефоне таймеры, пока оно свёрнуто, стоят).
+window.onRoomsTabSelected = () => {
+  if (roomsPanelVisible()) {
+    refreshLan();
+    checkRecent({ force: true });
+  }
+};
+
+document.querySelector('#home-tabs [data-home-tab="rooms"]')?.addEventListener("click", () => {
+  queueMicrotask(() => window.onRoomsTabSelected?.());
+});
+
+// Единый обработчик видимости окна: уведомляет Rust, паузит/возобновляет опросы и видео.
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) checkRecent({ force: true });
+  invoke("set_window_hidden", { label: "main", hidden: document.hidden }).catch(() => {});
+  if (!document.hidden) {
+    checkRecent({ force: true });
+    if (call.mode !== "direct" && currentTab === "chat") setUnread(0);
+    if (!$("settings").hidden) refreshDiagnostics();
+    if (!$("invite-sheet").hidden && $("internet").checked) refreshInternet();
+  }
+  for (const id of cameraTiles.keys()) syncCameraTile(id);
 });
 
 // Нажали на комнату, которая при последней проверке была не запущена:
@@ -532,7 +571,6 @@ function renderJoin() {
         ? "Связываюсь с хостом через интернет…"
         : "Подключение…"
       : "Войти";
-  renderRooms();
 
   const input = list.querySelector(".join-pass input");
   if (input && document.activeElement !== input) input.focus();
@@ -709,8 +747,8 @@ function checkName() {
 function formValues() {
   const values = {
     name: $("name").value.trim(),
-    input: $("input").value,
-    output: $("output").value,
+    input: devices ? $("input").value : store.get("input", ""),
+    output: devices ? $("output").value : store.get("output", ""),
   };
   for (const [key, value] of Object.entries(values)) store.set(key, value);
   return values;
@@ -742,6 +780,7 @@ async function joinTarget(target, typed = null) {
   $("cert-warning").hidden = true;
   $("manual-error").hidden = true;
   renderJoin();
+  renderRooms();
   let connected = false;
   try {
     await prepareAudio();
@@ -795,6 +834,7 @@ async function joinTarget(target, typed = null) {
   } finally {
     join.busy = null;
     renderJoin();
+    renderRooms();
   }
 }
 
@@ -846,11 +886,13 @@ function needsPassword(e) {
 // Пароли комнат запоминаются по адресу сервера (или коду приглашения),
 // чтобы не вводить их при каждом входе.
 function savedPasswords() {
-  return store.get("roomPasswords", {});
+  return toNullDict(store.get("roomPasswords", null));
 }
 
 function rememberPassword(server, password) {
-  store.set("roomPasswords", { ...savedPasswords(), [server]: password });
+  const passwords = savedPasswords();
+  passwords[server] = password;
+  store.set("roomPasswords", passwords);
 }
 
 function forgetPassword(server) {
@@ -941,6 +983,7 @@ function roomMeta(room) {
 
 function renderRooms() {
   const list = $("my-rooms");
+  if (list.querySelector(".menu:not([hidden])")) return;
   list.innerHTML = "";
   const busy = roomsBusy || Boolean(join.busy);
   for (const room of myRooms) {
@@ -1018,6 +1061,7 @@ function roomMenu(room, li) {
     remove.type = "button";
     remove.className = "danger-item";
     remove.textContent = "Удалить";
+    remove.dataset.label = "Удалить";
     remove.title = "Код приглашения этой комнаты перестанет работать";
     remove.addEventListener("click", async (event) => {
       event.stopPropagation();
@@ -1123,6 +1167,7 @@ async function openRoom(room) {
   roomStarting = room.id;
   join.errors.delete(`room:${room.id}`);
   renderJoin();
+  renderRooms();
   let hosted = null;
   let connected = false;
   try {
@@ -1150,15 +1195,156 @@ async function openRoom(room) {
     roomsBusy = false;
     roomStarting = null;
     renderJoin();
+    renderRooms();
   }
 }
 
 // ---------------------------------------------------------------------------
-// Комната
+// Комната и общий движок звонков (включая 1-на-1 через window.DirectCallHost)
 // ---------------------------------------------------------------------------
+
+function startCallTimers() {
+  clearInterval(call.statusTimer);
+  call.statusTimer = setInterval(refreshStatus, 100);
+  clearInterval(call.qualityTimer);
+  call.quality.clear();
+  qualityCounters.clear();
+  call.qualityTimer = setInterval(refreshQuality, 2000);
+}
+
+function stopCallTimers() {
+  clearInterval(call.statusTimer);
+  call.statusTimer = null;
+  clearInterval(call.qualityTimer);
+  call.qualityTimer = null;
+  call.quality.clear();
+  qualityCounters.clear();
+}
+
+function applyJoinedCore(joined, onUi) {
+  closeScreenView();
+  cameraGeneration++;
+  call.me = joined.me;
+  call.peers = new Map(joined.peers.map((p) => [p.id, p]));
+  call.sharing = false;
+  call.viewers = 0;
+  onUi?.();
+  if (call.camera) startCamera(call.cameraId, true);
+  for (const [id, peer] of call.peers) applySavedVolume(id, peer.name);
+  return invoke("activate_call", { token: joined.eventToken });
+}
+
+function clearSharedCallState() {
+  cameraGeneration++;
+  closeScreenView();
+  if (call.camera) androidBridge?.stopCamera();
+  call.camera = false;
+  call.cameraViewers = 0;
+  clearCameraTiles();
+  androidBridge?.callEnded();
+  notifiedMuted = null;
+  setReconnecting(false);
+  call.chat = [];
+  call.chatPending = [];
+  resetChatRender();
+  call.hosting = null;
+  call.hostRoom = null;
+  call.me = null;
+  call.mode = null;
+  call.directChannelId = null;
+  call.directChannelName = "";
+  call.directVideo = false;
+  avatars.clear();
+  stopCallTimers();
+  call.peers.clear();
+  closeMenus();
+}
+
+function finishDirectCall(reason = null) {
+  const wasDirect = call.mode === "direct";
+  const channelId = call.directChannelId;
+  clearSharedCallState();
+  if (roomsPanelVisible()) startLanSearch();
+  if (wasDirect) {
+    window.onDirectCallUpdate?.({ type: "ended", reason: reason ?? null, channelId });
+  }
+  if (reason) toast(reason);
+}
+
+window.DirectCallHost = {
+  async start(joined, { channelId = null, channelName = "", video = false, hosting = false } = {}) {
+    avatars.clear();
+    call.mode = "direct";
+    call.directChannelId = channelId;
+    call.directChannelName = channelName;
+    call.directVideo = Boolean(video);
+    call.hosting = hosting ? { name: channelName, direct: true } : null;
+    call.hostRoom = null;
+    call.server = hosting ? "127.0.0.1" : (channelId ?? "");
+    call.title = channelName;
+    androidBridge?.callStarted(call.title);
+    notifiedMuted = false;
+    setReconnecting(false);
+    stopLanSearch();
+    try {
+      await applyJoinedCore(joined);
+    } catch (e) {
+      clearSharedCallState();
+      throw e;
+    }
+    if (video && !call.camera) {
+      startCamera(store.get("camera", ""), false);
+    }
+    startCallTimers();
+  },
+  finish(reason = null) {
+    finishDirectCall(reason);
+  },
+  toggleMic() {
+    if (!call.me) return;
+    setMuted(!call.me.muted);
+  },
+  toggleDeafen() {
+    if (!call.me) return;
+    setDeafened(!call.me.deafened);
+  },
+  toggleCamera() {
+    if (!call.me) return;
+    if (call.camera || cameraStarting === cameraGeneration) stopCamera();
+    else startCamera();
+  },
+  flipCamera() {
+    if (!call.me || !call.camera) return;
+    const next = call.cameraId === "back" ? "front" : "back";
+    store.set("camera", next);
+    startCamera(next);
+  },
+  setPeerVolume(peerId, percent) {
+    const value = Math.max(0, Math.min(200, Number(percent)));
+    if (!Number.isFinite(value)) return;
+    const peer = call.peers.get(peerId);
+    if (peer) {
+      const volumes = savedVolumes();
+      volumes[peer.name] = value;
+      store.set("volumes", volumes);
+    }
+    invoke("set_volume", { id: peerId, volume: value / 100 }).catch(() => {});
+  },
+  getPeer() {
+    if (call.mode !== "direct") return null;
+    return call.peers.values().next().value ?? null;
+  },
+  isActive() {
+    return call.mode === "direct" && Boolean(call.me);
+  },
+};
 
 // title — название чужой комнаты, если оно известно (для уведомлений Android).
 async function enterRoom(server, name, joined, title = null) {
+  call.mode = "room";
+  call.directChannelId = null;
+  call.directChannelName = "";
+  call.directVideo = false;
   call.server = server;
   call.title = call.hosting?.name ?? title ?? "";
   // Android: уведомление «вы в комнате» держит звонок, когда программа свёрнута.
@@ -1172,52 +1358,44 @@ async function enterRoom(server, name, joined, title = null) {
   showTab(tab);
   showView("room");
   stopLanSearch();
-  clearInterval(call.statusTimer);
-  call.statusTimer = setInterval(refreshStatus, 100);
-  clearInterval(call.qualityTimer);
-  call.quality.clear();
-  qualityCounters.clear();
-  call.qualityTimer = setInterval(refreshQuality, 2000);
-  refreshCameraPill();
+  startCallTimers();
+  refreshCameraPill(true);
 }
 
 // Сведения о комнате после (пере)подключения.
 function applyJoined(joined) {
-  closeScreenView();
-  cameraGeneration++;
   const server = call.server;
-  call.me = joined.me;
-  call.peers = new Map(joined.peers.map((p) => [p.id, p]));
-  checkNewerApp();
-  $("room-title").textContent = call.hosting?.name ?? "Комната";
-  $("server-label").textContent = call.hosting
-    ? "ваш сервер"
-    : isInvite(server)
-      ? "через интернет"
-      : server;
-  $("server-code").textContent = joined.serverCode;
-  // Хосту код сервера виден в окне «Пригласить друзей», а в шапке — место для «вход закрыт».
-  $("server-code").hidden = Boolean(call.hosting);
-  showDevice("input", joined.inputDevice);
-  showDevice("output", joined.outputDevice);
-  // После (пере)подключения демонстрация не идёт: звонок новый.
-  setSharing(false);
-  // Камеру после переподключения включаем снова (на телефоне Kotlin и не
-  // переставал снимать) — плитки начнут заново с новым звонком.
-  clearCameraTiles();
-  if (call.camera) startCamera(call.cameraId, true);
-  call.chat = [];
-  for (const message of [...joined.chat, ...call.chatPending]) addMessage(message, false);
-  call.chatPending = [];
-  renderChat(true);
-  renderPeers();
-  for (const [id, peer] of call.peers) applySavedVolume(id, peer.name);
-  return invoke("activate_call", { token: joined.eventToken });
+  return applyJoinedCore(joined, () => {
+    checkNewerApp();
+    $("room-title").textContent = call.hosting?.name ?? "Комната";
+    $("server-label").textContent = call.hosting
+      ? "ваш сервер"
+      : isInvite(server)
+        ? "через интернет"
+        : server;
+    $("server-code").textContent = joined.serverCode;
+    // Хосту код сервера виден в окне «Пригласить друзей», а в шапке — место для «вход закрыт».
+    $("server-code").hidden = Boolean(call.hosting);
+    showDevice("input", joined.inputDevice);
+    showDevice("output", joined.outputDevice);
+    // После (пере)подключения демонстрация не идёт: звонок новый.
+    setSharing(false);
+    // Камеру после переподключения включаем снова (на телефоне Kotlin и не
+    // переставал снимать) — плитки начнут заново с новым звонком.
+    clearCameraTiles();
+    call.chat = [];
+    for (const message of [...joined.chat, ...call.chatPending]) addMessage(message);
+    call.chatPending = [];
+    resetChatRender();
+    renderChat(true);
+    renderPeers();
+  });
 }
 
 // Связь пропала, программа пытается вернуться в комнату.
 function setReconnecting(on, attempt = 0) {
   call.reconnecting = on;
+  if (call.mode === "direct") return;
   $("room-view").classList.toggle("reconnecting", on);
   $("reconnect-banner").hidden = !on;
   if (on) {
@@ -1233,53 +1411,47 @@ listen("call-reconnecting", ({ payload }) => {
   closeScreenView();
   cameraGeneration++;
   setReconnecting(true, payload.attempt);
+  if (call.mode === "direct") {
+    window.onDirectCallUpdate?.({ type: "reconnecting", attempt: payload.attempt ?? 1 });
+  }
 });
 
 listen("call-reconnected", async ({ payload }) => {
   if (!call.reconnecting) return; // пока шло переподключение, нажали «Выйти»
+  const isDirect = call.mode === "direct";
   setReconnecting(false);
   try {
-    await applyJoined(payload);
+    if (isDirect) {
+      await applyJoinedCore(payload);
+      window.onDirectCallUpdate?.({
+        type: "reconnected",
+        me: call.me,
+        peer: call.peers.values().next().value ?? null,
+      });
+    } else {
+      await applyJoined(payload);
+    }
   } catch (e) {
     await invoke("disconnect").catch((error) => console.warn("Не удалось завершить звонок", error));
-    leaveRoom(errorText(e));
+    if (isDirect) finishDirectCall(errorText(e));
+    else leaveRoom(errorText(e));
     return;
   }
   toast("Связь восстановлена");
 });
 
 function leaveRoom(reason) {
-  cameraGeneration++;
-  closeScreenView();
-  if (call.camera) androidBridge?.stopCamera();
-  call.camera = false;
-  call.cameraViewers = 0;
-  clearCameraTiles();
-  androidBridge?.callEnded();
-  notifiedMuted = null;
-  setReconnecting(false);
+  const left = call.server;
+  clearSharedCallState();
   closeShareSheet();
   setSharing(false);
-  call.chat = [];
-  call.chatPending = [];
   setUnread(0);
-  call.hosting = null;
-  call.hostRoom = null;
-  call.me = null;
   hideMutedHint();
-  closeMenus();
   closeInvite();
   stopInternetPolling();
-  clearInterval(call.statusTimer);
-  call.statusTimer = null;
-  clearInterval(call.qualityTimer);
-  call.qualityTimer = null;
-  call.quality.clear();
-  call.peers.clear();
   showView("connect");
   // Комнату, из которой вышли, могли как раз закрыть: проверяем её сразу и
   // ещё раз чуть позже — сервер мог ещё отвечать, пока закрывался.
-  const left = call.server;
   if (left) {
     forgetStatus(left);
     setTimeout(() => {
@@ -1293,13 +1465,20 @@ function leaveRoom(reason) {
   if (reason) toast(reason);
 }
 
+let leaving = false;
 async function leave() {
+  if (leaving) return;
+  leaving = true;
+  const wasDirect = call.mode === "direct";
   const wasHosting = Boolean(call.hosting);
+  call.reconnecting = false;
   try {
-    await invoke("disconnect");
-    if (wasHosting) await invoke("stop_server");
+    await invoke("disconnect").catch((e) => console.warn("отключение:", e));
+    if (wasHosting) await invoke("stop_server").catch((e) => console.warn("остановка сервера:", e));
   } finally {
-    leaveRoom();
+    leaving = false;
+    if (wasDirect) finishDirectCall();
+    else leaveRoom();
   }
 }
 
@@ -1450,6 +1629,7 @@ $("address-copy").addEventListener("click", () => {
 function openInvite() {
   renderAddress();
   $("invite-sheet").hidden = false;
+  if ($("internet").checked) refreshInternet();
 }
 
 function closeInvite() {
@@ -1480,10 +1660,17 @@ async function copyText(text) {
 // Что сейчас написано в уведомлении звонка Android; null — звонка нет.
 let notifiedMuted = null;
 
+function syncAndroidMuted() {
+  if (androidBridge && call.me && notifiedMuted !== null && notifiedMuted !== call.me.muted) {
+    notifiedMuted = call.me.muted;
+    androidBridge.setMuted(call.me.muted);
+  }
+}
+
 // Нижняя панель: кто вы, состояние и иконки управления.
 function renderDock() {
   const me = call.me;
-  if (!me) return;
+  if (!me || call.mode === "direct") return;
   paintAvatar($("me-avatar"), me.name, myAvatar);
   $("me-name").textContent = me.name;
 
@@ -1511,10 +1698,7 @@ function renderDock() {
   }
 
   // Android: кнопка и строка в уведомлении звонка — как микрофон здесь.
-  if (androidBridge && notifiedMuted !== null && notifiedMuted !== me.muted) {
-    notifiedMuted = me.muted;
-    androidBridge.setMuted(me.muted);
-  }
+  syncAndroidMuted();
 
   const mic = $("mic-btn");
   mic.replaceChildren(icon("mic", me.muted));
@@ -1535,8 +1719,12 @@ function renderDock() {
     : "Показать экран";
 }
 
-$("mic-btn").addEventListener("click", () => setMuted(!call.me.muted));
-$("sound-btn").addEventListener("click", () => setDeafened(!call.me.deafened));
+$("mic-btn").addEventListener("click", () => {
+  if (call.me) setMuted(!call.me.muted);
+});
+$("sound-btn").addEventListener("click", () => {
+  if (call.me) setDeafened(!call.me.deafened);
+});
 
 // Окно «Голос»: режим, порог, клавиша рации, шумоподавление, усиление.
 $("voice-btn").addEventListener("click", (event) => {
@@ -1549,34 +1737,57 @@ $("voice-btn").addEventListener("click", (event) => {
 $("voice-menu").addEventListener("click", (event) => event.stopPropagation());
 
 function renderPeers() {
+  if (!call.me || call.mode === "direct") return;
   // Участник закончил показ (выключил камеру) или ушёл — закрываем просмотр.
   if (sv.view) {
-    const peer = sv.peer === call.me?.id ? { camera: call.camera } : call.peers.get(sv.peer);
+    const peer = sv.peer === call.me.id ? { camera: call.camera } : call.peers.get(sv.peer);
     if (!(sv.kind === "camera" ? peer?.camera : peer?.sharing)) closeScreenView();
   }
   renderDock();
   const list = $("peers");
-  // Открытое меню человека остаётся открытым, когда список перерисовался.
-  const openMenu = list.querySelector(".peer-menu:not([hidden])")?.closest(".peer")?.dataset.id;
-  list.innerHTML = "";
-  list.append(peerItem(call.me, true));
-  for (const peer of [...call.peers.values()].sort((a, b) => a.id - b.id)) {
-    list.append(peerItem(peer, false));
+  const tiles = list.classList.contains("tiles");
+  const ordered = [call.me, ...[...call.peers.values()].sort((a, b) => a.id - b.id)];
+  const existing = new Map();
+  for (const node of list.querySelectorAll(".peer")) {
+    if (node._peer && node._peer.layout === tiles && node._peer.myAdmin === call.me.admin) {
+      existing.set(Number(node.dataset.id), node);
+    } else {
+      node.remove();
+    }
   }
-  if (openMenu) list.querySelector(`.peer[data-id="${openMenu}"]`)?.click();
+  const keep = new Set();
+  ordered.forEach((peer, index) => {
+    const isMe = peer.id === call.me.id;
+    keep.add(peer.id);
+    let li = existing.get(peer.id);
+    if (li) {
+      patchPeerItem(li, peer, isMe, tiles);
+    } else {
+      li = peerItem(peer, isMe, tiles);
+    }
+    if (list.children[index] !== li) list.insertBefore(li, list.children[index] ?? null);
+  });
+  for (const [id, node] of existing) {
+    if (!keep.has(id)) node.remove();
+  }
   $("people-count").textContent = String(call.peers.size + 1);
+  let empty = list.querySelector(".empty");
   if (call.peers.size === 0) {
-    const empty = document.createElement("li");
-    empty.className = "empty";
+    if (!empty) {
+      empty = document.createElement("li");
+      empty.className = "empty";
+      list.append(empty);
+    }
     empty.textContent = call.hosting
       ? "Пока никого. Позовите друзей кнопкой «Пригласить» вверху."
       : "Пока никого нет. Позовите друзей!";
-    list.append(empty);
+  } else if (empty) {
+    empty.remove();
   }
   pruneCameraTiles();
 }
 
-function peerItem(peer, isMe) {
+function peerItem(peer, isMe, tiles = $("peers").classList.contains("tiles")) {
   const li = document.createElement("li");
   li.className = "peer";
   li.dataset.id = peer.id;
@@ -1584,72 +1795,66 @@ function peerItem(peer, isMe) {
 
   const avatar = document.createElement("div");
   avatar.className = "avatar";
-  paintAvatar(avatar, peer.name, isMe ? myAvatar : avatars.get(peer.id));
-  // Камера — вместо аватарки: в списке в кружке, в плитке на всю плитку.
-  const camera = (isMe ? call.camera : peer.camera) ? cameraTile(peer.id, isMe) : null;
-  if (camera) {
-    li.classList.add("has-camera");
-    avatar.classList.add("has-camera");
-    // Своя камера — как в зеркале, но основная камера телефона — как есть.
-    camera.canvas.classList.toggle("mirror", isMe && call.cameraId !== "back");
-  }
 
   const main = document.createElement("div");
   main.className = "peer-main";
   const title = document.createElement("div");
   title.className = "peer-name";
-  if (peer.admin) {
-    const crown = icon("crown");
-    crown.classList.add("crown");
-    crown.append(Object.assign(document.createElementNS("http://www.w3.org/2000/svg", "title"), {
-      textContent: "Хост комнаты",
-    }));
-    title.append(crown);
-  }
+  const crown = icon("crown");
+  crown.classList.add("crown");
+  crown.append(Object.assign(document.createElementNS("http://www.w3.org/2000/svg", "title"), {
+    textContent: "Хост комнаты",
+  }));
   const nameEl = document.createElement("span");
   nameEl.className = "name";
-  nameEl.textContent = peer.name;
-  title.append(nameEl);
+  title.append(crown, nameEl);
   if (isMe) {
     const you = document.createElement("span");
     you.className = "you";
     you.textContent = "вы";
     title.append(you);
   }
+  const liveBadge = document.createElement("span");
+  liveBadge.className = "badge live";
+  liveBadge.textContent = "в эфире";
+  title.append(liveBadge);
   main.append(title);
 
-  // Что с человеком: заглушён хостом, сам выключил микрофон или звук.
-  const notes = [];
-  if (peer.serverMuted) notes.push(isMe ? "хост заглушил вас для всех" : "заглушён хостом");
-  if (notes.length) {
-    const badge = document.createElement("div");
-    badge.className = "badge off";
-    badge.textContent = notes.join(", ");
-    main.append(badge);
-  }
-  if (peer.sharing) {
-    const badge = document.createElement("span");
-    badge.className = "badge live";
-    badge.textContent = "в эфире";
-    badge.title = isMe ? "Вы показываете экран" : "Показывает экран";
-    title.append(badge);
-  }
+  const serverMutedBadge = document.createElement("div");
+  serverMutedBadge.className = "badge off";
+  main.append(serverMutedBadge);
+
   const side = document.createElement("div");
   side.className = "peer-side";
-  if (peer.sharing) side.append(watchButton(peer, isMe));
-  // Статус — просто значки; свои микрофон и звук переключаются внизу.
-  if (peer.muted) side.append(statusIcon(icon("mic", true), isMe ? "Микрофон выключен" : "Выключил микрофон"));
-  if (peer.deafened) side.append(statusIcon(icon("headphones", true), isMe ? "Звук выключен" : "Выключил звук"));
-  if (!isMe) side.append(qualityIcon(peer.id));
+  const refs = {
+    peer,
+    isMe,
+    layout: tiles,
+    myAdmin: call.me.admin,
+    avatarUrl: undefined,
+    avatar,
+    nameEl,
+    crown,
+    liveBadge,
+    serverMutedBadge,
+    watchBtn: null,
+    micIcon: statusIcon(icon("mic", true), isMe ? "Микрофон выключен" : "Выключил микрофон"),
+    deafenIcon: statusIcon(icon("headphones", true), isMe ? "Звук выключен" : "Выключил звук"),
+    qualityEl: isMe ? null : qualityIcon(peer.id),
+    volOffIcon: null,
+    menuCtrl: null,
+    flipBtn: isMe && isAndroid ? cameraFlipButton() : null,
+  };
+  refs.watchBtn = watchButton(() => refs.peer, isMe);
+  side.append(refs.watchBtn, refs.micIcon, refs.deafenIcon);
+  if (refs.qualityEl) side.append(refs.qualityEl);
   if (!isMe) {
     const muted = statusIcon(icon("volume-off"), "Вы заглушили его для себя");
     muted.classList.add("volume-off");
-    muted.hidden = savedVolumes()[peer.name] !== 0;
+    refs.volOffIcon = muted;
     side.append(muted);
-  }
-  if (!isMe) {
-    // Громкость и права хоста — в меню человека, чтобы список был чистым.
-    const menu = peerMenu(peer);
+    const menu = peerMenu(() => refs.peer);
+    refs.menuCtrl = menu;
     side.append(menu.wrap);
     li.classList.add("has-menu");
     li.addEventListener("click", (event) => {
@@ -1659,18 +1864,58 @@ function peerItem(peer, isMe) {
     });
   }
 
-  // Телефон: перевернуть свою камеру — прямо на своей плитке, как в Telegram.
-  const flip = camera && isMe && isAndroid ? cameraFlipButton() : null;
-  if ($("peers").classList.contains("tiles")) {
+  if (tiles) {
     tileLayout(li, peer, avatar, main, side);
-    if (camera) li.prepend(camera.box);
-    if (flip) li.append(flip);
+    if (refs.flipBtn) li.append(refs.flipBtn);
   } else {
-    if (camera) avatar.append(camera.box);
-    if (flip) side.prepend(flip);
+    if (refs.flipBtn) side.prepend(refs.flipBtn);
     li.append(avatar, main, side);
   }
+  li._peer = refs;
+  patchPeerItem(li, peer, isMe, tiles);
   return li;
+}
+
+function patchPeerItem(li, peer, isMe, tiles) {
+  const refs = li._peer;
+  refs.peer = peer;
+  const avatarUrl = isMe ? myAvatar : avatars.get(peer.id) ?? null;
+  if (refs.avatarUrl !== avatarUrl || refs.avatarName !== peer.name) {
+    refs.avatarUrl = avatarUrl;
+    refs.avatarName = peer.name;
+    paintAvatar(refs.avatar, peer.name, avatarUrl);
+  }
+  refs.nameEl.textContent = peer.name;
+  refs.crown.style.display = peer.admin ? "" : "none";
+  refs.serverMutedBadge.hidden = !peer.serverMuted;
+  refs.serverMutedBadge.textContent = isMe ? "хост заглушил вас для всех" : "заглушён хостом";
+  refs.liveBadge.hidden = !peer.sharing;
+  refs.liveBadge.title = isMe ? "Вы показываете экран" : "Показывает экран";
+  refs.watchBtn.hidden = !peer.sharing;
+  refs.watchBtn.title = isMe ? "Посмотреть, что видят остальные" : `Смотреть экран: ${peer.name}`;
+  refs.micIcon.hidden = !peer.muted;
+  refs.deafenIcon.hidden = !peer.deafened;
+  if (refs.volOffIcon) {
+    const vols = savedVolumes();
+    refs.volOffIcon.hidden = vols[peer.name] !== 0;
+  }
+  if (refs.menuCtrl) refs.menuCtrl.update(peer);
+  if (tiles) li.style.setProperty("--tile", avatarColor(peer.name));
+
+  const hasCam = Boolean(isMe ? call.camera : peer.camera);
+  li.classList.toggle("has-camera", hasCam);
+  refs.avatar.classList.toggle("has-camera", hasCam);
+  if (hasCam) {
+    const cam = cameraTile(peer.id, isMe);
+    cam.canvas.classList.toggle("mirror", isMe && call.cameraId !== "back");
+    const camHost = tiles ? li : refs.avatar;
+    if (cam.box.parentElement !== camHost) camHost.prepend(cam.box);
+  }
+  if (refs.flipBtn) {
+    refs.flipBtn.hidden = !hasCam;
+    refs.flipBtn.title =
+      call.cameraId === "back" ? "Включить фронтальную камеру" : "Включить основную камеру";
+  }
 }
 
 function cameraFlipButton() {
@@ -1735,7 +1980,7 @@ function statusIcon(iconEl, title) {
 
 // Меню человека: громкость, «заглушить для себя», а хосту — заглушить для
 // всех и выгнать. Открывается кнопкой «⋮» или нажатием на строку.
-function peerMenu(peer) {
+function peerMenu(getPeer) {
   const wrap = document.createElement("div");
   wrap.className = "menu-wrap";
   const menu = document.createElement("div");
@@ -1745,6 +1990,7 @@ function peerMenu(peer) {
   menu.addEventListener("click", (event) => event.stopPropagation());
 
   const toggle = () => {
+    const peer = getPeer();
     const open = !menu.hidden;
     closeMenus();
     if (open) return;
@@ -1759,10 +2005,10 @@ function peerMenu(peer) {
     if (quality) title.after(qualityLine(quality));
     menu.style.right = "";
     menu.hidden = false;
-    // У плитки в левом ряду меню шире самой плитки — сдвигаем, чтобы не
-    // уходило за левый край окна.
+    // У плитки в левом ряду меню шире самой плитки — сдвигаем с учётом --zoom.
+    const zoom = uiZoom();
     const left = menu.getBoundingClientRect().left;
-    if (left < 8) menu.style.right = `${left - 8}px`;
+    if (left < 8 * zoom) menu.style.right = `${(left - 8 * zoom) / zoom}px`;
   };
   const button = toggleButton(null, icon("more"), false, "", (event) => {
     event.stopPropagation();
@@ -1770,26 +2016,25 @@ function peerMenu(peer) {
   });
   // Без всплывающей подсказки: она закрывала бы открытое меню.
   button.removeAttribute("title");
-  button.setAttribute("aria-label", `Действия: ${peer.name}`);
 
   const title = document.createElement("div");
   title.className = "menu-title";
-  title.textContent = peer.name;
 
   const muteText = document.createTextNode("");
   const updateMute = () => {
+    const peer = getPeer();
     const muted = savedVolumes()[peer.name] === 0;
     muteText.textContent = muted ? "Снова слышать" : "Заглушить для себя";
     const badge = wrap.closest("[data-id]")?.querySelector(".status-icon.volume-off");
     if (badge) badge.hidden = !muted;
   };
-  const volume = volumeControl(peer.id, peer.name, updateMute);
+  const volume = volumeControl(getPeer, updateMute);
 
   const localMute = document.createElement("button");
   localMute.type = "button";
   localMute.append(icon("volume-off"), muteText);
-  updateMute();
   localMute.addEventListener("click", () => {
+    const peer = getPeer();
     closeMenus();
     setLocalMute(peer, savedVolumes()[peer.name] !== 0);
   });
@@ -1797,25 +2042,28 @@ function peerMenu(peer) {
   // На телефоне подсказку значка не увидеть — качество связи пишем и в меню.
   menu.append(title, volume, localMute);
 
+  let serverMuteBtn = null;
+  let kickBtn = null;
   if (call.me.admin) {
-    const mute = document.createElement("button");
-    mute.type = "button";
-    mute.append(icon("mic", !peer.serverMuted));
-    mute.append(peer.serverMuted ? "Вернуть голос" : "Заглушить для всех");
-    mute.addEventListener("click", () => {
+    serverMuteBtn = document.createElement("button");
+    serverMuteBtn.type = "button";
+    serverMuteBtn.addEventListener("click", () => {
+      const peer = getPeer();
       closeMenus();
       invoke("set_server_mute", { id: peer.id, muted: !peer.serverMuted });
     });
 
     // Выгнать — нужно подтвердить вторым нажатием.
-    const kick = document.createElement("button");
-    kick.type = "button";
-    kick.className = "danger-item";
-    kick.textContent = "Выгнать из комнаты";
-    kick.addEventListener("click", () => {
-      if (!kick.classList.contains("armed")) {
-        kick.classList.add("armed");
-        kick.textContent = "Точно выгнать?";
+    kickBtn = document.createElement("button");
+    kickBtn.type = "button";
+    kickBtn.className = "danger-item";
+    kickBtn.textContent = "Выгнать из комнаты";
+    kickBtn.dataset.label = "Выгнать из комнаты";
+    kickBtn.addEventListener("click", () => {
+      const peer = getPeer();
+      if (!kickBtn.classList.contains("armed")) {
+        kickBtn.classList.add("armed");
+        kickBtn.textContent = "Точно выгнать?";
         return;
       }
       closeMenus();
@@ -1824,11 +2072,24 @@ function peerMenu(peer) {
 
     const separator = document.createElement("div");
     separator.className = "menu-sep";
-    menu.append(separator, mute, kick);
+    menu.append(separator, serverMuteBtn, kickBtn);
   }
 
+  const update = (peer) => {
+    button.setAttribute("aria-label", `Действия: ${peer.name}`);
+    title.textContent = peer.name;
+    updateMute();
+    if (serverMuteBtn) {
+      serverMuteBtn.replaceChildren(
+        icon("mic", !peer.serverMuted),
+        peer.serverMuted ? "Вернуть голос" : "Заглушить для всех",
+      );
+    }
+  };
+  update(getPeer());
+
   wrap.append(button, menu);
-  return { wrap, toggle };
+  return { wrap, toggle, update };
 }
 
 function qualityLine(quality) {
@@ -1841,7 +2102,7 @@ function qualityLine(quality) {
 // «Заглушить для себя» — громкость 0; прежняя громкость возвращается обратно.
 function setLocalMute(peer, muted) {
   const volumes = savedVolumes();
-  const before = store.get("volumesBeforeMute", {});
+  const before = toNullDict(store.get("volumesBeforeMute", null));
   let percent;
   if (muted) {
     before[peer.name] = volumes[peer.name] || 100;
@@ -1857,13 +2118,19 @@ function setLocalMute(peer, muted) {
   renderPeers();
 }
 
+let menuGen = 0;
 function closeMenus() {
+  menuGen++;
   if (capturingKey) {
     capturingKey = false;
     $("ptt-key").classList.remove("listening");
     showPttKey(store.get("pttKey", null));
   }
   for (const menu of document.querySelectorAll(".menu")) menu.hidden = true;
+  for (const item of document.querySelectorAll(".danger-item.armed")) {
+    item.classList.remove("armed");
+    if (item.dataset.label) item.textContent = item.dataset.label;
+  }
   $("address-btn").setAttribute("aria-expanded", "false");
   $("leave-btn").setAttribute("aria-expanded", "false");
 }
@@ -1871,18 +2138,37 @@ function closeMenus() {
 document.addEventListener("click", closeMenus);
 
 function setMuted(muted) {
+  if (!call.me) return;
   call.me.muted = muted;
-  renderPeers();
-  invoke("set_muted", { muted });
+  syncAndroidMuted();
+  if (call.mode === "direct") {
+    window.onDirectCallUpdate?.({
+      type: "local-status",
+      muted: call.me.muted,
+      deafened: call.me.deafened,
+    });
+  } else {
+    renderPeers();
+  }
+  invoke("set_muted", { muted }).catch(() => {});
 }
 
 function setDeafened(deafened) {
+  if (!call.me) return;
   call.me.deafened = deafened;
-  renderPeers();
-  invoke("set_deafened", { deafened });
+  if (call.mode === "direct") {
+    window.onDirectCallUpdate?.({
+      type: "local-status",
+      muted: call.me.muted,
+      deafened: call.me.deafened,
+    });
+  } else {
+    renderPeers();
+  }
+  invoke("set_deafened", { deafened }).catch(() => {});
 }
 
-function volumeControl(id, name, updateMute) {
+function volumeControl(getPeer, updateMute) {
   const row = document.createElement("label");
   row.className = "peer-volume";
   const label = document.createElement("span");
@@ -1892,17 +2178,20 @@ function volumeControl(id, name, updateMute) {
   slider.min = 0;
   slider.max = 200;
   slider.step = 5;
-  slider.value = savedVolumes()[name] ?? 100;
+  const initialVolumes = savedVolumes();
+  const initialPeer = getPeer();
+  slider.value = Object.hasOwn(initialVolumes, initialPeer.name) ? initialVolumes[initialPeer.name] : 100;
   slider.title = "Громкость собеседника";
   const value = document.createElement("output");
   value.textContent = `${slider.value}%`;
   slider.addEventListener("input", () => {
+    const peer = getPeer();
     value.textContent = `${slider.value}%`;
     const volumes = savedVolumes();
-    volumes[name] = Number(slider.value);
+    volumes[peer.name] = Number(slider.value);
     store.set("volumes", volumes);
     updateMute();
-    invoke("set_volume", { id, volume: slider.value / 100 }).catch(() => {});
+    invoke("set_volume", { id: peer.id, volume: slider.value / 100 }).catch(() => {});
   });
   row.append(label, slider, value);
   return row;
@@ -1910,11 +2199,12 @@ function volumeControl(id, name, updateMute) {
 
 // Громкость запоминаем по имени: id у человека меняется при каждом подключении.
 function savedVolumes() {
-  return store.get("volumes", {});
+  return toNullDict(store.get("volumes", null));
 }
 
 function applySavedVolume(id, name) {
-  const percent = savedVolumes()[name];
+  const volumes = savedVolumes();
+  const percent = Object.hasOwn(volumes, name) ? volumes[name] : undefined;
   if (percent !== undefined && percent !== 100) {
     invoke("set_volume", { id, volume: percent / 100 }).catch(() => {});
   }
@@ -1924,7 +2214,11 @@ listen("peer-joined", ({ payload }) => {
   if (!call.me) return;
   call.peers.set(payload.id, payload);
   applySavedVolume(payload.id, payload.name);
-  renderPeers();
+  if (call.mode === "direct") {
+    window.onDirectCallUpdate?.({ type: "peer-joined", peer: payload });
+  } else {
+    renderPeers();
+  }
   checkNewerApp();
 });
 
@@ -1933,12 +2227,17 @@ listen("peer-left", ({ payload }) => {
   call.peers.delete(payload.id);
   avatars.delete(payload.id);
   call.quality.delete(payload.id);
-  renderPeers();
+  if (call.mode === "direct") {
+    window.onDirectCallUpdate?.({ type: "peer-left", peerId: payload.id });
+  } else {
+    renderPeers();
+  }
 });
 
 listen("peer-updated", ({ payload }) => {
   if (!call.me) return;
-  if (payload.id === call.me.id) {
+  const isMe = payload.id === call.me.id;
+  if (isMe) {
     if (payload.serverMuted !== call.me.serverMuted) {
       toast(payload.serverMuted ? "Хост заглушил вас: остальные вас не слышат" : "Хост вернул вам голос");
     }
@@ -1947,7 +2246,11 @@ listen("peer-updated", ({ payload }) => {
   } else {
     call.peers.set(payload.id, payload);
   }
-  renderPeers();
+  if (call.mode === "direct") {
+    window.onDirectCallUpdate?.({ type: "peer-updated", peer: isMe ? call.me : payload, isMe });
+  } else {
+    renderPeers();
+  }
 });
 
 // Микрофон или звук переключили из меню в трее.
@@ -1956,15 +2259,28 @@ listen("local-status", ({ payload }) => {
   if (call.me.muted === payload.muted && call.me.deafened === payload.deafened) return;
   call.me.muted = payload.muted;
   call.me.deafened = payload.deafened;
-  renderPeers();
+  syncAndroidMuted();
+  if (call.mode === "direct") {
+    window.onDirectCallUpdate?.({
+      type: "local-status",
+      muted: call.me.muted,
+      deafened: call.me.deafened,
+    });
+  } else {
+    renderPeers();
+  }
 });
 
 listen("call-ended", async ({ payload }) => {
   if (!call.me && !call.hosting) return;
+  const isDirect = call.mode === "direct";
+  const wasHosting = Boolean(call.hosting);
+  call.reconnecting = false;
   await invoke("disconnect").catch(() => {});
-  if (call.hosting) await invoke("stop_server").catch(() => {});
+  if (wasHosting) await invoke("stop_server").catch(() => {});
   if (!call.me && !call.hosting) return;
-  leaveRoom(`Звонок завершён: ${payload.reason}`);
+  if (isDirect) finishDirectCall(`Звонок завершён: ${payload.reason}`);
+  else leaveRoom(`Звонок завершён: ${payload.reason}`);
 });
 
 // ---------------------------------------------------------------------------
@@ -2008,13 +2324,23 @@ function setUnread(count) {
 // Добавляет сообщение в список (без повторов). true — если оно новое.
 function addMessage(message) {
   if (call.chat.some((m) => m.id === message.id)) return false;
-  call.chat.push(message);
-  call.chat.sort((a, b) => a.id - b.id);
-  if (call.chat.length > 500) call.chat.shift();
+  const last = call.chat[call.chat.length - 1];
+  if (!last || message.id > last.id) {
+    call.chat.push(message);
+  } else {
+    call.chat.push(message);
+    call.chat.sort((a, b) => a.id - b.id);
+    chatRender.dirty = true;
+  }
+  if (call.chat.length > 500) {
+    call.chat.shift();
+    chatRender.dirty = true;
+  }
   return true;
 }
 
 listen("chat-message", ({ payload }) => {
+  if (call.mode === "direct") return;
   if (!call.me) {
     call.chatPending.push(payload);
     return;
@@ -2029,19 +2355,81 @@ listen("chat-message", ({ payload }) => {
 
 // Android: нажали уведомление о сообщении.
 window.onAndroidOpenChat = () => {
-  if (!call.me) return;
+  if (!call.me || call.mode === "direct") return;
   closeScreenView();
   selectTab("chat");
   showTab("chat");
 };
 
-// Прочитали, вернувшись в окно с открытым чатом.
-document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && currentTab === "chat") setUnread(0);
-});
-
 // Сообщения одного автора подряд (с паузой меньше 5 минут) — одной группой.
 const GROUP_GAP_MS = 5 * 60 * 1000;
+const TIME_FMT = new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit" });
+const DATE_TIME_FMT = new Intl.DateTimeFormat("ru-RU", {
+  day: "numeric",
+  month: "short",
+  hour: "2-digit",
+  minute: "2-digit",
+});
+
+const chatRender = { count: 0, lastId: null, lastMsg: null, lastBody: null, dirty: true };
+function resetChatRender() {
+  chatRender.count = 0;
+  chatRender.lastId = null;
+  chatRender.lastMsg = null;
+  chatRender.lastBody = null;
+  chatRender.dirty = true;
+}
+
+function appendChatMessage(log, message) {
+  const last = chatRender.lastMsg;
+  const continues =
+    last &&
+    last.from === message.from &&
+    last.name === message.name &&
+    message.timeMs - last.timeMs < GROUP_GAP_MS &&
+    chatRender.lastBody;
+  let body = chatRender.lastBody;
+  if (!continues) {
+    const group = document.createElement("div");
+    group.className = "msg-group";
+    group.dataset.from = String(message.from);
+    group.dataset.name = message.name;
+    const avatar = document.createElement("div");
+    avatar.className = "avatar";
+    paintAvatar(avatar, message.name, avatarOf(message.from));
+    body = document.createElement("div");
+    body.className = "msg-body";
+    const head = document.createElement("div");
+    head.className = "msg-head";
+    const name = document.createElement("span");
+    name.className = "msg-name";
+    name.textContent = message.name;
+    const time = document.createElement("span");
+    time.className = "msg-time";
+    time.textContent = formatTime(message.timeMs);
+    head.append(name, time);
+    body.append(head);
+    group.append(avatar, body);
+    log.append(group);
+  }
+  const text = document.createElement("div");
+  text.className = "msg-text";
+  text.title = formatTime(message.timeMs, true);
+  text.append(...linkify(message.text));
+  body.append(text);
+  chatRender.lastMsg = message;
+  chatRender.lastBody = body;
+  chatRender.lastId = message.id;
+}
+
+function refreshChatAvatars(id, url) {
+  const log = $("chat-log");
+  if (!log || $("chat").hidden) return;
+  for (const group of log.querySelectorAll(`.msg-group[data-from="${CSS.escape(String(id))}"]`)) {
+    const av = group.querySelector(".avatar");
+    if (av) paintAvatar(av, group.dataset.name || "?", url);
+  }
+}
 
 // forceBottom — прокрутить вниз в любом случае (своё сообщение, открытие
 // вкладки); иначе — только если пользователь и так был внизу.
@@ -2049,57 +2437,38 @@ function renderChat(forceBottom) {
   const log = $("chat-log");
   if ($("chat").hidden) return;
   const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
-  log.innerHTML = "";
   if (call.chat.length === 0) {
+    resetChatRender();
+    chatRender.dirty = false;
+    log.innerHTML = "";
     const empty = document.createElement("div");
     empty.className = "chat-empty";
     empty.textContent = "Сообщений пока нет. Напишите первым!";
     log.append(empty);
     return;
   }
-  let body = null;
-  let last = null;
-  for (const message of call.chat) {
-    const continues =
-      last && last.from === message.from && last.name === message.name &&
-      message.timeMs - last.timeMs < GROUP_GAP_MS;
-    if (!continues) {
-      const group = document.createElement("div");
-      group.className = "msg-group";
-      const avatar = document.createElement("div");
-      avatar.className = "avatar";
-      paintAvatar(avatar, message.name, avatarOf(message.from));
-      body = document.createElement("div");
-      body.className = "msg-body";
-      const head = document.createElement("div");
-      head.className = "msg-head";
-      const name = document.createElement("span");
-      name.className = "msg-name";
-      name.textContent = message.name;
-      const time = document.createElement("span");
-      time.className = "msg-time";
-      time.textContent = formatTime(message.timeMs);
-      head.append(name, time);
-      body.append(head);
-      group.append(avatar, body);
-      log.append(group);
-    }
-    const text = document.createElement("div");
-    text.className = "msg-text";
-    text.title = formatTime(message.timeMs, true);
-    text.append(...linkify(message.text));
-    body.append(text);
-    last = message;
+  const canAppend =
+    !chatRender.dirty &&
+    chatRender.count > 0 &&
+    call.chat.length >= chatRender.count &&
+    call.chat[chatRender.count - 1]?.id === chatRender.lastId;
+  if (!canAppend) {
+    log.innerHTML = "";
+    resetChatRender();
+    chatRender.dirty = false;
   }
+  for (let i = chatRender.count; i < call.chat.length; i++) {
+    appendChatMessage(log, call.chat[i]);
+  }
+  chatRender.count = call.chat.length;
   if (forceBottom || atBottom) log.scrollTop = log.scrollHeight;
 }
 
 // «14:05», для вчерашних и старше — «3 окт., 14:05».
 function formatTime(ms, full = false) {
   const date = new Date(ms);
-  const time = date.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
-  if (!full && date.toDateString() === new Date().toDateString()) return time;
-  return `${date.toLocaleDateString("ru-RU", { day: "numeric", month: "short" })}, ${time}`;
+  if (!full && date.toDateString() === new Date().toDateString()) return TIME_FMT.format(date);
+  return DATE_TIME_FMT.format(date);
 }
 
 // Текст с кликабельными ссылками. Только узлы DOM, никакого innerHTML:
@@ -2161,11 +2530,10 @@ $("chat-form").addEventListener("submit", async (event) => {
 
 // «Смотреть» — окно с экраном участника. Свой экран тоже можно открыть:
 // так видно, что получают остальные.
-function watchButton(peer, isMe) {
+function watchButton(getPeer, isMe) {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "watch-btn";
-  button.title = isMe ? "Посмотреть, что видят остальные" : `Смотреть экран: ${peer.name}`;
   button.append(icon("screen"));
   if (!isMe) {
     const label = document.createElement("span");
@@ -2174,6 +2542,7 @@ function watchButton(peer, isMe) {
     button.append(label);
   }
   button.addEventListener("click", () => {
+    const peer = getPeer();
     if (isAndroid) return openScreenView(peer);
     invoke("open_viewer", { id: peer.id, name: peer.name }).catch((e) => toast(errorText(e)));
   });
@@ -2191,6 +2560,8 @@ const sv = {
   scale: 1,
   x: 0,
   y: 0,
+  rect: null,
+  zoom: 1,
   pointers: new Map(),
   pinch: null,
   landscape: false,
@@ -2212,24 +2583,32 @@ async function openScreenView(peer) {
     return;
   }
   if (gen !== sv.openGen || !call.me) {
-    if (gen === sv.openGen) sv.pendingPeer = null;
-    const reopened = sv.pendingPeer === peer.id || (sv.kind === "screen" && sv.peer === peer.id);
-    if (!call.me || !reopened) {
+    if (gen === sv.openGen || !call.me) sv.pendingPeer = null;
+    const reopened =
+      call.me && (sv.pendingPeer === peer.id || (sv.kind === "screen" && sv.peer === peer.id));
+    if (!reopened) {
       await invoke("stop_watching", { id: peer.id }).catch((e) => console.debug("закрытие просмотра:", e));
     }
     return;
   }
   sv.pendingPeer = null;
-  sv.peer = peer.id;
-  sv.kind = "screen";
-  $("sv-title").textContent = `Экран: ${peer.name}`;
-  showOverlay(peer.name);
-  sv.view = createScreenView({
-    peer: peer.id,
-    canvas: $("sv-canvas"),
-    img: $("sv-img"),
-    onFrame: () => ($("sv-waiting").hidden = true),
-  });
+  try {
+    sv.peer = peer.id;
+    sv.kind = "screen";
+    $("sv-title").textContent = `Экран: ${peer.name}`;
+    showOverlay(peer.name);
+    sv.view = createScreenView({
+      peer: peer.id,
+      canvas: $("sv-canvas"),
+      img: $("sv-img"),
+      onFrame: () => ($("sv-waiting").hidden = true),
+    });
+  } catch (e) {
+    sv.peer = null;
+    sv.kind = null;
+    await invoke("stop_watching", { id: peer.id }).catch(() => {});
+    throw e;
+  }
 }
 
 function showOverlay(name) {
@@ -2271,6 +2650,7 @@ function closeScreenView() {
   sv.openGen++;
   const wasOpening = sv.pendingPeer !== null;
   sv.pendingPeer = null;
+  sv.rect = null;
   sv.pointers.clear();
   sv.pinch = null;
   sv.lastTap = 0;
@@ -2311,26 +2691,38 @@ function toggleBar() {
   else $("sv-bar").classList.add("hidden");
 }
 
+function uiZoom() {
+  const z = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--zoom"));
+  return Number.isFinite(z) && z > 0 ? z : 1;
+}
+
 function resetZoom() {
   sv.scale = 1;
   sv.x = 0;
   sv.y = 0;
+  sv.rect = null;
+  sv.zoom = uiZoom();
   applyZoom();
 }
 
-function applyZoom() {
-  const rect = $("sv-stage").getBoundingClientRect();
-  const maxX = (rect.width * (sv.scale - 1)) / 2;
-  const maxY = (rect.height * (sv.scale - 1)) / 2;
+function applyZoom(rect = sv.rect ?? $("sv-stage").getBoundingClientRect()) {
+  const zoom = sv.zoom || uiZoom();
+  const width = rect.width / zoom;
+  const height = rect.height / zoom;
+  const maxX = (width * (sv.scale - 1)) / 2;
+  const maxY = (height * (sv.scale - 1)) / 2;
   sv.x = Math.max(-maxX, Math.min(maxX, sv.x));
   sv.y = Math.max(-maxY, Math.min(maxY, sv.y));
   $("sv-content").style.transform = `translate(${sv.x}px, ${sv.y}px) scale(${sv.scale})`;
 }
 
-// Точка касания относительно центра картинки.
-function fromCenter(x, y) {
-  const rect = $("sv-stage").getBoundingClientRect();
-  return { x: x - rect.left - rect.width / 2, y: y - rect.top - rect.height / 2 };
+// Точка касания относительно центра картинки (в координатах до --zoom).
+function fromCenter(x, y, rect = sv.rect ?? $("sv-stage").getBoundingClientRect()) {
+  const zoom = sv.zoom || uiZoom();
+  return {
+    x: (x - rect.left - rect.width / 2) / zoom,
+    y: (y - rect.top - rect.height / 2) / zoom,
+  };
 }
 
 // Увеличить до `scale`, не сдвигая точку `at` (относительно центра).
@@ -2353,6 +2745,10 @@ function pinchState() {
 const stage = $("sv-stage");
 stage.addEventListener("pointerdown", (event) => {
   stage.setPointerCapture(event.pointerId);
+  if (sv.pointers.size === 0) {
+    sv.rect = stage.getBoundingClientRect();
+    sv.zoom = uiZoom();
+  }
   sv.pointers.set(event.pointerId, {
     x: event.clientX,
     y: event.clientY,
@@ -2369,8 +2765,9 @@ stage.addEventListener("pointerdown", (event) => {
 stage.addEventListener("pointermove", (event) => {
   const pointer = sv.pointers.get(event.pointerId);
   if (!pointer) return;
-  const dx = event.clientX - pointer.x;
-  const dy = event.clientY - pointer.y;
+  const zoom = sv.zoom || uiZoom();
+  const dx = (event.clientX - pointer.x) / zoom;
+  const dy = (event.clientY - pointer.y) / zoom;
   pointer.x = event.clientX;
   pointer.y = event.clientY;
   if (sv.pinch && sv.pointers.size === 2) {
@@ -2393,6 +2790,7 @@ function pointerEnd(event) {
   const pointer = sv.pointers.get(event.pointerId);
   if (!pointer) return;
   sv.pointers.delete(event.pointerId);
+  if (sv.pointers.size === 0) sv.rect = null;
   if (sv.pinch) {
     if (sv.pointers.size < 2) sv.pinch = null;
     return;
@@ -2420,20 +2818,68 @@ $("sv-rotate").addEventListener("click", () => {
   showBar();
 });
 // Повернули телефон — картинка другого размера, сдвиг пересчитываем.
-window.addEventListener("resize", () => sv.view && applyZoom());
+window.addEventListener("resize", () => {
+  if (!sv.view) return;
+  sv.rect = null;
+  sv.zoom = uiZoom();
+  applyZoom();
+});
 
-// «Назад» на телефоне (MainActivity.kt): закрывает просмотр экрана; если
-// закрывать нечего — программа сворачивается.
-window.onAndroidBack = () => Boolean(window.onChannelsBack?.()) || closeScreenView();
+// «Назад» на телефоне (MainActivity.kt): закрывает верхний слой или окно;
+// если закрывать нечего — программа сворачивается.
+window.onAndroidBack = () => {
+  if (closeScreenView()) return true;
+  if (!$("help").hidden) {
+    closeHelp();
+    return true;
+  }
+  if (!$("settings").hidden) {
+    if (!$("appearance-page").hidden) showSettingsPage(false);
+    else closeSettings();
+    return true;
+  }
+  if (!$("room-sheet").hidden) {
+    closeRoomSheet();
+    return true;
+  }
+  if (!$("invite-sheet").hidden) {
+    closeInvite();
+    return true;
+  }
+  if (!$("share-sheet").hidden) {
+    closeShareSheet();
+    return true;
+  }
+  if (document.querySelector(".menu:not([hidden])")) {
+    closeMenus();
+    return true;
+  }
+  if (window.onChannelsBack?.()) return true;
+  if (!$("wizard-sheet").hidden) {
+    $("wizard-sheet").hidden = true;
+    return true;
+  }
+  if (!$("qr-sheet").hidden) {
+    $("qr-sheet").hidden = true;
+    return true;
+  }
+  if (!$("manual-form").hidden) {
+    closeManual();
+    return true;
+  }
+  return false;
+};
 
 // Android: кнопка микрофона в уведомлении звонка.
 window.onAndroidToggleMic = () => {
   if (call.me) setMuted(!call.me.muted);
 };
 
-// Android: «Выйти» в уведомлении звонка — как кнопка «Выйти» (хосту — с вопросом).
+// Android: «Выйти» в уведомлении звонка — как кнопка «Выйти» (в комнате хосту — с вопросом).
 window.onAndroidLeave = () => {
-  if (call.me) $("leave-btn").click();
+  if (!call.me) return;
+  if (call.mode === "direct") leave();
+  else $("leave-btn").click();
 };
 
 function setSharing(on) {
@@ -2554,7 +3000,6 @@ $("share-start").addEventListener("click", async () => {
 listen("share-viewers", ({ payload }) => {
   call.viewers = payload.count;
   if (call.sharing) setSharing(true);
-  if (call.me) renderPeers();
 });
 
 listen("share-stopped", ({ payload }) => {
@@ -2684,9 +3129,6 @@ function clearCameraTiles() {
 
 // Свернули окно (или телефон убрал программу с экрана) — чужие камеры не
 // нужны, трафик не тратим. Своя камера при этом продолжает идти.
-document.addEventListener("visibilitychange", () => {
-  for (const id of cameraTiles.keys()) syncCameraTile(id);
-});
 
 // Android: одновременные попытки включения ждут один системный диалог.
 let cameraPermission = null;
@@ -2754,13 +3196,31 @@ async function startCamera(id = store.get("camera", ""), alreadyPermitted = fals
         call.camera = true;
         call.cameraId = id;
         call.cameraViewers = 0;
-        renderPeers();
+        if (call.mode === "direct") {
+          window.onDirectCallUpdate?.({
+            type: "camera-changed",
+            camera: true,
+            cameraId: id,
+            cameraViewers: 0,
+          });
+        } else {
+          renderPeers();
+        }
       } catch (e) {
         await stopCameraCapture();
         if (current()) {
           call.camera = false;
           call.cameraViewers = 0;
-          renderPeers();
+          if (call.mode === "direct") {
+            window.onDirectCallUpdate?.({
+              type: "camera-changed",
+              camera: false,
+              cameraId: call.cameraId,
+              cameraViewers: 0,
+            });
+          } else {
+            renderPeers();
+          }
           toast(capitalized(errorText(e)));
         }
       }
@@ -2777,7 +3237,18 @@ function stopCamera() {
   cameraStarting = null;
   call.camera = false;
   call.cameraViewers = 0;
-  if (call.me) renderPeers();
+  if (call.me) {
+    if (call.mode === "direct") {
+      window.onDirectCallUpdate?.({
+        type: "camera-changed",
+        camera: false,
+        cameraId: call.cameraId,
+        cameraViewers: 0,
+      });
+    } else {
+      renderPeers();
+    }
+  }
   return queueCamera(stopCameraCapture);
 }
 
@@ -2798,12 +3269,15 @@ async function openCameraMenu() {
   const wasOpen = !menu.hidden;
   closeMenus();
   if (wasOpen) return;
+  const gen = menuGen;
   let list;
   try {
     list = await invoke("camera_sources");
   } catch (e) {
-    return toast(capitalized(errorText(e)));
+    if (gen === menuGen) toast(capitalized(errorText(e)));
+    return;
   }
+  if (gen !== menuGen) return;
   menu.innerHTML = "";
   const title = document.createElement("div");
   title.className = "menu-title";
@@ -2840,17 +3314,25 @@ async function openCameraMenu() {
 
 // Стрелка выбора камеры — только когда выбирать есть из чего (на телефоне
 // вместо неё кнопка «перевернуть» на своей плитке). Так внизу просторнее.
-async function refreshCameraPill() {
-  if (isAndroid || !call.me) return;
+let lastCameraPillCheck = 0;
+let cameraPillInFlight = false;
+async function refreshCameraPill(force = false) {
+  if (isAndroid || !call.me || call.mode === "direct" || cameraPillInFlight) return;
+  const now = Date.now();
+  if (!force && now - lastCameraPillCheck < 5000) return;
+  lastCameraPillCheck = now;
+  cameraPillInFlight = true;
   try {
     const list = await invoke("camera_sources");
     $("camera-pill").hidden = list.length < 2;
   } catch {
     $("camera-pill").hidden = true;
+  } finally {
+    cameraPillInFlight = false;
   }
 }
 
-window.addEventListener("focus", refreshCameraPill);
+window.addEventListener("focus", () => refreshCameraPill(false));
 
 $("camera-pill").addEventListener("click", (event) => {
   event.stopPropagation();
@@ -2862,14 +3344,35 @@ listen("camera-viewers", ({ payload }) => {
   // Зритель получает один слой (лишь на мгновение переключения — два),
   // поэтому сумма по слоям — это число зрителей.
   call.cameraViewers = payload.layers.reduce((a, b) => a + b, 0);
-  renderDock();
+  if (call.mode === "direct") {
+    window.onDirectCallUpdate?.({
+      type: "camera-changed",
+      camera: call.camera,
+      cameraId: call.cameraId,
+      cameraViewers: call.cameraViewers,
+    });
+  } else {
+    renderDock();
+  }
 });
 
 listen("camera-stopped", ({ payload }) => {
   androidBridge?.stopCamera();
   call.camera = false;
+  call.cameraViewers = 0;
   cameraGeneration++;
-  if (call.me) renderPeers();
+  if (call.me) {
+    if (call.mode === "direct") {
+      window.onDirectCallUpdate?.({
+        type: "camera-changed",
+        camera: false,
+        cameraId: call.cameraId,
+        cameraViewers: 0,
+      });
+    } else {
+      renderPeers();
+    }
+  }
   toast(`Камера отключилась: ${payload.reason}`);
 });
 
@@ -2879,28 +3382,37 @@ listen("camera-stopped", ({ payload }) => {
 
 const METER_MIN_DB = -70;
 const dbToPercent = (db) => Math.max(0, Math.min(100, ((db - METER_MIN_DB) / -METER_MIN_DB) * 100));
+let cachedVad = store.get("vad", -45);
+let statusInFlight = false;
 
 async function refreshStatus() {
-  let status;
-  try {
-    status = await invoke("status");
-  } catch {
+  if (statusInFlight || document.hidden || !call.me || call.mode === "direct" || $("room-view").hidden) {
     return;
   }
-  if (!status.connected) return;
+  statusInFlight = true;
+  try {
+    const status = await invoke("status");
+    if (!status.connected || !call.me || call.mode === "direct") return;
 
-  const bar = $("level-bar");
-  bar.style.width = `${dbToPercent(status.levelDb)}%`;
-  bar.classList.toggle("active", status.transmitting);
+    const bar = $("level-bar");
+    if (!$("voice-menu").hidden) {
+      bar.style.transform = `scaleX(${dbToPercent(status.levelDb) / 100})`;
+      bar.classList.toggle("active", status.transmitting);
+    }
 
-  const speaking = new Set(status.speaking);
-  for (const li of document.querySelectorAll(".peer")) {
-    const id = Number(li.dataset.id);
-    const active = li.classList.contains("me") ? status.transmitting : speaking.has(id);
-    li.classList.toggle("speaking", active);
+    const speaking = new Set(status.speaking);
+    for (const li of $("peers").querySelectorAll(".peer")) {
+      const id = Number(li.dataset.id);
+      const active = li.classList.contains("me") ? status.transmitting : speaking.has(id);
+      li.classList.toggle("speaking", active);
+    }
+    $("room-view").querySelector(".dock").classList.toggle("speaking", status.transmitting);
+    checkTalkingMuted(status.levelDb);
+  } catch {
+    // Пропустим единичную ошибку опроса.
+  } finally {
+    statusInFlight = false;
   }
-  $("room-view").querySelector(".dock").classList.toggle("speaking", status.transmitting);
-  checkTalkingMuted(status.levelDb);
 }
 
 // Говорят с выключенным микрофоном — подсказываем включить. Около секунды
@@ -2915,7 +3427,7 @@ function checkTalkingMuted(levelDb) {
     hideMutedHint();
     return;
   }
-  const threshold = Math.max(store.get("vad", -45), -50);
+  const threshold = Math.max(cachedVad, -50);
   mutedTalk.score = levelDb >= threshold ? mutedTalk.score + 1 : Math.max(0, mutedTalk.score - 0.34);
   if (mutedTalk.score < 8 || Date.now() < mutedTalk.quietUntil) return;
   mutedTalk.score = 0;
@@ -2935,32 +3447,38 @@ function hideMutedHint() {
 const qualityCounters = new Map(); // id -> { received, lost, late }
 
 const QUALITY_TEXT = { good: "Связь хорошая", fair: "Связь так себе", bad: "Связь плохая" };
+let qualityInFlight = false;
 
 async function refreshQuality() {
-  let stats;
-  try {
-    stats = await invoke("audio_stats");
-  } catch {
+  if (qualityInFlight || document.hidden || !call.me || call.mode === "direct" || $("room-view").hidden) {
     return;
   }
-  if (!stats || !call.me) return;
-  for (const peer of stats.peers) {
-    const prev = qualityCounters.get(peer.id) ?? { received: 0, lost: 0, late: 0 };
-    qualityCounters.set(peer.id, { received: peer.received, lost: peer.lost, late: peer.late });
-    const received = peer.received - prev.received;
-    // Человек молчит — звука нет, и судить не по чему: оставляем прежнее.
-    if (received < 10) continue;
-    const lostPct = (100 * Math.max(0, peer.lost - prev.lost)) / received;
-    const latePct = (100 * Math.max(0, peer.late - prev.late)) / received;
-    const delay = Math.round(peer.delayMs);
-    let level = "good";
-    if (lostPct > 5 || latePct > 5 || delay > 300) level = "bad";
-    else if (lostPct > 1.5 || latePct > 2 || delay > 150) level = "fair";
-    const text = `${QUALITY_TEXT[level]}: задержка ${delay} мс, потери ${lostPct.toFixed(1).replace(".", ",")}%`;
-    call.quality.set(peer.id, { level, text });
-  }
-  for (const li of document.querySelectorAll(".peer:not(.me)")) {
-    li.querySelector(".quality")?.replaceWith(qualityIcon(Number(li.dataset.id)));
+  qualityInFlight = true;
+  try {
+    const stats = await invoke("audio_stats");
+    if (!stats || !call.me || call.mode === "direct") return;
+    for (const peer of stats.peers) {
+      const prev = qualityCounters.get(peer.id) ?? { received: 0, lost: 0, late: 0 };
+      qualityCounters.set(peer.id, { received: peer.received, lost: peer.lost, late: peer.late });
+      const received = peer.received - prev.received;
+      // Человек молчит — звука нет, и судить не по чему: оставляем прежнее.
+      if (received < 10) continue;
+      const lostPct = (100 * Math.max(0, peer.lost - prev.lost)) / received;
+      const latePct = (100 * Math.max(0, peer.late - prev.late)) / received;
+      const delay = Math.round(peer.delayMs);
+      let level = "good";
+      if (lostPct > 5 || latePct > 5 || delay > 300) level = "bad";
+      else if (lostPct > 1.5 || latePct > 2 || delay > 150) level = "fair";
+      const text = `${QUALITY_TEXT[level]}: задержка ${delay} мс, потери ${lostPct.toFixed(1).replace(".", ",")}%`;
+      call.quality.set(peer.id, { level, text });
+    }
+    for (const li of $("peers").querySelectorAll(".peer:not(.me)")) {
+      li.querySelector(".quality")?.replaceWith(qualityIcon(Number(li.dataset.id)));
+    }
+  } catch {
+    // Пропустим единичную ошибку опроса.
+  } finally {
+    qualityInFlight = false;
   }
 }
 
@@ -3030,11 +3548,16 @@ function stopInternetPolling() {
   internetTimer = null;
 }
 
+let internetInFlight = false;
 async function refreshInternet() {
+  if (internetInFlight || document.hidden || $("invite-sheet").hidden || !call.hostRoom) return;
+  internetInFlight = true;
   try {
     renderInternet(await invoke("internet_status"));
   } catch {
     // Комнату закрыли — опрос остановит leaveRoom.
+  } finally {
+    internetInFlight = false;
   }
 }
 
@@ -3173,7 +3696,9 @@ function setUpdateButton(text, busy = false) {
   $("update-btn").disabled = busy;
 }
 
+let lastUpdateText = "";
 function resetUpdateButton() {
+  lastUpdateText = "";
   $("update-btn").classList.toggle("has-update", Boolean(availableUpdate));
   setUpdateButton(availableUpdate ? `Обновить до ${availableUpdate.version}` : "Проверить обновления");
 }
@@ -3204,16 +3729,23 @@ async function checkUpdate({ quiet = false } = {}) {
 }
 
 async function installUpdate() {
+  if (!availableUpdate) return;
   // Установщик закрывает программу, а с ней и комнату — у всех.
   if (call.hosting) {
     toast("Вы хост: сначала закройте комнату, потом обновляйтесь");
     return;
   }
-  setUpdateButton("Скачиваю…", true);
   if (isAndroid) {
+    if (!availableUpdate.apk) {
+      toast("Для Android файл обновления не найден");
+      resetUpdateButton();
+      return;
+    }
+    setUpdateButton("Скачиваю…", true);
     androidBridge?.installUpdate(availableUpdate.apk);
     return;
   }
+  setUpdateButton("Скачиваю…", true);
   try {
     // Скачивает, кладёт трубку, ставит и перезапускает программу.
     await invoke("install_update");
@@ -3225,7 +3757,10 @@ async function installUpdate() {
 
 listen("update-progress", ({ payload }) => {
   const { downloaded, total } = payload;
-  setUpdateButton(total ? `Скачиваю… ${Math.floor((downloaded * 100) / total)} %` : "Скачиваю…", true);
+  const text = total ? `Скачиваю… ${Math.floor((downloaded * 100) / total)} %` : "Скачиваю…";
+  if (text === lastUpdateText) return;
+  lastUpdateText = text;
+  setUpdateButton(text, true);
 });
 
 // Ход скачивания APK (MainActivity.installUpdate).
@@ -3337,6 +3872,7 @@ $("denoise").addEventListener("change", () => {
 
 $("vad").addEventListener("input", () => {
   const db = Number($("vad").value);
+  cachedVad = db;
   store.set("vad", db);
   showVad(db);
   invoke("set_vad_threshold", { db });
@@ -3420,7 +3956,7 @@ function openSettings() {
   renderProfile();
   showSettingsPage(false);
   $("settings").hidden = false;
-  loadDevices();
+  if (!isAndroid) loadDevices();
   refreshDiagnostics();
   clearInterval(diagTimer);
   diagTimer = setInterval(refreshDiagnostics, 1000);
@@ -3434,14 +3970,20 @@ function closeSettings() {
 
 // Диагностика звука (только в комнате).
 let diagTimer = null;
+let diagInFlight = false;
 
 async function refreshDiagnostics() {
+  if (diagInFlight || document.hidden || $("settings").hidden) return;
+  diagInFlight = true;
   let stats = null;
   try {
     stats = call.me ? await invoke("audio_stats") : null;
   } catch {
     stats = null;
+  } finally {
+    diagInFlight = false;
   }
+  if ($("settings").hidden) return;
   $("diag").hidden = !stats;
   if (!stats) return;
   const list = $("diag-list");
@@ -3528,8 +4070,12 @@ listen("peer-avatar", ({ payload }) => {
   if (payload.url) avatars.set(payload.id, payload.url);
   else avatars.delete(payload.id);
   if (!call.me) return;
+  if (call.mode === "direct") {
+    window.onDirectCallUpdate?.({ type: "peer-avatar", id: payload.id, url: payload.url ?? null });
+    return;
+  }
   renderPeers();
-  if (currentTab === "chat") renderChat(false);
+  if (currentTab === "chat") refreshChatAvatars(payload.id, payload.url ?? null);
 });
 
 function renderProfile() {
@@ -3544,25 +4090,28 @@ const AVATAR_SIZE = 160;
 // (5–20 КБ): так она быстро доходит до всех и не раздувает трафик.
 async function makeAvatar(file) {
   const bitmap = await createImageBitmap(file);
-  const side = Math.min(bitmap.width, bitmap.height);
   const canvas = document.createElement("canvas");
   canvas.width = canvas.height = AVATAR_SIZE;
-  const ctx = canvas.getContext("2d");
-  ctx.fillStyle = "#262a33"; // под прозрачные места PNG: в JPEG прозрачности нет
-  ctx.fillRect(0, 0, AVATAR_SIZE, AVATAR_SIZE);
-  ctx.imageSmoothingQuality = "high";
-  ctx.drawImage(
-    bitmap,
-    (bitmap.width - side) / 2,
-    (bitmap.height - side) / 2,
-    side,
-    side,
-    0,
-    0,
-    AVATAR_SIZE,
-    AVATAR_SIZE,
-  );
-  bitmap.close();
+  try {
+    const side = Math.min(bitmap.width, bitmap.height);
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#262a33"; // под прозрачные места PNG: в JPEG прозрачности нет
+    ctx.fillRect(0, 0, AVATAR_SIZE, AVATAR_SIZE);
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(
+      bitmap,
+      (bitmap.width - side) / 2,
+      (bitmap.height - side) / 2,
+      side,
+      side,
+      0,
+      0,
+      AVATAR_SIZE,
+      AVATAR_SIZE,
+    );
+  } finally {
+    bitmap.close();
+  }
   const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.85));
   if (!blob) throw new Error("не получилось сжать картинку");
   return Array.from(new Uint8Array(await blob.arrayBuffer()));
@@ -3576,9 +4125,9 @@ async function setAvatar(data) {
     return;
   }
   renderProfile();
-  if (call.me) {
+  if (call.me && call.mode !== "direct") {
     renderPeers();
-    if (currentTab === "chat") renderChat(false);
+    if (currentTab === "chat") refreshChatAvatars(call.me.id, myAvatar);
   }
 }
 
@@ -3628,8 +4177,13 @@ const THEMES = {
   aqua: false,
 };
 
+const ACCENTS = new Set([
+  "indigo", "violet", "sky", "mint", "amber", "rose",
+  "blue", "teal", "green", "orange", "red", "fuchsia", "cocoa", "graphite",
+]);
+
 function applyTheme(theme) {
-  if (theme !== "system" && !(theme in THEMES)) theme = "dark";
+  if (theme !== "system" && !Object.hasOwn(THEMES, theme)) theme = "dark";
   store.set("theme", theme);
   if (theme === "system") delete document.documentElement.dataset.theme;
   else document.documentElement.dataset.theme = theme;
@@ -3647,6 +4201,7 @@ function applyTheme(theme) {
 }
 
 function applyAccent(accent) {
+  if (!ACCENTS.has(accent)) accent = "indigo";
   store.set("accent", accent);
   document.documentElement.dataset.accent = accent;
   for (const button of $("accent").querySelectorAll("button")) {
@@ -3657,9 +4212,14 @@ function applyAccent(accent) {
 
 // Что выбрано в «Оформлении» — подписью под строкой в настройках.
 function renderAppearanceSummary() {
-  const label = (group, value) =>
-    group.querySelector(`[data-value="${value}"]`)?.textContent.trim() ||
-    group.querySelector(`[data-value="${value}"]`)?.title || "";
+  const label = (group, value) => {
+    const escaped =
+      typeof CSS !== "undefined" && CSS.escape
+        ? CSS.escape(String(value))
+        : String(value).replace(/["\\]/g, "\\$&");
+    const el = group.querySelector(`[data-value="${escaped}"]`);
+    return el?.textContent.trim() || el?.title || "";
+  };
   const parts = [
     label($("theme"), store.get("theme", "dark")),
     label($("accent"), store.get("accent", "indigo")),
@@ -3674,8 +4234,14 @@ function renderAppearanceSummary() {
 const ROOM_BGS = ["none", "aurora", "dusk", "lagoon", "stars", "grid", "image"];
 const ROOM_BG_SIZE = 1600;
 
+function validRoomBgImage(raw) {
+  return typeof raw === "string" && raw.startsWith("data:image/") && !/["\\\r\n)]/.test(raw)
+    ? raw
+    : null;
+}
+
 function applyRoomBg(bg) {
-  const image = store.get("roomBgImage", null);
+  const image = validRoomBgImage(store.get("roomBgImage", null));
   if (!ROOM_BGS.includes(bg) || (bg === "image" && !image)) bg = "none";
   store.set("roomBg", bg);
   const root = document.documentElement;
@@ -3690,21 +4256,29 @@ function applyRoomBg(bg) {
 
 async function makeRoomBg(file) {
   const bitmap = await createImageBitmap(file);
-  const scale = Math.min(1, ROOM_BG_SIZE / Math.max(bitmap.width, bitmap.height));
   const canvas = document.createElement("canvas");
-  canvas.width = Math.round(bitmap.width * scale);
-  canvas.height = Math.round(bitmap.height * scale);
-  const ctx = canvas.getContext("2d");
-  ctx.imageSmoothingQuality = "high";
-  ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-  bitmap.close();
+  try {
+    const scale = Math.min(1, ROOM_BG_SIZE / Math.max(bitmap.width, bitmap.height));
+    canvas.width = Math.round(bitmap.width * scale);
+    canvas.height = Math.round(bitmap.height * scale);
+    const ctx = canvas.getContext("2d");
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  } finally {
+    bitmap.close();
+  }
   return canvas.toDataURL("image/jpeg", 0.82);
 }
 
 const selectRoomBg = segmented($("room-bg"), store.get("roomBg", "none"), (bg) => {
-  // «Своя» без картинки или повторное нажатие на неё — выбрать картинку.
-  if (bg === "image") $("room-bg-file").click();
-  else applyRoomBg(bg);
+  // Если «Своя» уже сохранена и выбрана другая — возвращаем её; иначе открываем выбор файла.
+  if (bg === "image") {
+    const saved = validRoomBgImage(store.get("roomBgImage", null));
+    if (saved && store.get("roomBg", "none") !== "image") applyRoomBg("image");
+    else $("room-bg-file").click();
+  } else {
+    applyRoomBg(bg);
+  }
 });
 // Пока картинка не выбрана, «Своя» не должна выглядеть выбранной.
 $("room-bg").querySelector('[data-value="image"]').addEventListener("click", () => {
@@ -3788,7 +4362,7 @@ const AUDIO_ROUTES = { auto: "Авто", speaker: "Громкий динамик
 
 function audioRoute() {
   const route = store.get("audioRoute", "auto");
-  return route in AUDIO_ROUTES ? route : "auto";
+  return Object.hasOwn(AUDIO_ROUTES, route) ? route : "auto";
 }
 
 async function prepareAudio() {
@@ -3845,12 +4419,12 @@ async function refreshMicTest(generation) {
   const label = $("mic-test-label");
   if (state.phase === "recording") {
     micTest.loudest = Math.max(micTest.loudest, state.levelDb);
-    bar.style.width = `${dbToPercent(state.levelDb)}%`;
+    bar.style.transform = `scaleX(${dbToPercent(state.levelDb) / 100})`;
     bar.classList.toggle("active", state.levelDb > -50);
     const left = Math.max(1, Math.ceil(4 * (1 - state.progress)));
     label.textContent = `Скажите что-нибудь… ${left}`;
   } else if (state.phase === "playing") {
-    bar.style.width = `${Math.round(state.progress * 100)}%`;
+    bar.style.transform = `scaleX(${Math.max(0, Math.min(1, state.progress))})`;
     bar.classList.add("active");
     label.textContent = "Слушайте, как вас слышно";
   } else if (state.phase === "failed") {
@@ -3889,7 +4463,7 @@ function stopMicTest(endAudio) {
   document.querySelector(".mic-test").classList.remove("running");
   $("mic-test-label").textContent = "Проверить микрофон";
   const bar = $("mic-test-bar");
-  bar.style.width = "0";
+  bar.style.transform = "scaleX(0)";
   bar.classList.remove("active");
   $("mic-test-hint").classList.remove("error");
   $("mic-test-hint").hidden = true;
@@ -3943,8 +4517,9 @@ async function openDeviceMenu(kind) {
   closeMenus();
   if (wasOpen) return;
   if (isAndroid) return openRouteMenu();
+  const gen = menuGen;
   await loadDevices(); // список мог измениться: подключили наушники
-  if (!devices) return;
+  if (gen !== menuGen || !devices) return;
   const names = kind === "input" ? devices.inputs : devices.outputs;
   const systemDefault = kind === "input" ? devices.defaultInput : devices.defaultOutput;
   const current = savedDevice(names, store.get(kind, ""));
@@ -4005,6 +4580,7 @@ async function init() {
   let mode = store.get("mode", "voice");
   if (isAndroid && mode === "ptt") mode = "voice"; // клавиши рации на телефоне нет
   const vad = store.get("vad", -45);
+  cachedVad = vad;
   const pttKey = store.get("pttKey", null);
   const denoise = store.get("denoise", true);
   const agc = store.get("agc", true);
@@ -4025,19 +4601,19 @@ async function init() {
 
   startLanSearch();
   loadRooms();
-  await loadDevices();
-  try {
-    await invoke("set_noise_suppression", { enabled: denoise });
-    await invoke("set_cues", { enabled: cues });
-    await invoke("set_agc", { enabled: agc });
-    await invoke("set_echo_cancellation", { enabled: aec });
-    await invoke("set_close_to_tray", { enabled: closeToTray });
-    await invoke("set_vad_threshold", { db: vad });
-    await invoke("set_ptt_key", { key: pttKey });
-    await invoke("set_mode", { mode });
-  } catch (e) {
-    toast(String(e));
-  }
+  if (!isAndroid) await loadDevices();
+  const results = await Promise.allSettled([
+    invoke("set_noise_suppression", { enabled: denoise }),
+    invoke("set_cues", { enabled: cues }),
+    invoke("set_agc", { enabled: agc }),
+    invoke("set_echo_cancellation", { enabled: aec }),
+    invoke("set_close_to_tray", { enabled: closeToTray }),
+    invoke("set_vad_threshold", { db: vad }),
+    invoke("set_ptt_key", { key: pttKey }),
+    invoke("set_mode", { mode }),
+  ]);
+  const firstRejected = results.find((r) => r.status === "rejected");
+  if (firstRejected) toast(String(firstRejected.reason));
   // Программу открыли ссылкой-приглашением или «Поделиться».
   if (androidBridge) window.onAndroidInvite();
 }
