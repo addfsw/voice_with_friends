@@ -903,3 +903,48 @@ async fn extra_auth_preserves_room_state() {
     assert!(matches!(expect_event(&mut guest, |msg| matches!(msg, ServerMsg::Chat(_))).await,
         ServerMsg::Chat(message) if message.text == "на связи"));
 }
+
+#[tokio::test]
+async fn oversized_client_msg_is_rejected_and_self_watch_still_works() {
+    use vwf_client::screen::VideoFrame;
+    use vwf_proto::{ClientMsg, VideoHeader, VideoKind};
+
+    let addr = start_server(false).await.to_string();
+    let mut sharer = vwf_client::net::connect(&addr, "Ведущий").await.unwrap();
+    let sharer_id = sharer.me.id;
+
+    // Самопросмотр экрана («Посмотреть, что видят остальные») должен работать.
+    sharer.control().send(ClientMsg::SetSharing { sharing: true });
+    expect_event(&mut sharer, |e| matches!(e, ServerMsg::PeerUpdated(p) if p.sharing)).await;
+    sharer.control().send(ClientMsg::Watch { id: sharer_id, watch: true });
+    expect_event(&mut sharer, |e| matches!(e, ServerMsg::Viewers { count: 1 })).await;
+    let header = VideoHeader {
+        kind: VideoKind::Screen,
+        keyframe: true,
+        width: 64,
+        height: 48,
+        frame: 0,
+        layer: 0,
+    };
+    assert!(sharer.video_sender().send(VideoFrame { header, data: vec![42] }));
+    let receiver = sharer.video_receiver();
+    let (from, got_header, got_data) = timeout(T, receiver.recv()).await.unwrap().unwrap();
+    assert_eq!((from, got_header, got_data), (sharer_id, header, vec![42]));
+
+    // Слишком большое клиентское сообщение (>100 КиБ) должно быть отклонено.
+    let mut spammer = vwf_client::net::connect(&addr, "Спамер").await.unwrap();
+    spammer.control().send(ClientMsg::Chat { text: "x".repeat(120 * 1024) });
+    let closed = timeout(T, async { while let Ok(Some(_)) = spammer.next_event().await {} }).await;
+    assert!(closed.is_ok(), "клиент с сообщением >100 КиБ должен быть отключён");
+    let got_chat = timeout(Duration::from_millis(300), async {
+        loop {
+            match sharer.next_event().await {
+                Ok(Some(ServerMsg::Chat(_))) => break true,
+                Ok(Some(_)) => continue,
+                _ => break false,
+            }
+        }
+    })
+    .await;
+    assert!(!matches!(got_chat, Ok(true)), "сообщение >100 КиБ не должно попадать в чат");
+}
